@@ -37,6 +37,8 @@ pub const LSB_HEADER_BYTES: usize = 240;
 pub const BOOT_DESCRIPTOR_BYTES: usize = 84;
 /// Falcon ids of the LSF structures.
 pub const FALCON_PMU: u32 = 0;
+/// Display processor (GP107 PMU ACR auxiliary client; not in the GV100/GP104/GP100 images).
+pub const FALCON_DPU: u32 = 1;
 pub const FALCON_FECS: u32 = 2;
 pub const FALCON_GPCCS: u32 = 3;
 pub const FALCON_NVDEC: u32 = 4;
@@ -224,7 +226,18 @@ pub fn compose_into<'c, C: core::borrow::BorrowMut<Client<'c>>>(
         workspace,
         output,
         composed,
+        RegionRounding::Lsf,
     )
+}
+
+/// How the composed image is rounded and requested from the ACR allocator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RegionRounding {
+    /// GV100/GP104/GP102: 4 KiB image rounding, `AllocationRequest::for_lsf`.
+    Lsf,
+    /// GP107 PMU ACR (`compose_pmu_clients`): 256 KiB alignment, the whole
+    /// aligned region is the image (six clients -> 0x100000 bytes).
+    Gp107,
 }
 
 #[inline(never)]
@@ -235,6 +248,7 @@ fn compose_with_region<'c, C: core::borrow::BorrowMut<Client<'c>>>(
     workspace: &mut Workspace,
     output: &mut (impl ImageBuffer + ?Sized),
     composed: &mut Composed,
+    rounding: RegionRounding,
 ) -> Result<(), Error> {
     if clients.len() > MAX_CLIENTS {
         return Err(Error::Clients);
@@ -264,11 +278,29 @@ fn compose_with_region<'c, C: core::borrow::BorrowMut<Client<'c>>>(
     for (client, _) in clients.iter_mut().zip(kept).filter(|(_, kept)| *kept) {
         cursor = client.borrow_mut().entry.place(cursor)?.next_offset;
     }
-    let total_bytes = cursor
-        .checked_add(4095)
-        .map(|end| end & !4095)
-        .ok_or(Error::Entry(lsf_entry::Error::Overflow))?;
-    let request = AllocationRequest::for_lsf(total_bytes, false, false, false)?;
+    let (total_bytes, request) = match rounding {
+        RegionRounding::Lsf => {
+            let total_bytes = cursor
+                .checked_add(4095)
+                .map(|end| end & !4095)
+                .ok_or(Error::Entry(lsf_entry::Error::Overflow))?;
+            let request = AllocationRequest::for_lsf(total_bytes, false, false, false)?;
+            (total_bytes, request)
+        }
+        RegionRounding::Gp107 => {
+            let total_bytes = cursor
+                .checked_add(0x3_ffff)
+                .map(|end| end & !0x3_ffff)
+                .ok_or(Error::Entry(lsf_entry::Error::Overflow))?;
+            let request = AllocationRequest {
+                logical_bytes: total_bytes,
+                allocation_bytes: total_bytes,
+                alignment: 0x4_0000,
+                attributes: [12, 12],
+            };
+            (total_bytes, request)
+        }
+    };
     let bytes = total_bytes as usize;
     let output = output
         .storage(bytes)
@@ -404,6 +436,9 @@ pub struct Inputs {
     /// Registers 0x10a108 and 0x87108, the PMU and SEC2 configuration words.
     pub pmu_hwcfg: u32,
     pub sec2_hwcfg: u32,
+    /// Register 0x627108, the display-processor Falcon configuration word used
+    /// by the six-client `Firmware::Gp107` PMU ACR image.
+    pub dpu_hwcfg: u32,
 }
 
 pub type Gv100Inputs = Inputs;
@@ -412,8 +447,12 @@ pub type Gv100Inputs = Inputs;
 pub enum Firmware {
     Gv100,
     Gp104,
-    /// GP102 / GP10x records carried by the staged `pascal_gp10x.bin` container.
+    /// GP102 / GP10x records carried by the staged `pascal_gp10x.bin` container
+    /// (NVDEC, GPCCS, FECS, PMU, SEC2).
     Gp102,
+    /// GP107 PMU ACR record set: the five `Gp102` clients plus the DPU client
+    /// when NVDEC is registered (NVDEC, GPCCS, FECS, DPU, PMU, SEC2).
+    Gp107,
 }
 
 struct FalconRecords {
@@ -427,6 +466,8 @@ struct Records {
     fecs: FalconRecords,
     gpccs: FalconRecords,
     nvdec: Option<FalconRecords>,
+    /// GP107 display-processor client (PMU ACR shadow only).
+    dpu: Option<FalconRecords>,
     pmu: FalconRecords,
     sec2: Option<FalconRecords>,
 }
@@ -448,6 +489,7 @@ const GV100_RECORDS: Records = Records {
         layout: gv100::NVDEC_SEGMENTS,
         signature: gv100::NVDEC_SIGNATURE,
     }),
+    dpu: None,
     pmu: FalconRecords {
         image: gv100::PMU_IMAGE,
         layout: gv100::PMU_LOADER,
@@ -482,6 +524,7 @@ const GP104_RECORDS: Records = Records {
         layout: 0x1147130,
         signature: 0x11475e0,
     }),
+    dpu: None,
     pmu: FalconRecords {
         image: super::gp106_wpr::PMU_IMAGE,
         layout: super::gp106_wpr::PMU_LOADER,
@@ -527,6 +570,7 @@ const GP102_RECORDS: Records = Records {
         layout: 0x1147190,
         signature: 0x11475f8,
     }),
+    dpu: None,
     pmu: FalconRecords {
         image: 0x114f698,
         layout: 0x114f680,
@@ -537,6 +581,19 @@ const GP102_RECORDS: Records = Records {
         layout: 0x1153b08,
         signature: 0x1153b20,
     }),
+};
+
+// GP107 PMU ACR record set: the GP102/GP10x image plus the display-processor
+// client from the shared container (`DpuLsDesc` 0x114c290 version 4, `DpuLsImage`
+// 0x114c278, `DpuLsSig` 0x1147a60 Falcon 1). Used only by `Firmware::Gp107`
+// with NVDEC registered; the comet/GP102 image keeps DPU out.
+const GP107_RECORDS: Records = Records {
+    dpu: Some(FalconRecords {
+        image: 0x114c278,
+        layout: 0x114c290,
+        signature: 0x1147a60,
+    }),
+    ..GP102_RECORDS
 };
 
 /// The netlist of a GP100, with the register lists that PGRAPH and the golden context need.
@@ -559,6 +616,7 @@ const GP100_RECORDS: Records = Records {
         signature: 0x1149878,
     },
     nvdec: None,
+    dpu: None,
     pmu: FalconRecords {
         image: 0x114f6c8,
         layout: 0x114f6b0,
@@ -608,6 +666,15 @@ impl Firmware {
             }),
             (Self::Gp102, Some(true)) => Ok(&GP102_RECORDS),
             (Self::Gp102, Some(false)) => {
+                Err(Error::Unsupported(Unsupported::NvdecAlternateRecords))
+            }
+            (Self::Gp107, None) => Ok(&Records {
+                nvdec: None,
+                dpu: None,
+                ..GP102_RECORDS
+            }),
+            (Self::Gp107, Some(true)) => Ok(&GP107_RECORDS),
+            (Self::Gp107, Some(false)) => {
                 Err(Error::Unsupported(Unsupported::NvdecAlternateRecords))
             }
             (Self::Gv100, Some(true)) => Ok(&GV100_RECORDS),
@@ -680,6 +747,7 @@ fn scratch_bytes(pack: &Pack<'_>, records: &Records) -> Result<usize, Error> {
     let mut small = 0;
     for client in [
         records.nvdec.as_ref(),
+        records.dpu.as_ref(),
         Some(&records.pmu),
         records.sec2.as_ref(),
     ]
@@ -802,7 +870,7 @@ impl Firmware {
             inputs,
             records: self.records(inputs.nvdec_select_word)?,
         };
-        compose_selected(pack, &mut build, workspace, scratch, output, composed)
+        compose_selected(self, pack, &mut build, workspace, scratch, output, composed)
     }
 }
 
@@ -834,6 +902,8 @@ pub struct StagedRegions<'heap, const N: usize> {
 pub type Gp104Regions<'heap, const N: usize> = StagedRegions<'heap, N>;
 /// GP102/GP10x staging handle.
 pub type Gp102Regions<'heap, const N: usize> = StagedRegions<'heap, N>;
+/// GP107 six-client PMU ACR staging handle.
+pub type Gp107Regions<'heap, const N: usize> = StagedRegions<'heap, N>;
 
 impl<'heap, const N: usize> StagedRegions<'heap, N> {
     fn new(
@@ -931,7 +1001,9 @@ fn stage_firmware<'heap, const N: usize>(
             Ok(primary.address)
         },
     };
-    if let Err(error) = compose_selected(pack, &mut build, workspace, scratch, output, composed) {
+    if let Err(error) = compose_selected(
+        firmware, pack, &mut build, workspace, scratch, output, composed,
+    ) {
         if let Some((primary, shadow, attributes)) = regions {
             // No other allocator can use the borrowed heap during composition.
             // Reverse the grants to restore its original free ranges.
@@ -994,8 +1066,35 @@ pub fn stage_gp102<'heap, const N: usize>(
     )
 }
 
+/// Reserve both regions from the internal framebuffer heap for the GP107 PMU
+/// ACR image: NVDEC, GPCCS, FECS, DPU, PMU and SEC2 with NVDEC registered, or
+/// the four compute clients without it. Boot descriptors use the granted
+/// primary address; a failed composition releases both grants before
+/// returning.
+pub fn stage_gp107<'heap, const N: usize>(
+    heap: &'heap mut placement::InternalHeap<N>,
+    pack: &Pack<'_>,
+    inputs: &Inputs,
+    workspace: &mut Workspace,
+    scratch: &mut [u8],
+    output: &mut (impl ImageBuffer + ?Sized),
+    composed: &mut Composed,
+) -> Result<Gp107Regions<'heap, N>, Error> {
+    stage_firmware(
+        heap,
+        Firmware::Gp107,
+        pack,
+        inputs,
+        workspace,
+        scratch,
+        output,
+        composed,
+    )
+}
+
 #[inline(never)]
 fn compose_selected(
+    firmware: Firmware,
     pack: &Pack<'_>,
     build: &mut Build<'_, impl FnMut(AllocationRequest) -> Result<u64, Error>>,
     workspace: &mut Workspace,
@@ -1031,6 +1130,26 @@ fn compose_selected(
         build.inputs.sec2_hwcfg,
         gv100::SEC2_ARGUMENT_BYTES,
     )?;
+    // GP107's display-processor client: monolithic (packed) image, DMEM
+    // argument block at `dmem_bytes(dpu_hwcfg) - 0x20` (`_nv051216rm`).
+    let dpu = if let Some(client) = &records.dpu {
+        let image = record(pack, client.image)?;
+        let layout = small(pack, client.layout, scratch, workspace)?;
+        // `write_dpu` requires the version-4, 0x294-byte descriptor record.
+        if layout.len() != 0x294 || crate::le::idx::u32(layout, 8) != 4 {
+            return Err(Error::Layout(client.layout));
+        }
+        let (loader, arguments) = validated_loader(
+            layout,
+            client.layout,
+            image.header.decoded_size,
+            build.inputs.dpu_hwcfg,
+            DPU_ARGUMENT_BYTES,
+        )?;
+        Some((loader, arguments))
+    } else {
+        None
+    };
 
     let mut fecs = None;
     let mut gpccs = None;
@@ -1044,6 +1163,7 @@ fn compose_selected(
         build,
         ClientParts {
             nvdec,
+            dpu,
             pmu_loader,
             pmu_arguments,
             sec2_loader,
@@ -1054,13 +1174,22 @@ fn compose_selected(
         workspace,
         output,
         composed,
+        if firmware == Firmware::Gp107 {
+            RegionRounding::Gp107
+        } else {
+            RegionRounding::Lsf
+        },
     )
 }
+
+/// Display-processor DMEM argument block size (`write_dpu` in GP107).
+const DPU_ARGUMENT_BYTES: u32 = 0x20;
 
 /// What the client stage of `compose_selected` takes from the stage
 /// before it.
 struct ClientParts<'a> {
     nvdec: Option<(&'static FalconRecords, Segments)>,
+    dpu: Option<(Loader, u32)>,
     pmu_loader: Loader,
     pmu_arguments: u32,
     sec2_loader: Loader,
@@ -1079,6 +1208,7 @@ fn compose_clients(
     workspace: &mut Workspace,
     output: &mut (impl ImageBuffer + ?Sized),
     composed: &mut Composed,
+    rounding: RegionRounding,
 ) -> Result<(), Error> {
     let mut nvdec = if let Some((video, segments)) = parts.nvdec {
         let image = record(pack, video.image)?;
@@ -1092,6 +1222,24 @@ fn compose_clients(
             image: Image::Packed(image),
             dma_context: 0,
             arguments: None,
+            required: false,
+        })
+    } else {
+        None
+    };
+    let mut dpu = if let Some((loader, arguments)) = parts.dpu {
+        let records = build.records.dpu.as_ref().ok_or(Error::Clients)?;
+        let image = record(pack, records.image)?;
+        Some(Client {
+            entry: Entry::from_loader(
+                signature(pack, records.signature, FALCON_DPU)?,
+                loader,
+                image.header.decoded_size,
+                LAZY_BOOTSTRAP,
+            ),
+            image: Image::Packed(image),
+            dma_context: 0,
+            arguments: Some(arguments),
             required: false,
         })
     } else {
@@ -1118,10 +1266,11 @@ fn compose_clients(
             (parts.pmu_loader, parts.pmu_arguments),
             (parts.sec2_loader, parts.sec2_arguments),
         ),
-        (nvdec.as_mut(), [&mut gpccs, &mut fecs]),
+        (nvdec.as_mut(), dpu.as_mut(), [&mut gpccs, &mut fecs]),
         workspace,
         output,
         composed,
+        rounding,
     )
 }
 
@@ -1133,15 +1282,21 @@ const LAZY_BOOTSTRAP: Policy = Policy {
 };
 
 /// Add PMU and SEC2 and write the registered clients in order.
+#[allow(clippy::too_many_arguments)]
 #[inline(never)]
 fn compose_last<'a>(
     pack: &Pack<'a>,
     build: &mut Build<'_, impl FnMut(AllocationRequest) -> Result<u64, Error>>,
     loaders: ((Loader, u32), (Loader, u32)),
-    first: (Option<&mut Client<'a>>, [&mut Client<'a>; 2]),
+    first: (
+        Option<&mut Client<'a>>,
+        Option<&mut Client<'a>>,
+        [&mut Client<'a>; 2],
+    ),
     workspace: &mut Workspace,
     output: &mut (impl ImageBuffer + ?Sized),
     composed: &mut Composed,
+    rounding: RegionRounding,
 ) -> Result<(), Error> {
     let Build {
         inputs,
@@ -1179,15 +1334,25 @@ fn compose_last<'a>(
         arguments: Some(sec2_arguments),
         required: true,
     };
-    let (nvdec, [gpccs, fecs]) = first;
+    let (nvdec, dpu, [gpccs, fecs]) = first;
+    let mut full_clients;
     let mut video_clients;
     let mut compute_clients;
-    let clients: &mut [&mut Client<'_>] = if let Some(nvdec) = nvdec {
-        video_clients = [nvdec, gpccs, fecs, &mut pmu, &mut sec2];
-        &mut video_clients
-    } else {
-        compute_clients = [gpccs, fecs, &mut pmu, &mut sec2];
-        &mut compute_clients
+    let clients: &mut [&mut Client<'_>] = match (nvdec, dpu) {
+        // GP107 six-client PMU ACR image: NVDEC, GPCCS, FECS, DPU, PMU, SEC2.
+        (Some(nvdec), Some(dpu)) => {
+            full_clients = [nvdec, gpccs, fecs, dpu, &mut pmu, &mut sec2];
+            &mut full_clients
+        }
+        (Some(nvdec), None) => {
+            video_clients = [nvdec, gpccs, fecs, &mut pmu, &mut sec2];
+            &mut video_clients
+        }
+        (None, Some(_)) => return Err(Error::Clients),
+        (None, None) => {
+            compute_clients = [gpccs, fecs, &mut pmu, &mut sec2];
+            &mut compute_clients
+        }
     };
     compose_with_region(
         clients,
@@ -1196,6 +1361,7 @@ fn compose_last<'a>(
         workspace,
         output,
         composed,
+        rounding,
     )
 }
 

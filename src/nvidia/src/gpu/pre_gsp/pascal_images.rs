@@ -473,6 +473,7 @@ mod tests {
             nvdec_select_word: Some(1),
             pmu_hwcfg,
             sec2_hwcfg,
+            dpu_hwcfg: 0x400e_0100,
         };
         let scratch_size = WprFirmware::Gp102
             .scratch_bytes(&pack, wpr_inputs.nvdec_select_word)

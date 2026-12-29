@@ -20,6 +20,7 @@ const TRACED: Gv100Inputs = Gv100Inputs {
     nvdec_select_word: Some(1),
     pmu_hwcfg: 0x400e_0100,
     sec2_hwcfg: 0x2042_0100,
+    dpu_hwcfg: 0,
 };
 /// SHA-256 of the 0xc1000 bytes the original instructions compose for it.
 const TRACED_BLOB_SHA256: &str = "7f2d488e69f0222156762555478b31f5a9b255b0706d5129479039d3a817d20b";
@@ -636,6 +637,7 @@ fn gp104_images_match_the_original_with_and_without_nvdec() {
             nvdec_select_word: select,
             pmu_hwcfg: 0x400e_0100,
             sec2_hwcfg: 0x2042_0100,
+            dpu_hwcfg: 0,
         };
         let mut scratch = vec![0; firmware.scratch_bytes(&pack, select).unwrap()];
         let mut image = vec![0xa5; 0xe0000];
@@ -711,6 +713,7 @@ fn gp102_full_client_image_composes_from_staged_container() {
             nvdec_select_word: Some(1),
             pmu_hwcfg: 0x400e_0100,
             sec2_hwcfg: 0x2042_0100,
+            dpu_hwcfg: 0,
         };
         let scratch_size = firmware
             .scratch_bytes(&pack, inputs.nvdec_select_word)
@@ -828,6 +831,7 @@ fn gp102_staging_reserves_both_regions_and_rolls_back_no_space() {
         nvdec_select_word: Some(1),
         pmu_hwcfg: 0x400e_0100,
         sec2_hwcfg: 0x2042_0100,
+        dpu_hwcfg: 0,
     };
     let region_bytes = 0xe0000u64;
     let primary = 0x0001_defe_0000u64;
@@ -938,6 +942,192 @@ fn gp102_staging_reserves_both_regions_and_rolls_back_no_space() {
         Err(Error::Unsupported(Unsupported::NvdecAlternateRecords))
     );
     assert_eq!(untouched, snapshot);
+}
+
+/// Composes the full six-client GP107 PMU ACR shadow image (NVDEC, GPCCS,
+/// FECS, DPU, PMU, SEC2) from the shared 43-role container and checks the
+/// four-client compute fallback, the unsupported alternate NVDEC selection and
+/// two-region staging. Skipped unless `NV_WIN_PASCAL_FIRMWARE` is set.
+#[test]
+fn gp107_six_client_image_composes_and_stages_from_staged_container() {
+    let Some(path) = std::env::var_os("NV_WIN_PASCAL_FIRMWARE") else {
+        std::eprintln!("NV_WIN_PASCAL_FIRMWARE unset; skipping");
+        return;
+    };
+    let bytes = std::fs::read(path).unwrap();
+    let pack = Pack::parse(&bytes).unwrap();
+    let firmware = super::Firmware::Gp107;
+    let mut workspace = Box::new(Workspace::new());
+    let inputs = Inputs {
+        region_base: 0x0001_7fe0_0000,
+        pmu_debug_word: 0,
+        nvdec_select_word: Some(1),
+        pmu_hwcfg: 0x400e_0100,
+        sec2_hwcfg: 0x2042_0100,
+        dpu_hwcfg: 0x400e_0100,
+    };
+    let mut image = vec![0xa5u8; 0x40_0000];
+    let mut composed = Composed::EMPTY;
+    let scratch_size = firmware
+        .scratch_bytes(&pack, inputs.nvdec_select_word)
+        .unwrap();
+    let mut scratch = vec![0xa5u8; scratch_size + 64];
+    firmware
+        .compose_into(
+            &pack,
+            &inputs,
+            &mut workspace,
+            &mut scratch,
+            &mut image,
+            &mut composed,
+        )
+        .unwrap();
+    assert_eq!(composed.count, 6);
+    assert_eq!(composed.total_bytes, 0x10_0000);
+    assert_eq!(composed.total_bytes, composed.request.logical_bytes);
+    assert_eq!(composed.request.allocation_bytes, 0x10_0000);
+    assert_eq!(composed.request.alignment, 0x4_0000);
+    assert_eq!(composed.request.attributes, [12, 12]);
+    for (index, expected) in [
+        FALCON_NVDEC,
+        FALCON_GPCCS,
+        FALCON_FECS,
+        FALCON_DPU,
+        FALCON_PMU,
+        FALCON_SEC2,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let placed = composed.clients[index].unwrap();
+        assert_eq!(placed.falcon_id, expected, "client {index}");
+        assert_eq!(word(&image, index * WPR_HEADER_BYTES), expected);
+    }
+    assert_eq!(word(&image, composed.count * WPR_HEADER_BYTES), u32::MAX);
+    assert!(image[composed.total_bytes as usize..]
+        .iter()
+        .all(|&byte| byte == 0xa5));
+    assert!(scratch[scratch_size..].iter().all(|&byte| byte == 0xa5));
+    let dpu = composed.clients[3].unwrap();
+    assert_eq!(dpu.falcon_id, FALCON_DPU);
+    assert_eq!(dpu.image_bytes, 72_960);
+    assert!(dpu.boot_descriptor);
+    // DPU boot descriptor: argc=1, argv = dmem_bytes(0x400e0100) - 0x20.
+    let descriptor = dpu.placement.bootloader_data_offset as usize;
+    assert_eq!(word(&image, descriptor + 0x4c), 1);
+    assert_eq!(word(&image, descriptor + 0x50), 0xffe0);
+    std::eprintln!(
+        "gp107 full WPR: clients={} total={:#x} logical={:#x} alloc={:#x} align={:#x} dpu_lsb={:#x} dpu_image={:#x} dpu_boot={:#x}",
+        composed.count,
+        composed.total_bytes,
+        composed.request.logical_bytes,
+        composed.request.allocation_bytes,
+        composed.request.alignment,
+        dpu.placement.lsb_offset,
+        dpu.placement.image_offset,
+        dpu.placement.bootloader_data_offset,
+    );
+    std::eprintln!(
+        "gp107 client lsb: {:?}",
+        composed.clients[..6]
+            .iter()
+            .map(|c| (c.unwrap().falcon_id, c.unwrap().placement.lsb_offset))
+            .collect::<Vec<_>>()
+    );
+    let region_bytes = u64::from(composed.request.allocation_bytes);
+
+    // Without NVDEC the image holds only the four compute clients (no DPU).
+    let no_video = Inputs {
+        nvdec_select_word: None,
+        ..inputs
+    };
+    let scratch_size = firmware.scratch_bytes(&pack, None).unwrap();
+    let mut scratch = vec![0xa5u8; scratch_size + 64];
+    let mut image = vec![0xa5u8; 0x40_0000];
+    let mut composed = Composed::EMPTY;
+    firmware
+        .compose_into(
+            &pack,
+            &no_video,
+            &mut workspace,
+            &mut scratch,
+            &mut image,
+            &mut composed,
+        )
+        .unwrap();
+    assert_eq!(composed.count, 4);
+    assert_eq!(composed.total_bytes, 0xc_0000);
+    assert_eq!(composed.request.allocation_bytes, 0xc_0000);
+    assert_eq!(composed.request.alignment, 0x4_0000);
+    for (index, expected) in [FALCON_GPCCS, FALCON_FECS, FALCON_PMU, FALCON_SEC2]
+        .into_iter()
+        .enumerate()
+    {
+        assert_eq!(
+            composed.clients[index].unwrap().falcon_id,
+            expected,
+            "client {index}"
+        );
+    }
+    assert!(image[composed.total_bytes as usize..]
+        .iter()
+        .all(|&byte| byte == 0xa5));
+    assert_eq!(
+        firmware.scratch_bytes(&pack, Some(0)),
+        Err(Error::Unsupported(Unsupported::NvdecAlternateRecords))
+    );
+
+    // Both WPR regions stage from the internal heap and roll back on NoSpace.
+    let full = Inputs {
+        region_base: 0,
+        ..inputs
+    };
+    let primary = 0x0001_df00_0000u64;
+    let end = primary + region_bytes;
+    let mut heap = crate::mmu::placement::InternalHeap::<4>::new(primary, end).unwrap();
+    let before = heap;
+    let mut scratch = vec![
+        0xa5u8;
+        firmware
+            .scratch_bytes(&pack, inputs.nvdec_select_word)
+            .unwrap()
+            + 64
+    ];
+    let mut image = vec![0xa5u8; 0x40_0000];
+    let mut composed = Composed::EMPTY;
+    assert_eq!(
+        super::stage_gp107(
+            &mut heap,
+            &pack,
+            &full,
+            &mut workspace,
+            &mut scratch,
+            &mut image,
+            &mut composed,
+        ),
+        Err(Error::Placement(crate::mmu::placement::Error::NoSpace))
+    );
+    assert_eq!(heap, before);
+
+    heap.initialize(primary - region_bytes, end).unwrap();
+    let mut regions = super::stage_gp107(
+        &mut heap,
+        &pack,
+        &full,
+        &mut workspace,
+        &mut scratch,
+        &mut image,
+        &mut composed,
+    )
+    .unwrap();
+    assert_eq!(regions.primary_address(), primary);
+    assert_eq!(regions.shadow_address(), primary - region_bytes);
+    assert_eq!(regions.primary.bytes, region_bytes);
+    assert_eq!(regions.shadow.bytes, region_bytes);
+    assert!(regions.heap_mut().free_ranges().is_empty());
+    assert_eq!(composed.count, 6);
+    regions.release().unwrap();
+    assert_eq!(heap.free_ranges(), &[(primary - region_bytes, end)]);
 }
 
 /// The image built from the real container for the traced V100: equal to the
@@ -1166,6 +1356,7 @@ fn compare_original_wpr_blob() {
             nvdec_select_word: Some(number(&inputs, "r21644") as u32),
             pmu_hwcfg: number(&inputs, "r10a108") as u32,
             sec2_hwcfg: number(&inputs, "r87108") as u32,
+            dpu_hwcfg: 0,
         };
         if gv100_inputs
             .nvdec_select_word
@@ -1892,6 +2083,7 @@ fn gv100_and_gp104_reject_malformed_loader_ranges_and_zero_dmem() {
                     nvdec_select_word: None,
                     pmu_hwcfg,
                     sec2_hwcfg,
+                    dpu_hwcfg: 0,
                 },
                 &mut workspace,
                 &mut scratch,

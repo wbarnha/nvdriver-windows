@@ -8,10 +8,16 @@
 //! the page tables/DMA descriptor from the staged `pascal_gp10x.bin` container.
 //!
 //! `run_stage_c_entry` is the StartDevice hook; it is behind the
-//! `Trial\PreGspStageC` registry value and is read-only: it reads BAR0 inputs
-//! and the ACR fuse twice, allocates/composes buffers and logs `PreGspStageC`,
-//! but issues no register write, PRAMIN upload or Falcon start. StartDevice
-//! still returns `STATUS_NOT_SUPPORTED` (Code 43) with or without the hook.
+//! `Trial\PreGspStageC` registry value. With that value alone it reads BAR0
+//! inputs and the ACR fuse twice, allocates/composes buffers and logs
+//! `PreGspStageC`, with no register write, PRAMIN upload or Falcon start. When
+//! `Trial\PreGspStageCUpload` is also present, `stage_c_upload` copies the
+//! prepared WPR primary/shadow, HS image and page tables through the PRAMIN
+//! window (framebuffer writes only; no Falcon start or WPR1/engine register) and
+//! logs `PreGspUpload`. StartDevice still returns `STATUS_NOT_SUPPORTED`
+//! (Code 43) with or without either value. `run_stage_d_entry` (behind
+//! `Trial\PreGspStageD`) and `stage_f_report` (behind `Trial\PreGspStageF`) are
+//! read-only diagnostic hooks that log `PreGspPmu` and `PreGspMem`.
 
 use crate::dma::{DmaAllocation, DEFAULT_DMA_MAX_PHYS};
 use crate::klog;
@@ -19,15 +25,21 @@ use crate::pci::MappedBar0;
 use core::mem::size_of;
 use nv_win_core::gpu::firmware_pack::Pack;
 use nv_win_core::gpu::firmware_unpack::Workspace;
+use nv_win_core::gpu::gp104_pmu_init;
 use nv_win_core::gpu::gp106_acr::{self, WprRegion};
 use nv_win_core::gpu::gp106_sec2_boot;
+use nv_win_core::gpu::gp106_upload;
 use nv_win_core::gpu::lsf_entry::AllocationRequest;
 use nv_win_core::gpu::nvdec_hs_run as hs;
 use nv_win_core::gpu::pre_gsp::pascal_images;
+use nv_win_core::gpu::pre_gsp::pmu_plan::{self, BoardFlags};
 use nv_win_core::gpu::pre_gsp::start::PreGspConfig;
+use nv_win_core::gpu::pre_gsp::state_probe::PreGspStateProbe;
+use nv_win_core::gpu::pre_gsp::wddm_plan;
 use nv_win_core::gpu::wpr_blob::{self, Composed, Firmware as WprFirmware, Inputs as WprInputs};
 use nv_win_core::gpu::ProbedIdentity;
 use nv_win_core::mmu::gp106_sec2::{Mapping, STORAGE_BYTES};
+use nv_win_core::mmu::pramin::Window;
 
 /// Highest framebuffer physical address accepted by the GP107 WPR/SEC2 path (`1 << 37`).
 pub(crate) const FB_MAX_PHYS: u64 = 0x1f_ffff_ffff;
@@ -57,6 +69,30 @@ const ERR_ACR: u32 = 5;
 const ERR_STATUS: u32 = 6;
 const ERR_MAPPING: u32 = 7;
 const ERR_LOADER: u32 = 8;
+const ERR_UPLOAD: u32 = 9;
+const ERR_PMU: u32 = 10;
+const ERR_WDDM: u32 = 11;
+
+fn pmu_error(error: pmu_plan::Error) -> StageCError {
+    match error {
+        pmu_plan::Error::MissingRole(role) => StageCError::new(ERR_ROLE, role.code()),
+        pmu_plan::Error::Unpack(_) => StageCError::new(ERR_PMU, 1),
+        pmu_plan::Error::Signature => StageCError::new(ERR_PMU, 2),
+        pmu_plan::Error::Loader(_) => StageCError::new(ERR_PMU, 3),
+        pmu_plan::Error::Layout => StageCError::new(ERR_PMU, 4),
+        pmu_plan::Error::Buffer => StageCError::new(ERR_PMU, 5),
+        pmu_plan::Error::Placement(status) => StageCError::new(ERR_PMU, status.0),
+    }
+}
+
+const fn upload_error_detail(error: gp106_upload::Error) -> u32 {
+    match error {
+        gp106_upload::Error::Buffer => 1,
+        gp106_upload::Error::Region => 2,
+        gp106_upload::Error::Overlap => 3,
+        gp106_upload::Error::Window(_) => 4,
+    }
+}
 
 const fn wpr_error_detail(error: wpr_blob::Error) -> u32 {
     match error {
@@ -182,6 +218,107 @@ pub(crate) struct StageCPrepared {
     pub hs_image: AlignedDma,
 }
 
+/// Host-prepared Stage D PMU layout and inputs. The instance block and surface
+/// live in the zeroed contiguous DMA buffer; no register is touched.
+#[allow(dead_code)]
+pub(crate) struct StageDPrepared {
+    pub plan: pmu_plan::PmuPlan,
+    pub buffer: AlignedDma,
+}
+
+/// Allocates the PMU framebuffer/instance DMA range and decodes the real PMU
+/// LS layout/image/signature into `pmu_ls_start::Inputs` with the default
+/// offline board flags. No register write or DMA transfer is issued.
+#[inline(never)]
+pub(crate) fn stage_d_prepare(
+    pack: &Pack<'_>,
+    chip_id: u32,
+) -> Result<StageDPrepared, StageCError> {
+    pack.validate_for_chip(chip_id)
+        .map_err(|role| StageCError::new(ERR_ROLE, role.code()))?;
+    let scratch_len = pmu_plan::scratch_bytes(pack).map_err(pmu_error)?;
+    let mut workspace_alloc =
+        unsafe { DmaAllocation::alloc_coherent(size_of::<Workspace>(), DEFAULT_DMA_MAX_PHYS) }
+            .ok_or(StageCError::new(ERR_ALLOC, 10))?;
+    let workspace: &mut Workspace =
+        unsafe { &mut *workspace_alloc.as_mut_ptr().cast::<Workspace>() };
+    let mut scratch = unsafe { AlignedDma::alloc(scratch_len, 4, DEFAULT_DMA_MAX_PHYS) }
+        .ok_or(StageCError::new(ERR_ALLOC, 11))?;
+    let surface = u64::from(gp104_pmu_init::SURFACE_BYTES)
+        .checked_next_multiple_of(4096)
+        .ok_or(StageCError::new(ERR_PMU, 6))?;
+    let total = gp104_pmu_init::INSTANCE_BYTES
+        .checked_add(surface)
+        .ok_or(StageCError::new(ERR_PMU, 6))?;
+    let buffer = unsafe { AlignedDma::alloc(total as usize, 4096, FB_MAX_PHYS) }
+        .ok_or(StageCError::new(ERR_ALLOC, 12))?;
+    let start = buffer.phys_addr();
+    let limit = start
+        .checked_add(total)
+        .ok_or(StageCError::new(ERR_PMU, 6))?;
+    let plan = pmu_plan::plan(
+        pack,
+        start,
+        limit,
+        scratch.as_mut_slice(),
+        workspace,
+        BoardFlags::default(),
+    )
+    .map_err(pmu_error)?;
+    if plan.framebuffer.end != limit {
+        return Err(StageCError::new(ERR_PMU, 7));
+    }
+    Ok(StageDPrepared { plan, buffer })
+}
+
+/// Gated `Trial\PreGspStageD` hook: loads the staged container, decodes the PMU
+/// LS layout and allocates the DMA-backed instance/surface range. Logs
+/// `PreGspPmu`: tag 2 with `[instance_address, surface_address,
+/// image_bytes | boot_vector << 32]` on success, tag 3 with `[code, detail, 0]`
+/// on preparation failure (tag 0 load status / tag 1 parse error). No register
+/// write, DMA transfer or PMU start occurs; StartDevice stays Code 43.
+///
+/// # Safety
+/// Must be called at `PASSIVE_LEVEL` from StartDevice.
+#[inline(never)]
+pub(crate) unsafe fn run_stage_d_entry(identity: &ProbedIdentity) {
+    let firmware = match unsafe { crate::firmware::load_driver_store_pascal_fw() } {
+        Ok(firmware) => firmware,
+        Err(status) => {
+            klog::record(b"PreGspPmu", 0, status.raw() as u32 as u64, 0, 0);
+            return;
+        }
+    };
+    let pack = match Pack::parse(firmware.as_slice()) {
+        Ok(pack) => pack,
+        Err(error) => {
+            klog::record(b"PreGspPmu", 1, u64::from(error.code()), 0, 0);
+            return;
+        }
+    };
+    match stage_d_prepare(&pack, identity.boot_id.chip_id) {
+        Ok(prepared) => {
+            let bytes_and_boot = u64::from(prepared.plan.image_bytes)
+                | (u64::from(prepared.plan.inputs.boot_vector) << 32);
+            klog::record(
+                b"PreGspPmu",
+                2,
+                prepared.plan.framebuffer.instance,
+                prepared.plan.framebuffer.surface,
+                bytes_and_boot,
+            );
+            drop(prepared);
+        }
+        Err(error) => klog::record(
+            b"PreGspPmu",
+            3,
+            u64::from(error.code),
+            u64::from(error.detail),
+            0,
+        ),
+    }
+}
+
 /// Learns the WPR allocation request by composing into a CPU staging buffer.
 #[inline(never)]
 fn wpr_request(
@@ -259,6 +396,7 @@ pub(crate) fn stage_c_prepare(
         nvdec_select_word: nvdec,
         pmu_hwcfg: config.pmu_hwcfg,
         sec2_hwcfg: config.sec2_hwcfg,
+        dpu_hwcfg: 0,
     };
     let scratch_bytes = WprFirmware::Gp102
         .scratch_bytes(pack, nvdec)
@@ -368,14 +506,50 @@ pub(crate) fn stage_c_prepare(
     })
 }
 
-/// StartDevice hook for the read-only Stage C preparation. Called only when
+/// Uploads the prepared WPR primary/shadow, ACR HS image and SEC2 page tables
+/// through the PRAMIN window. Writes framebuffer memory only; no Falcon is
+/// started and no WPR1/engine register is programmed.
+#[inline(never)]
+pub(crate) fn stage_c_upload(
+    prepared: &mut StageCPrepared,
+    bar0: &mut MappedBar0,
+) -> Result<(), StageCError> {
+    let mapping = prepared.mapping;
+    let region = prepared.wpr_region;
+    let acr_image = &prepared.acr.as_slice()[..prepared.acr_image_bytes];
+    let pages = prepared.pages.as_slice();
+    let mut window = Window::new();
+    gp106_upload::upload(
+        bar0,
+        &mut window,
+        &mapping,
+        region,
+        gp106_upload::Images {
+            hs: acr_image,
+            wpr: prepared.wpr_primary.as_mut_slice(),
+            logical_bytes: prepared.wpr_total_bytes,
+            pages,
+        },
+    )
+    .map_err(|error| StageCError::new(ERR_UPLOAD, upload_error_detail(error)))
+}
+
+/// StartDevice hook for the Stage C preparation. Called only when
 /// `Trial\PreGspStageC` is present; logs `PreGspStageC` with a result code,
 /// WPR addresses and total/clients (success) or error code/detail (failure).
+/// When `upload` is true (`Trial\PreGspStageCUpload` also present), the prepared
+/// images are uploaded through the PRAMIN window and `PreGspUpload` is logged.
+/// No register write occurs unless `upload` is true; no Falcon start occurs at
+/// all and the returned StartDevice status stays Code 43.
 ///
 /// # Safety
 /// Must be called at `PASSIVE_LEVEL` from StartDevice with a live BAR0 mapping.
 #[inline(never)]
-pub(crate) unsafe fn run_stage_c_entry(identity: &ProbedIdentity, bar0: &mut MappedBar0) {
+pub(crate) unsafe fn run_stage_c_entry(
+    identity: &ProbedIdentity,
+    bar0: &mut MappedBar0,
+    upload: bool,
+) {
     let firmware = match unsafe { crate::firmware::load_driver_store_pascal_fw() } {
         Ok(firmware) => firmware,
         Err(status) => {
@@ -392,7 +566,7 @@ pub(crate) unsafe fn run_stage_c_entry(identity: &ProbedIdentity, bar0: &mut Map
     };
     let config = PreGspConfig::read(bar0);
     match stage_c_prepare(bar0, &pack, identity.boot_id.chip_id, &config) {
-        Ok(prepared) => {
+        Ok(mut prepared) => {
             let region = prepared.wpr_region;
             let total_and_clients =
                 u64::from(prepared.wpr_total_bytes) | ((prepared.wpr_clients as u64) << 32);
@@ -403,6 +577,24 @@ pub(crate) unsafe fn run_stage_c_entry(identity: &ProbedIdentity, bar0: &mut Map
                 region.shadow,
                 total_and_clients,
             );
+            if upload {
+                match stage_c_upload(&mut prepared, bar0) {
+                    Ok(()) => klog::record(
+                        b"PreGspUpload",
+                        1,
+                        region.primary,
+                        region.shadow,
+                        u64::from(prepared.wpr_total_bytes),
+                    ),
+                    Err(error) => klog::record(
+                        b"PreGspUpload",
+                        0,
+                        u64::from(error.code),
+                        u64::from(error.detail),
+                        0,
+                    ),
+                }
+            }
             drop(prepared);
         }
         Err(error) => {
@@ -414,6 +606,50 @@ pub(crate) unsafe fn run_stage_c_entry(identity: &ProbedIdentity, bar0: &mut Map
                 0,
             );
         }
+    }
+}
+
+/// Read-only Stage F WDDM memory accounting from the BAR0 VRAM report and BAR1
+/// size. This is scaffolding for the future pre-GSP publication path; no
+/// adapter state is modified.
+#[inline(never)]
+pub(crate) fn stage_f_plan(
+    bar0: &MappedBar0,
+    bar1_bytes: u64,
+    reserved_bytes: u64,
+) -> Result<wddm_plan::WddmMemoryPlan, StageCError> {
+    let probe = PreGspStateProbe::read(bar0);
+    wddm_plan::plan(&probe, bar1_bytes, reserved_bytes).map_err(|error| {
+        StageCError::new(
+            ERR_WDDM,
+            match error {
+                wddm_plan::Error::VramUnknown => 1,
+                wddm_plan::Error::Bar1Missing => 2,
+                wddm_plan::Error::VramTooSmall => 3,
+            },
+        )
+    })
+}
+
+/// Gated `Trial\PreGspStageF` log hook: records the VRAM, reference local span
+/// and reference driver-own division the WDDM publication path would use.
+#[inline(never)]
+pub(crate) fn stage_f_report(bar0: &MappedBar0, bar1_bytes: u64) {
+    match stage_f_plan(bar0, bar1_bytes, 0) {
+        Ok(plan) => klog::record(
+            b"PreGspMem",
+            1,
+            plan.fb_bytes,
+            plan.reference_local_span,
+            plan.reference_division_own,
+        ),
+        Err(error) => klog::record(
+            b"PreGspMem",
+            0,
+            u64::from(error.code),
+            u64::from(error.detail),
+            0,
+        ),
     }
 }
 

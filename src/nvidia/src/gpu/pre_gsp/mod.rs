@@ -17,6 +17,7 @@ pub mod pmu_plan;
 pub mod start;
 pub mod state_probe;
 pub mod vbios_devinit;
+pub mod wddm_plan;
 
 use crate::gpu::chip_arch::ArchFamily;
 use crate::gpu::MmioAccess;

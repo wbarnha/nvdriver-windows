@@ -2948,13 +2948,26 @@ unsafe fn start_runtime(
             };
             nv_win_core::gpu::pre_gsp::start::attempt_start(&identity, &mut ops)
         };
-        // Diagnostic-only read-only Stage C preparation gate. The registry value is absent
-        // on an installed system; when present it logs `PreGspStageC` from DMA-backed,
-        // freshly composed WPR/ACR/loader buffers (allocations released before return) and
-        // still returns the preflight status unchanged. No register write, upload or Falcon
-        // start is issued.
+        // Diagnostic-only Stage C gate. The registry value is absent on an installed
+        // system; when present it logs `PreGspStageC` from DMA-backed, freshly composed
+        // WPR/ACR/loader buffers (allocations released before return) and still returns the
+        // preflight status unchanged. With `Trial\PreGspStageCUpload` also present it copies
+        // those buffers through the PRAMIN window (framebuffer writes only, `PreGspUpload`);
+        // no WPR1/engine register is written and no Falcon is started.
         if unsafe { driver_settings::trial_dword("PreGspStageC") }.is_some() {
-            unsafe { crate::pregsp::run_stage_c_entry(&identity, &mut ctx.bar0_map) };
+            let upload = unsafe { driver_settings::trial_dword("PreGspStageCUpload") }.is_some();
+            unsafe { crate::pregsp::run_stage_c_entry(&identity, &mut ctx.bar0_map, upload) };
+        }
+        // Diagnostic-only Stage D gate: allocates the DMA-backed PMU instance/surface
+        // range from the real container plan and logs PreGspPmu; no register write,
+        // DMA transfer or PMU start is issued.
+        if unsafe { driver_settings::trial_dword("PreGspStageD") }.is_some() {
+            unsafe { crate::pregsp::run_stage_d_entry(&identity) };
+        }
+        // Diagnostic-only read-only Stage F scaffolding: logs the VRAM/BAR1 based
+        // WDDM memory accounting without publishing or changing the adapter.
+        if unsafe { driver_settings::trial_dword("PreGspStageF") }.is_some() {
+            crate::pregsp::stage_f_report(&ctx.bar0_map, ctx.bar1_size);
         }
         return status.raw();
     }

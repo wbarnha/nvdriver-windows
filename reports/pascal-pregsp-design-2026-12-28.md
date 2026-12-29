@@ -131,11 +131,36 @@ five clients → `0xc6000` logical bytes, `0xe0000` allocation, `0x20000` alignm
 NVDEC → four clients (`GPCCS`, `FECS`, `PMU`, `SEC2`), `0x8d000` / `0xa0000`. The alternate
 NVDEC record selection (`0x21644` bit 0 clear) is refused as
 `Unsupported::NvdecAlternateRecords` because the container does not carry those records.
-DPU is not part of this image set: `wpr_blob` has no DPU client path, and on Linux the DPU
-is an auxiliary client of the PMU ACR task (`gp107_wpr::compose_pmu_clients`), so it needs
-its own REA-informed port. Hardware `hwcfg` values must be read from `0x10a108`/`0x87108`
-on the live card; the composed image contents do not depend on the WPR1/protected-range
-reads that remain Stage A/B work.
+This five-client set has no DPU; GP107's display processor is a separate auxiliary client of
+the PMU ACR task. Hardware `hwcfg` values must be read from `0x10a108`/`0x87108` on the live
+card; the composed image contents do not depend on the WPR1/protected-range reads that remain
+Stage A/B work.
+
+**GP107 six-client PMU ACR shadow (`wpr_blob::Firmware::Gp107`, `stage_gp107`, `[V]` 2026-12-29):**
+ported from the Linux GP107 reference (`gp107_wpr::compose_pmu_clients`): the `Gp102` records
+plus the display-processor client from the shared container — `DpuLsDesc` `0x114c290`
+(layout length `0x294`, version word at `+8` must be `4`), `DpuLsImage` `0x114c278`
+(72,960 decoded bytes), `DpuLsSig` `0x1147a60` (Falcon 1). With NVDEC registered the client
+order is NVDEC (4), GPCCS (3), FECS (2), DPU (1), PMU (0), SEC2 (7); the DPU is a packed
+monolithic image with lazy-bootstrap policy (owner Seven, `falcon_3a2` set, PMU is the only
+non-lazy client), `dma_context = 0`, `required = false`, and DMEM arguments at
+`dmem_bytes(dpu_hwcfg) - 0x20` (`_nv051216rm`, e.g. `0xffe0` for `dpu_hwcfg = 0x400e_0100`
+read from register `0x627108` on GP107). The DPU is dropped when NVDEC is not registered
+(four-client compute image GPCCS/FECS/PMU/SEC2, `0xc0000`), and the alternate NVDEC
+selection stays refused (`Unsupported::NvdecAlternateRecords`). Region rounding for
+`Firmware::Gp107` follows `WPR_ALIGNMENT = 0x40000` in the reference instead of the generic
+LSF 4 KiB/`0x20000` request: the six-client image is `0x100000` logical = allocation bytes,
+`0x40000` alignment, attributes `[12, 12]`, matching the reference
+`PMU_REGION_BYTES = 0x100000` and ACR `prepare_load` 256 KiB shadow/protected alignment.
+Measured on the real 582.78 container: six clients, total `0x100000`, DPU LSB `0x44800`,
+image `0x45000`, boot descriptor `0x56d00`, boot descriptor `argc = 1` and `argv = 0xffe0`;
+client LSBs `0x300` (NVDEC), `0x39300` (GPCCS), `0x3df00` (FECS), `0x44800` (DPU),
+`0x56e00` (PMU), `0xa0600` (SEC2). `stage_gp107` reserves both `0x100000` regions from
+`mmu::placement::InternalHeap` at `0x40000` alignment, composes at the granted primary
+address, rolls back on `NoSpace`, and release returns the free range. The real runtime PMU
+ACR still needs an input adapter (read `dpu_hwcfg` from `0x627108`, reserve `0x100000`
+aligned regions, stage the 6-client shadow, and issue the ACR load); the scaffold performs no
+hardware writes.
 
 **Region staging (`wpr_blob::stage_gp102`, `[V]`):** the GP104 staging path is generalized
 to `StagedRegions` (`Gp104Regions` / `Gp102Regions` aliases). `stage_gp102` reserves the
@@ -145,7 +170,8 @@ four without NVDEC) at the granted primary address, and releases both grants if
 composition fails (`NoSpace` leaves the heap unchanged). On the real container, staging at
 primary `0x1defe0000` grants `0x1defe0000` / `0x1def00000`; release returns the free range
 `0x1def00000..0x1df0c0000`, and the four-client case grants `0x1defe0000` / `0x1def40000`
-with a `0xa0000` region. DPU stays outside this image set as noted above.
+with a `0xa0000` region. DPU stays outside the five-client `Gp102` image set; the separate
+six-client GP107 PMU ACR shadow is composed by `Firmware::Gp107` / `stage_gp107` (above).
 
 **Stage C upload glue verified offline (`pascal_images::tests::staged_container_images_pass_stage_c_pramin_upload_with_mock_memory`, `[V]`):**
 on the real container this chains `wpr_blob::stage_gp102` (five-client WPR primary/shadow
@@ -200,6 +226,35 @@ and bounds, `align_within`, `AlignedDma` alignment/distinctness/pool balance, an
 preparation on the real 582.78 container: WPR `0xe0000` region at 128 KiB-aligned distinct
 addresses, 5 clients / `0xc6000` bytes, ACR 17,152 bytes, loader 512 bytes / entry `0xfd`,
 descriptor `0x20 == 1`, six page addresses, no overlapping spans, heap/pool returned.
+
+**Gated Stage C upload and kernel Stage D/F adapters landed (`kernel-wddm/src/pregsp.rs`,
+`kernel-wddm/src/dxgk.rs`, `tests/miniport/pregsp.rs`, `[V]` 2026-12-29):**
+`pregsp::stage_c_upload(prepared, bar0)` drives `gp106_upload::upload` through a
+`pramin::Window` with the prepared WPR/ACR/SEC2 buffers and logs `PreGspUpload`
+`[1, primary_bytes, shadow_bytes, total]` on success or `[0, code, detail, 0]` on failure
+(`ERR_UPLOAD = 9` maps `pramin`/upload errors). It is gated in StartDevice by
+`Trial\PreGspStageC` plus `Trial\PreGspStageCUpload`; with the upload gate absent the
+preparation path stays read-only, and with it present the path only writes PRAMIN-visible
+framebuffer memory (no Falcon start, no WPR1/FB register writes). The host-mock test
+`stage_c_upload_runs_through_pramin_window_on_host_mock` uses an 8 MiB synthetic flat BAR0
+mapping with distinct physical DMA addresses and the real container: upload succeeds,
+WPR total stays `0xc6000`, and dropping the prepared set returns the pool balance.
+
+Stage D kernel adapter: `pregsp::stage_d_prepare(pack, chip_id)` validates the role set,
+allocates a zeroed contiguous DMA range (`INSTANCE_BYTES + 4096-aligned SURFACE_BYTES`,
+`0x20f000` bytes) for the PMU instance/surface, allocates scratch + workspace, and calls
+`pre_gsp::pmu_plan::plan` with the DMA base/limit and default board flags. It checks the
+returned framebuffer ends exactly at the DMA range end, so `plan.inputs.instance_address` /
+`surface_address` / `surface_bytes` refer to live DMA memory; no register or DMA transfer is
+issued. `stage_d_prepare_places_pmu_layout_with_kernel_dma` covers the real container
+(`0x20f000` buffer, 4 KiB-aligned instance, `+0x7000` surface, `+0x20f000` end, boot vector
+`0x5e00`, OS word `0x0249_8436`, image 300,288 B, loader 255/300,032 B, sig v2, all-zero
+buffer, pool balanced). `run_stage_d_entry` is the StartDevice diagnostic hook behind
+`Trial\PreGspStageD`: it loads/parses the container, calls `stage_d_prepare`, logs `PreGspPmu`
+tag 2 `[instance_address, surface_address, image_bytes | boot_vector << 32]` (or tag 3
+`[code, detail, 0]`; tag 0 load status / tag 1 parse error), drops the allocations and
+returns Code 43. The transport call (PMU start/INIT delivery) still needs the live kernel
+`pmu_ls_start::Io`/`pmu_fbq::Io` service adapter.
 
 ### Stage D - PMU LS start
 1. Build the PMU LS image from `PmuLsLayout/Image/Sig` in the WPR region.
@@ -258,6 +313,28 @@ attempt the existing WDDM publication path (VidMm VRAM/MMU segments, BARs, inter
 model for this: no GSP session exists on pre-GSP Pascal. This is the largest open piece of
 #86; until it exists StartDevice returns `STATUS_NOT_SUPPORTED` and the GPU stays Code 43.
 
+**Stage F read-only scaffolding landed (`pre_gsp/wddm_plan.rs`, `pregsp::stage_f_plan` /
+`stage_f_report`, `[V]` 2026-12-29):** `wddm_plan::plan(probe, bar1_bytes, reserved_bytes)`
+turns the read-only `PreGspStateProbe` VRAM decode (`0x100ce0`, e.g. `0x2b` -> 4 GiB) and
+BAR1 size into the memory accounting the future Pascal publication needs: `fb_bytes`,
+caller-supplied `reserved_bytes`, and `windows_local_upper_bound = fb_bytes - reserved_bytes`
+(rejected below a 256 MiB local budget), plus reference values from the GSP-era
+`segments::division`/`local_span`/`aperture_bytes` helpers so the pre-GSP division can be
+compared against them once REA pins it down. `pregsp::stage_f_plan(bar0, bar1_bytes,
+reserved_bytes)` reads the probe through `MappedBar0`; `stage_f_report(bar0, bar1_bytes)` logs
+`PreGspMem` `[1, fb_bytes, reference_local_span, reference_division_own]` or
+`[0, code, detail, 0]` (`ERR_WDDM = 11`; detail 1 `VramUnknown`, 2 `Bar1Missing`, 3
+`VramTooSmall`). StartDevice calls it only when `Trial\PreGspStageF` is present; the path
+only reads registers and writes a klog record — no adapter, segment, VidMm allocation or
+DXGK callback result changes, and StartDevice still returns Code 43. Host tests cover the
+4 GiB plan (`local_span`/`division` reference fields), unreadable VRAM and missing BAR1.
+Remaining Stage F work (design): replace the GSP-derived `ctx.fb_bytes` /
+`rm_server.system_memory_bytes` / `coherent_aperture_bytes` assumption in `dxgk.rs`
+(`query_segments` and UMDRIVERPRIVATE wide-memory fields require `GspAbiVersion::R620`,
+which Pascal does not have), publish a Pascal adapter-info/VRAM/segment set from this plan,
+wire BAR1 host aperture and the pre-GSP identity without a GSP session, and add
+StopDevice/RemoveDevice unwinding.
+
 ## 4. Stage gates and logging
 
 `PreGspStage` (`Card=0`, `Firmware=1`, `HardwareBoot=2`, `Inputs=3`) and `PreGspStop` codes
@@ -273,7 +350,13 @@ are stable numbers carried in the `PreGspStop` klog record:
 `PreGspProbe` keeps the two read-only card/protection lines; `PreGspCfg` records the four
 Falcon/fuse inputs (`debug_word`, `pmu_hwcfg`, `sec2_hwcfg`, `nvdec_select`); `PreGspFw` records
 `loaded | parsed<<8`, record count, the first SHA-256 word of the source driver, and
-`error_code<<32 | error_detail`. No record is emitted for a start path that succeeded,
+`error_code<<32 | error_detail`. Diagnostic trial records (only when the corresponding
+`Trial\PreGspStage*` value is present): `PreGspStageC` (Stage C preparation result/code),
+`PreGspUpload` (gated PRAMIN upload result `[1, primary, shadow, total]` or
+`[0, code, detail, 0]`), `PreGspPmu` (Stage D plan `[2, instance, surface, image_bytes |
+boot_vector<<32]` or failure tags), and `PreGspMem` (Stage F memory plan `[1, fb_bytes,
+reference_local_span, reference_division_own]` or `[0, code, detail, 0]`). None of these
+changes the Code 43 result. No record is emitted for a start path that succeeded,
 because none exists yet. Each future hardware stage adds its own `PreGspStage`/stop pair and
 klog receipt before the next stage is attempted; every stage refuses if its precondition or
 completion token is missing.

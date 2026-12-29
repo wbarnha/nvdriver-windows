@@ -130,9 +130,40 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
   8 ROP, nonctx 2,472 B, bundle 7,680 B, ctx 6,216 B, method 12,288 B, golden
   `(OK, step 7, unload_failed=false)`. `gr_fecs_start` remains the GV100 sequence; GP107
   FECS/GPCCS bootstrap/start and GP107 GR tables need REA/port.
-- Gap: DPU is not in `wpr_blob` (Linux GP107 loads it as a PMU ACR auxiliary client via
-  `gp107_wpr::compose_pmu_clients`; needs its own REA-informed port); kernel DMA/IOMMU +
-  BAR2/PRAMIN services and WPR bounds reads remain too.
+- Post-Stage-E work (2026-12-29, one follow-up commit):
+  - Gated Stage C upload (`Trial\PreGspStageCUpload`): `pregsp::stage_c_upload` drives
+    `gp106_upload::upload` through `pramin::Window` with the prepared WPR/ACR/SEC2 buffers,
+    logs `PreGspUpload` `[1, primary, shadow, total]` / `[0, code, detail, 0]`; framebuffer
+    writes only (no Falcon start, no WPR1/engine register). Host-mock test on an 8 MiB
+    synthetic BAR0 map: upload succeeds, WPR total `0xc6000`, pool balanced.
+  - Stage D kernel adapter (`pregsp::stage_d_prepare`): validates the container, allocates
+    zeroed contiguous DMA (`INSTANCE_BYTES + 4096-aligned SURFACE_BYTES = 0x20f000`), runs
+    `pmu_plan::plan` against `[start, start+0x20f000)`, checks exact placement; test verifies
+    buffer size, 4 KiB-aligned instance, `+0x7000` surface, `+0x20f000` end, inputs/vector/OS
+    word/image/loader/sig, zeroed buffer and pool balance. StartDevice hook
+    `run_stage_d_entry` behind `Trial\PreGspStageD` logs `PreGspPmu` tag 2
+    `[instance, surface, image_bytes | boot_vector<<32]` or failure tags (0 load, 1 parse,
+    3 prepare `[code, detail]`); no register write or PMU transport.
+  - Stage F WDDM scaffold (`pre_gsp/wddm_plan.rs`, `pregsp::stage_f_plan`/`stage_f_report`,
+    `Trial\PreGspStageF`): read-only `PreGspStateProbe` VRAM decode (`0x100ce0`) + BAR1 ->
+    `fb_bytes`, reserved-aware `windows_local_upper_bound` (>= 256 MiB), GSP-era reference
+    `local_span`/`division`/`aperture`; logs `PreGspMem` `[1, fb_bytes, span, own]` or
+    `[0, 11, detail, 0]` (detail 1 VRAM unknown, 2 BAR1 missing, 3 VRAM too small). No
+    adapter publication; Code 43 unchanged. `dxgk.rs` remaining blockers documented:
+    `coherent_aperture_bytes` requires GSP ABI R620, `ctx.fb_bytes` comes only from a GSP
+    session, and pre-GSP segments/host aperture/interrupts need Pascal code.
+  - GP107 six-client PMU ACR shadow (`wpr_blob::Firmware::Gp107`, `stage_gp107`): adds
+    `FALCON_DPU = 1`, `Inputs::dpu_hwcfg` (register `0x627108`), `DPU_ARGUMENT_BYTES = 0x20`,
+    `GP107_RECORDS` (`DpuLsDesc` `0x114c290` len `0x294` v4, `DpuLsImage` `0x114c278`,
+    `DpuLsSig` `0x1147a60`), client order NVDEC/GPCCS/FECS/DPU/PMU/SEC2 with lazy DPU and
+    DMEM arguments `dmem_bytes(dpu_hwcfg)-0x20`; GP107 rounding = 0x40000-aligned region
+    (`0x100000` logical=allocation, attrs `[12,12]`; compute-only `0xc0000`). Real-container
+    test verifies six clients, headers/terminator, DPU image 72,960 B / `argc=1` /
+    `argv=0xffe0`, LSBs `0x300/0x39300/0x3df00/0x44800/0x56e00/0xa0600`, compute fallback,
+    alternate-NVDEC refusal, `stage_gp107` `NoSpace` rollback and release.
+- Gap: the six-client PMU ACR shadow is only a core composer/staging plan — no live PMU ACR
+  input adapter yet (`dpu_hwcfg` read from `0x627108`, 0x100000-aligned region reservation,
+  SG/SEC2 boot); kernel DMA/IOMMU + BAR2/PRAMIN services and WPR bounds reads remain too.
 - Validation after Stage B (`[V]`, `target\validate-after-stageb-final.log`):
   `tools\validate_all.ps1` with LLVM on `PATH` **ALL 6/6 GATES PASSED** (fmt, clippy
   `-D warnings`, workspace + miniport 443 tests + Python gate tests, release `.sys`
@@ -186,6 +217,17 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
   `gr_plan` tests + `gp104_gr_boot::tests::staged_container_netlist_drives_init_gr_and_create_golden`
   passed with `NV_WIN_PASCAL_FIRMWARE=target\pascal-fw\pascal_gp10x.bin` (4 GPC/20 TPC/
   8 ROP, nonctx 2,472 B, bundle 7,680 B, ctx 6,216 B, method 12,288 B, golden OK step 7).
+- Validation after Stage C upload / Stage D+F kernel adapters / GP107 six-client PMU ACR
+  shadow (`[V]`, `target\validate-after-stage-f.log`): `tools\validate_all.ps1` with LLVM on
+  `PATH` **ALL 6/6 GATES PASSED** (fmt, clippy `-D warnings`, workspace tests + miniport
+  450 tests + Python gate tests, release `.sys` 697,856 bytes, PE gate `passed: true`,
+  largest stack 952 B, 0 SIMD). With `NV_WIN_PASCAL_FIRMWARE=target\pascal-fw\pascal_gp10x.bin`:
+  miniport `pregsp` 7 tests (including `stage_d_prepare_places_pmu_layout_with_kernel_dma`,
+  `stage_f_plan_uses_probe_vram_and_bar1`,
+  `stage_c_upload_runs_through_pramin_window_on_host_mock`),
+  `wpr_blob::tests::gp107_six_client_image_composes_and_stages_from_staged_container`
+  (six clients, `0x100000`/`0x40000`, DPU 72,960 B `argc=1`/`argv=0xffe0`, compute fallback
+  `0xc0000`, staging rollback/release), and `gp102_full_client...` passed.
 
 ## Work plan
 

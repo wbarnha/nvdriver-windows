@@ -98,6 +98,24 @@ approval; no test-signing needed for this investigation.
   a swap with a known-good 40 Gbps TB3 cable and the laptop's other TB3 port are still
   untested physically (not done; investigation held by user decision).
 
+## PM-off soak run, 29 December 2026 01:28:30–01:31:57
+
+- **Changes applied (reversible, no reboot):** `MSPower_DeviceEnable` set `False` for
+  `8086:15BF`, `8086:15D4` and `8086:15C1` (previously all `True`); PCIe ASPM set to
+  `Off` on AC and DC (previously AC `Off`, DC `Maximum power savings`).
+- **Run:** `Invoke-FurMarkStress.ps1 -DurationSec 180 -Demo furmark-vk` concurrently with
+  `Watch-DockLink.ps1 -DurationSec 195`. Artifacts:
+  `C:\Users\willi\dock-drivers\logs\stress\pmoff-20261229-012830\`.
+- **Result:** FurMark 64 samples, 100% GPU util, peak 70 °C, elapsed 198.4 s, exit
+  `-1073741819` at teardown (same benign teardown code as earlier passing runs); GPU OK
+  after (57 °C -> 56 °C P8). Watch: `link_disconnects(9003)=0`, `rtd3_enter(9007)=0`,
+  `rtd3_exit(9008)=0`, `event14=0`, `gpu_end=OK/CM_PROB_NONE`. No RTD3 events occurred
+  because the NHI stayed in D0.
+- **Interpretation:** encouraging but a single 3-minute pass is not proof of a fix; earlier
+  runs also had 300 s passes with PM enabled while other runs dropped at 16–149 s. Settings
+  are kept PM-off/ASPM-off for now by user decision; originals for restore: all three TB
+  devices `True`, ASPM DC index `2` (AC `0`).
+
 ## Deliverables
 
 - A table of runs with time-to-drop, negotiated link speed/width, GPU clocks/temp/power at

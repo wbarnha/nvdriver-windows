@@ -152,3 +152,120 @@ fn stage_c_prepare_composes_with_kernel_adapters_and_host_mocks() {
     host::use_distinct_phys(false);
     assert_eq!(host::pool_balance(), before);
 }
+
+/// Allocates the Stage D PMU instance/surface DMA range from the real container
+/// plan and checks its placement and inputs.
+#[test]
+fn stage_d_prepare_places_pmu_layout_with_kernel_dma() {
+    let Some(path) = std::env::var_os("NV_WIN_PASCAL_FIRMWARE") else {
+        std::eprintln!("NV_WIN_PASCAL_FIRMWARE unset; skipping");
+        return;
+    };
+    let bytes = std::fs::read(path).unwrap();
+    let pack = Pack::parse(&bytes).unwrap();
+    let before = host::pool_balance();
+    host::use_distinct_phys(true);
+    let prepared = stage_d_prepare(&pack, 0x137).expect("Stage D PMU preparation");
+    assert_eq!(prepared.buffer.as_slice().len(), 0x20_f000);
+    assert_eq!(
+        prepared.plan.framebuffer.instance,
+        prepared.buffer.phys_addr()
+    );
+    assert_eq!(
+        prepared.plan.framebuffer.surface,
+        prepared.plan.framebuffer.instance + 0x7000
+    );
+    assert_eq!(
+        prepared.plan.framebuffer.end,
+        prepared.plan.framebuffer.instance + 0x20_f000
+    );
+    assert_eq!(prepared.plan.framebuffer.instance % 4096, 0);
+    assert_eq!(
+        prepared.plan.inputs.instance_address,
+        prepared.plan.framebuffer.instance
+    );
+    assert_eq!(
+        prepared.plan.inputs.surface_address,
+        prepared.plan.framebuffer.surface
+    );
+    assert_eq!(
+        prepared.plan.inputs.surface_bytes,
+        gp104_pmu_init::SURFACE_BYTES
+    );
+    assert_eq!(
+        prepared.plan.inputs.boot_vector,
+        pmu_plan::GP107_BOOT_VECTOR
+    );
+    assert_eq!(prepared.plan.inputs.os_version, pmu_plan::GP107_OS_VERSION);
+    assert_eq!(prepared.plan.image_bytes, 300288);
+    assert_eq!(prepared.plan.loader.bootloader_size, 255);
+    assert_eq!(prepared.plan.loader.app_size, 300032);
+    assert_eq!(prepared.plan.signature_version, 2);
+    assert!(prepared.buffer.as_slice().iter().all(|&byte| byte == 0));
+    drop(prepared);
+    host::use_distinct_phys(false);
+    assert_eq!(host::pool_balance(), before);
+}
+
+/// Stage F read-only memory accounting uses the probe VRAM word and BAR1 size.
+#[test]
+fn stage_f_plan_uses_probe_vram_and_bar1() {
+    let mut mapped = unsafe { MappedBar0::map(test_bar()) }.expect("mock MmMapIoSpace allocates");
+    mapped.write32(0x0010_0ce0, 0x2b).unwrap(); // 4 GiB usable VRAM
+    let plan = stage_f_plan(&mapped, 256 << 20, 64 << 20).expect("4 GiB plan");
+    assert_eq!(plan.fb_bytes, 4 << 30);
+    assert_eq!(plan.windows_local_upper_bound, (4 << 30) - (64 << 20));
+    assert_eq!(plan.bar1_bytes, 256 << 20);
+    assert_eq!(
+        plan.reference_local_span,
+        nv_win_core::segments::local_span(256 << 20, 4 << 30)
+    );
+    assert_eq!(
+        plan.reference_division_own,
+        nv_win_core::segments::division(4 << 30).own
+    );
+    // Unreadable VRAM word stops at PreGspMem error detail 1.
+    mapped.write32(0x0010_0ce0, u32::MAX).unwrap();
+    let error = stage_f_plan(&mapped, 256 << 20, 0).unwrap_err();
+    assert_eq!((error.code, error.detail), (11, 1));
+    // Missing BAR1 stops at detail 2.
+    mapped.write32(0x0010_0ce0, 0x2b).unwrap();
+    let error = stage_f_plan(&mapped, 0, 0).unwrap_err();
+    assert_eq!((error.code, error.detail), (11, 2));
+    unsafe { mapped.unmap() };
+}
+
+/// Exercises the gated PRAMIN upload against the flat synthetic BAR0 mapping:
+/// `stage_c_upload` must succeed, leave the DMA buffers owned by the prepared
+/// set, and release everything on drop.
+#[test]
+fn stage_c_upload_runs_through_pramin_window_on_host_mock() {
+    let Some(path) = std::env::var_os("NV_WIN_PASCAL_FIRMWARE") else {
+        std::eprintln!("NV_WIN_PASCAL_FIRMWARE unset; skipping");
+        return;
+    };
+    let bytes = std::fs::read(path).unwrap();
+    let pack = Pack::parse(&bytes).unwrap();
+    let before = host::pool_balance();
+    host::use_distinct_phys(true);
+    let bar = PciResourceBar {
+        bar_index: 0,
+        flags: 0,
+        physical_address: 0x2000_0000,
+        size: 0x0080_0000,
+    };
+    let mut mapped = unsafe { MappedBar0::map(bar) }.expect("mock MmMapIoSpace allocates");
+    mapped.write32(REG_FUSE_10AC08, 0).unwrap();
+    mapped.write32(REG_PMU_HWCFG_10A108, 0x400e_0100).unwrap();
+    mapped.write32(REG_SEC2_HWCFG_87108, 0x2042_0100).unwrap();
+    mapped.write32(REG_NVDEC_SELECT_21644, 1).unwrap();
+    let config = PreGspConfig::read(&mapped);
+    let mut prepared = stage_c_prepare(&mut mapped, &pack, 0x137, &config)
+        .expect("Stage C preparation must pass on the real container");
+    stage_c_upload(&mut prepared, &mut mapped).expect("PRAMIN upload must succeed");
+    assert_eq!(prepared.wpr_total_bytes, 0xc6000);
+    drop(prepared);
+    unsafe { mapped.unmap() };
+    host::use_distinct_phys(false);
+    assert_eq!(host::pool_balance(), before);
+}

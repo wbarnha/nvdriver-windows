@@ -37,6 +37,18 @@ returns `STATUS_NOT_SUPPORTED` (Code 43). Everything below M0 is planned work.
   FECS/GPCCS records and decodes the real 90,504-byte netlist into `NetlistInitLists`;
   env-gated test drives `gp104_gr_boot::init_gr` + `create_golden` with the mock P4 GR
   model (4 GPC/20 TPC/8 ROP, golden OK step 7).
+- Stage C upload / Stage D kernel adapter / Stage F scaffold / GP107 six-client PMU ACR
+  shadow (follow-up commit, 2026-12-29): `pregsp::stage_c_upload` gated by
+  `Trial\PreGspStageCUpload` (PRAMIN window upload, `PreGspUpload` record);
+  `pregsp::stage_d_prepare` allocates the real `0x20f000` PMU instance/surface DMA range
+  and calls `pmu_plan::plan` (`PreGspPmu` behind `Trial\PreGspStageD` via
+  `run_stage_d_entry`); `pre_gsp::wddm_plan::plan` + `pregsp::stage_f_plan` /
+  `stage_f_report` log `PreGspMem` (`Trial\PreGspStageF`, read-only: VRAM from `0x100ce0`,
+  BAR1, upper bound and GSP-era reference spans); `wpr_blob::Firmware::Gp107` /
+  `stage_gp107` compose and stage the six-client GP107 PMU ACR shadow (NVDEC, GPCCS, FECS,
+  DPU, PMU, SEC2; `0x100000` logical/allocation, `0x40000` alignment) from the shared
+  container, with real-container tests. StartDevice still returns Code 43 and does no
+  hardware writes.
 - Ported but not wired to StartDevice: `gp106_acr`, `gp106_wpr`, `wpr_blob`,
   `gp106_sec2_boot/control/run`, `gp106_upload`, `acr_load`, `gp104_pmu_init`,
   `gp104_sec2`, `gp106_gr_init`, `gr_fecs_start`, `gr_golden`, etc. (offline/unit-tested).
@@ -84,6 +96,14 @@ returns `STATUS_NOT_SUPPORTED` (Code 43). Everything below M0 is planned work.
   stop/start cycle and the TB link-drop path without bugchecking the PnP worker.
 - This is the largest engineering step; the current `kernel-wddm` is heavily tied to
   GSP-RM/Blackwell2 and needs a Pascal native backend.
+- Read-only groundwork landed 2026-12-29: `pre_gsp::wddm_plan` derives `fb_bytes`,
+  a reserved-byte-aware local upper bound, and GSP-era reference spans from the
+  `PreGspStateProbe` VRAM word and BAR1; `pregsp::stage_f_report` logs `PreGspMem` behind
+  `Trial\PreGspStageF`. Remaining blockers identified in `dxgk.rs`: `query_segments` /
+  UMDRIVERPRIVATE wide-memory fields depend on `GspAbiVersion::R620`
+  (`coherent_aperture_bytes` returns `None` otherwise), `ctx.fb_bytes` is only populated
+  from a GSP session's `static_info.fb_length`, and the pre-GSP division of VRAM, BAR1 host
+  aperture and interrupt setup still need Pascal-specific publication code.
 
 ### M4 — Compute/graphics engine + user-mode interface
 - FIFO channel/runlist, GR context, compute and 3D classes, engine discovery for WDDM.

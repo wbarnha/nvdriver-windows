@@ -16,6 +16,7 @@ pub(crate) const TRACED: Gv100Inputs = Gv100Inputs {
     nvdec_select_word: Some(1),
     pmu_hwcfg: 0x400e_0100,
     sec2_hwcfg: 0x2042_0100,
+    dpu_hwcfg: 0,
 };
 
 pub(crate) struct Allocation {
