@@ -156,16 +156,27 @@ Create under the driver's `Parameters` key (exact path per installer); use
    framebuffer memory through PRAMIN only (no Falcon start, no WPR1/engine
    register). If the dock misbehaves, power-cycle the dock PSU.
 
-Do not add any other trial value until the matching implementation exists and
-is reviewed.
+Do not add `Trial\PreGspStageCRun` or `Trial\PreGspStageDRun` in Phase 2:
+`PreGspStageCRun` (requires Stage C + Stage CUpload) actually runs the SEC2 HS
+runner (register writes, reset/bind/load/start/halt) and logs `PreGspSec2`;
+`PreGspStageDRun` additionally starts the Stage D PMU only after `PreGspSec2`
+reports a verified receipt (`[1, 0, 0, saved_irq | word_582<<32 | verified bit 63]`)
+and logs `PreGspPmuStart`. Both are implemented and host-mocked offline, but
+Stage C still uses `DmaAllocation` host-memory regions as stand-ins for VRAM and
+the GP107 PTOP/PMU start sequence is not hardware-verified; do not enable either
+key on real hardware until the VRAM/FB allocator ownership and a reviewed live
+test are in place.
 
 ### Phase 3 — future live stages (not yet ready; do not attempt yet)
 
-Only after each stage's services are implemented and validated offline:
-MC/devinit writes, SEC2 HS runner live services/timer, PMU start, FECS/GPCCS
-and GR, then Stage F publication. Each stage requires a fresh boot with one
-new receipt, a 2 s driver timeout budget, clean unwinding, and dock PSU
-power-cycle on hang. No live hardware writes have been validated yet.
+Only after the VRAM/FB allocation owner exists (Stage C currently uses DMA
+host memory placeholders) and each stage is reviewed: `Trial\PreGspStageCRun`
+(SEC2 HS runner: reset, bind, PDB publish, loader, start, halt; logs
+`PreGspSec2`), `Trial\PreGspStageDRun` (PMU start only after `PreGspSec2`
+verified receipts; logs `PreGspPmuStart`), MC/devinit writes, FECS/GPCCS and
+GR, then Stage F publication. Each stage requires a fresh boot with one new
+receipt, clean unwinding, and dock PSU power-cycle on hang. No live hardware
+writes have been validated yet.
 
 ## 4. Data to record per run
 

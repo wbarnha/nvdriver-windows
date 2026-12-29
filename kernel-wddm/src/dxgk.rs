@@ -2956,7 +2956,19 @@ unsafe fn start_runtime(
         // no WPR1/engine register is written and no Falcon is started.
         if unsafe { driver_settings::trial_dword("PreGspStageC") }.is_some() {
             let upload = unsafe { driver_settings::trial_dword("PreGspStageCUpload") }.is_some();
-            unsafe { crate::pregsp::run_stage_c_entry(&identity, &mut ctx.bar0_map, upload) };
+            let run_sec2 =
+                upload && unsafe { driver_settings::trial_dword("PreGspStageCRun") }.is_some();
+            let run_pmu =
+                run_sec2 && unsafe { driver_settings::trial_dword("PreGspStageDRun") }.is_some();
+            unsafe {
+                crate::pregsp::run_stage_c_entry(
+                    &identity,
+                    &mut ctx.bar0_map,
+                    upload,
+                    run_sec2,
+                    run_pmu,
+                )
+            };
         }
         // Diagnostic-only Stage D gate: allocates the DMA-backed PMU instance/surface
         // range from the real container plan and logs PreGspPmu; no register write,

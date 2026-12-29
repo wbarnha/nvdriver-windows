@@ -57,6 +57,13 @@ returns `STATUS_NOT_SUPPORTED` (Code 43). Everything below M0 is planned work.
   and Stage F `SegmentPlan` type 2/5/11 descriptor preview (`PreGspSeg` behind
   `Trial\PreGspStageF`) plus `dxgk::write_pre_gsp_segments` (no R620/GSP dependency,
   host-tested, not yet wired). Test plan: `gtx1050-hardware-test-plan-2026-12-29.md`.
+- Third follow-up (2026-12-29): `kernel-wddm/src/sec2.rs` `KernelSec2Io` SEC2 HS-runner
+  service adapter (register/timer/pause, TLB publish/invalidate, ownership retirement),
+  `run_stage_c_runner` receipt verification and `Trial\PreGspStageCRun` /
+  `Trial\PreGspStageDRun` gated wiring: Stage D PMU start (`gp104_pmu_init::start` through
+  `PmuIo`, pooled `Transport`) runs only after a verified `PreGspSec2` receipt. Host
+  tests cover a full simulated-bus runner success/recovery. Still no live writes enabled;
+  real VRAM/FB allocation ownership is required before these Trial keys are safe.
 - Ported but not wired to StartDevice: `gp106_acr`, `gp106_wpr`, `wpr_blob`,
   `gp106_sec2_boot/control/run`, `gp106_upload`, `acr_load`, `gp104_pmu_init`,
   `gp104_sec2`, `gp106_gr_init`, `gr_fecs_start`, `gr_golden`, etc. (offline/unit-tested).

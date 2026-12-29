@@ -276,6 +276,38 @@ size)` reproduces the GP107 ACR descriptor constraints (size != 0, shadow/protec
 (`0x100000`/`0x40000`/attrs `[12,12]`, six clients; `0xc0000`, four clients without NVDEC).
 The real-container test covers both modes plus misaligned/short-buffer refusals.
 
+**Gated SEC2 HS runner + Stage D PMU start wiring (`kernel-wddm/src/sec2.rs`,
+`kernel-wddm/src/pregsp.rs`, `[V]` 2026-12-29):** `KernelSec2Io<'a, R: RegisterIo>`
+implements the runner's `RegisterIo`, `gp106_sec2_control::Io` (QPC deadlines, 4 s budget,
+`delay_us` via `KeStallExecutionProcessor`), `gp106_sec2_tlb::Io` (flush/invalidate timer,
+thread-timeout reset, idle timeout diagnostic), `control::Retire` (idempotent ownership
+stage transitions) and `gp106_sec2_run::Services`. `create_space` records the instance/space/
+pinned stages already owned by Stage C; `map_image` requires the uploaded flag and runs
+`gp106_sec2_tlb::publish` (framebuffer flush, PDB invalidate at `mapping.address(1)`, flush);
+`Service`/`Executed` statuses are kept distinct. `run_stage_c_runner` reads `PMC_BOOT_0`
+(register 0) and the PTOP/FIFO SEC2 inputs (`gp106_sec2_inputs::read`), builds
+`boot::Loader` from the prepared loader bytes, runs `gp106_sec2_run::run`, always calls
+`State::finish`, and marks `Sec2Receipt.verified` only when run and finish both return OK,
+`state.completion == Some(OK)`, the IRQ mask was restored and every resource retired.
+`run_stage_c_entry` gates this behind `Trial\PreGspStageC` + `PreGspStageCUpload` +
+`PreGspStageCRun`, logging `PreGspSec2` tag 1 `[run_status, finish_status, saved_irq |
+word_582<<32 | verified<<63]` (or tag 2/tag 0 style failures as `[0, ERR_SEC2, detail,
+0]`). `run_stage_d_pmu_start` is called only when `Trial\PreGspStageDRun` is present **and**
+the SEC2 receipt is verified (`PreGspPmuStart` `[1, falcon_value, cpu_frequency_hz, 0]`
+or `[0, code, detail, 0]`; without a verified receipt it logs `[0, 13, 1, 0]` and does not
+touch the PMU). It allocates the Stage D plan/tables and drives `gp104_pmu_init::start`
+through `pmu::PmuIo` with a `Transport::for_pascal` stored in a contiguous pool allocation
+(not the kernel stack; `run_stage_c_entry` likewise places the 600-byte `StageCPrepared`
+in pool memory via `stage_c_prepare_into`). Host tests in `tests/miniport/sec2.rs` run the
+full `gp106_sec2_run::run` success flow on a simulated register bus (reset, bind, PDB
+publish, loader, start, halt, IRQ restore, retirement), the unuploaded-mapping refusal with
+`State::finish` recovery, direct service/retire contract and failing-register error mapping.
+**Live caveat:** Stage C's framebuffer regions are still `DmaAllocation` host-memory
+stand-ins (real VRAM/FB allocation ownership is not implemented), and the GP107 PTOP/SEC2
+input read and PMU start sequence are not hardware-verified; thus `PreGspStageCRun` /
+`PreGspStageDRun` are diagnostic Trial gates only and must not be enabled on this laptop
+before the VRAM allocator and hardware test-plan approval.
+
 **Kernel PMU transport adapter (`kernel-wddm/src/pmu.rs`, `[V]`):** `PmuIo<'a, 't, R:
 RegisterIo>` owns a `pramin::Window` and references the seven-page instance image; it
 implements `pmu_ls_start::Io`, `pmu_fbq::Io`, `RegisterIo` and `gr_level::FuseDiagnostics`
@@ -409,11 +441,15 @@ Falcon/fuse inputs (`debug_word`, `pmu_hwcfg`, `sec2_hwcfg`, `nvdec_select`); `P
 `PreGspUpload` (gated PRAMIN upload result `[1, primary, shadow, total]` or
 `[0, code, detail, 0]`), `PreGspPmu` (Stage D plan `[2, instance, surface, image_bytes |
 boot_vector<<32]` or failure tags), `PreGspPmuAcr` (Stage D GP107 six-client shadow `[2,
-primary, shadow, total_bytes | clients<<32]` or failure tags), `PreGspMem` (Stage F memory
+primary, shadow, total_bytes | clients<<32]` or failure tags), `PreGspPmuStart` (gated PMU
+start `[1, falcon_value, cpu_frequency_hz, 0]` / `[0, code, detail, 0]`), `PreGspSec2`
+(gated SEC2 runner `[1, run_status, finish_status, saved_irq | word_582<<32 | verified<<63]`
+or `[0, ERR_SEC2, detail, 0]`), `PreGspMem` (Stage F memory
 plan `[1, fb_bytes, reference_local_span, reference_division_own]` or `[0, code, detail,
 0]`), and `PreGspSeg` (Stage F provisional segment preview `[1, local_bytes,
-aperture_bytes, flags]` or `[0, code, detail, 0]`). None of these changes the Code 43
-result. The first-hardware-test procedure, safety envelope and rollback runbook are in
+aperture_bytes, flags]` or `[0, code, detail, 0]`). `PreGspStageC` tag 4 records a pool
+allocation failure for the Stage C prepared set; tag 3 records preparation errors. None of
+these changes the Code 43 result. The first-hardware-test procedure, safety envelope and rollback runbook are in
 `gtx1050-hardware-test-plan-2026-12-29.md`. No record is emitted for a start path that succeeded,
 because none exists yet. Each future hardware stage adds its own `PreGspStage`/stop pair and
 klog receipt before the next stage is attempted; every stage refuses if its precondition or

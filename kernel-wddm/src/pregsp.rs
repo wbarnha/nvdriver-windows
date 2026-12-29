@@ -23,14 +23,19 @@ use crate::dma::{DmaAllocation, DEFAULT_DMA_MAX_PHYS};
 use crate::klog;
 use crate::pci::MappedBar0;
 use core::mem::size_of;
+use nv_win_abi::NvStatus;
 use nv_win_core::gpu::firmware_pack::Pack;
 use nv_win_core::gpu::firmware_unpack::Workspace;
 use nv_win_core::gpu::gp104_pmu_init;
 use nv_win_core::gpu::gp106_acr::{self, WprRegion};
 use nv_win_core::gpu::gp106_sec2_boot;
+use nv_win_core::gpu::gp106_sec2_control;
+use nv_win_core::gpu::gp106_sec2_inputs;
+use nv_win_core::gpu::gp106_sec2_run;
 use nv_win_core::gpu::gp106_upload;
 use nv_win_core::gpu::lsf_entry::AllocationRequest;
 use nv_win_core::gpu::nvdec_hs_run as hs;
+use nv_win_core::gpu::pmu_fbq;
 use nv_win_core::gpu::pre_gsp::pascal_images;
 use nv_win_core::gpu::pre_gsp::pmu_acr;
 use nv_win_core::gpu::pre_gsp::pmu_instance;
@@ -75,6 +80,8 @@ const ERR_LOADER: u32 = 8;
 const ERR_UPLOAD: u32 = 9;
 const ERR_PMU: u32 = 10;
 const ERR_WDDM: u32 = 11;
+const ERR_SEC2: u32 = 12;
+const ERR_PMU_START: u32 = 13;
 
 fn pmu_error(error: pmu_plan::Error) -> StageCError {
     match error {
@@ -211,6 +218,7 @@ pub(crate) struct StageCPrepared {
     pub acr_image_bytes: usize,
     pub loader_entry: u32,
     pub loader_bytes: usize,
+    pub loader_max_words: u32,
     pub mapping: Mapping,
     pub descriptor: [u8; 0x54],
     pub wpr_primary: AlignedDma,
@@ -486,16 +494,19 @@ fn wpr_compose_at(
     Ok((composed.request, composed.total_bytes, composed.count))
 }
 
-/// Allocates the DMA regions and composes the Stage C image set from `pack`.
-/// Only reads BAR0 (two ACR fuse reads via `bar0` and the caller-read config).
-/// No register write, PRAMIN upload or Falcon start is issued.
+/// Allocates the DMA regions and composes the Stage C image set from `pack`
+/// directly into caller-owned storage (the kernel caller places it in pool
+/// memory to keep the 600-byte result off the kernel stack). Only reads BAR0
+/// (two ACR fuse reads via `bar0` and the caller-read config). No register
+/// write, PRAMIN upload or Falcon start is issued.
 #[inline(never)]
-pub(crate) fn stage_c_prepare(
+pub(crate) fn stage_c_prepare_into(
     bar0: &mut MappedBar0,
     pack: &Pack<'_>,
     chip_id: u32,
     config: &PreGspConfig,
-) -> Result<StageCPrepared, StageCError> {
+    out: *mut StageCPrepared,
+) -> Result<(), StageCError> {
     if let Some(register) = config.first_unreadable() {
         return Err(StageCError::new(ERR_CONFIG, register));
     }
@@ -611,23 +622,44 @@ pub(crate) fn stage_c_prepare(
         .dma_descriptor(acr_layout)
         .map_err(|_| StageCError::new(ERR_MAPPING, 3))?;
 
-    Ok(StageCPrepared {
-        wpr_region: region,
-        wpr_total_bytes,
-        wpr_clients,
-        acr_layout,
-        acr_image_bytes,
-        loader_entry,
-        loader_bytes,
-        mapping,
-        descriptor,
-        wpr_primary,
-        wpr_shadow,
-        acr,
-        loader,
-        pages,
-        hs_image,
-    })
+    unsafe {
+        core::ptr::write(
+            out,
+            StageCPrepared {
+                wpr_region: region,
+                wpr_total_bytes,
+                wpr_clients,
+                acr_layout,
+                acr_image_bytes,
+                loader_entry,
+                loader_bytes,
+                loader_max_words: max_words,
+                mapping,
+                descriptor,
+                wpr_primary,
+                wpr_shadow,
+                acr,
+                loader,
+                pages,
+                hs_image,
+            },
+        )
+    };
+    Ok(())
+}
+
+/// Test convenience wrapper around [`stage_c_prepare_into`] returning the
+/// prepared set by value.
+#[cfg(test)]
+pub(crate) fn stage_c_prepare(
+    bar0: &mut MappedBar0,
+    pack: &Pack<'_>,
+    chip_id: u32,
+    config: &PreGspConfig,
+) -> Result<StageCPrepared, StageCError> {
+    let mut slot = core::mem::MaybeUninit::<StageCPrepared>::uninit();
+    stage_c_prepare_into(bar0, pack, chip_id, config, slot.as_mut_ptr())?;
+    Ok(unsafe { slot.assume_init() })
 }
 
 /// Uploads the prepared WPR primary/shadow, ACR HS image and SEC2 page tables
@@ -658,13 +690,174 @@ pub(crate) fn stage_c_upload(
     .map_err(|error| StageCError::new(ERR_UPLOAD, upload_error_detail(error)))
 }
 
+fn sec2_inputs_error(error: gp106_sec2_inputs::Error) -> StageCError {
+    let detail = match error {
+        gp106_sec2_inputs::Error::Register(status) => 0x1_0000 | status.0,
+        gp106_sec2_inputs::Error::Pbdma => 2,
+        gp106_sec2_inputs::Error::Format => 3,
+        gp106_sec2_inputs::Error::Absent => 4,
+        gp106_sec2_inputs::Error::Changed => 5,
+    };
+    StageCError::new(ERR_SEC2, detail)
+}
+
+fn sec2_run_error(error: gp106_sec2_run::Error) -> StageCError {
+    let detail = match error {
+        gp106_sec2_run::Error::State => 0x10,
+        gp106_sec2_run::Error::EnableMask => 0x11,
+        gp106_sec2_run::Error::Service(status) => 0x1_0000 | status.0,
+        gp106_sec2_run::Error::Executed(status) => 0x2_0000 | status.0,
+        gp106_sec2_run::Error::Loader(_) => 0x12,
+    };
+    StageCError::new(ERR_SEC2, detail)
+}
+
+/// Outcome of one gated SEC2 HS runner attempt. `verified` is true only when
+/// the run completed with OK, `State::finish` completed with OK, the state
+/// recorded completion, the IRQ mask was restored and every runner resource
+/// was retired; only then may the Stage D PMU start run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Sec2Receipt {
+    pub run: NvStatus,
+    pub finish: NvStatus,
+    pub saved_irq: u32,
+    pub word_582: u32,
+    pub verified: bool,
+}
+
+/// Inputs for the kernel SEC2 runner: PTOP/FIFO-derived enable mask, raw
+/// PMC_BOOT_0 from register 0 and no host-managed interrupt object yet.
+#[inline(never)]
+fn stage_c_sec2_inputs(
+    bar0: &mut MappedBar0,
+) -> Result<gp106_sec2_control::ResetInputs, StageCError> {
+    let boot0 = bar0
+        .read32(0)
+        .map_err(|_| StageCError::new(ERR_SEC2, 0x15))?;
+    if boot0 == u32::MAX || boot0 & 0xfff0_0000 == 0xbad0_0000 {
+        return Err(StageCError::new(ERR_SEC2, 0x15));
+    }
+    let sec2 = gp106_sec2_inputs::read(&mut *bar0).map_err(sec2_inputs_error)?;
+    Ok(gp106_sec2_control::ResetInputs {
+        enable_mask: sec2.enable_mask,
+        boot0,
+        interrupt_managed: false,
+    })
+}
+
+/// Runs the SEC2 HS runner over the uploaded Stage C mapping and descriptor
+/// and always attempts `State::finish` so the saved DMA-index interrupt mask
+/// is restored and partial ownership is retired. No error from the runner is
+/// treated as success: non-OK executed statuses remain visible in the receipt
+/// and `verified` stays false.
+#[inline(never)]
+fn run_stage_c_runner(
+    bar0: &mut MappedBar0,
+    prepared: &StageCPrepared,
+) -> Result<Sec2Receipt, StageCError> {
+    let inputs = stage_c_sec2_inputs(bar0)?;
+    let loader = gp106_sec2_boot::Loader::new(
+        &prepared.loader.as_slice()[..prepared.loader_bytes],
+        prepared.loader_entry,
+        prepared.loader_max_words,
+    )
+    .map_err(|_| StageCError::new(ERR_SEC2, 0x13))?;
+    let mapping = prepared.mapping;
+    let mut io = crate::sec2::KernelSec2Io::new(&mut *bar0, mapping, true);
+    let mut state = gp106_sec2_run::State::new();
+    let mut fields = gp106_sec2_control::ResetFields::default();
+    let outcome = gp106_sec2_run::run(
+        &mut io,
+        &mut state,
+        &mut fields,
+        inputs,
+        &mapping,
+        &prepared.descriptor,
+        &loader,
+    );
+    let finish = state.finish(&mut io);
+    let saved_irq = state.saved_irq.unwrap_or(0);
+    let word_582 = u32::from(fields.word_582);
+    let status = match outcome {
+        Ok(status) => status,
+        Err(gp106_sec2_run::Error::Executed(status))
+        | Err(gp106_sec2_run::Error::Service(status)) => status,
+        Err(error) => return Err(sec2_run_error(error)),
+    };
+    let finish_status = finish.map_err(sec2_run_error)?;
+    let verified = status == NvStatus::OK
+        && finish_status == NvStatus::OK
+        && state.completion == Some(NvStatus::OK)
+        && state.irq_restored
+        && !state.resources.running
+        && !state.resources.mapped
+        && !state.resources.pinned
+        && !state.resources.space
+        && !state.resources.instance;
+    Ok(Sec2Receipt {
+        run: status,
+        finish: finish_status,
+        saved_irq,
+        word_582,
+        verified,
+    })
+}
+
+/// Drives `gp104_pmu_init::start` with the Stage D plan, a Pascal transport and
+/// 1 us poll pauses. The transport lives in a contiguous pool allocation rather
+/// than on the kernel stack. Returns `(falcon_value, cpu_frequency_hz)`.
+#[inline(never)]
+fn pmu_start_with(
+    bar0: &mut MappedBar0,
+    plan: &pmu_plan::PmuPlan,
+    tables: &[u8],
+) -> Result<(u16, u32), StageCError> {
+    let mut transport_alloc = unsafe {
+        DmaAllocation::alloc_coherent(size_of::<pmu_fbq::Transport>(), DEFAULT_DMA_MAX_PHYS)
+    }
+    .ok_or(StageCError::new(ERR_PMU_START, 0x100))?;
+    let transport_ptr = transport_alloc.as_mut_ptr().cast::<pmu_fbq::Transport>();
+    unsafe { core::ptr::write(transport_ptr, pmu_fbq::Transport::for_pascal()) };
+    let transport = unsafe { &mut *transport_ptr };
+    let mut io = crate::pmu::PmuIo::new(&mut *bar0, &plan.framebuffer, tables)
+        .map_err(|status| StageCError::new(ERR_PMU_START, status.0))?;
+    let receipt = gp104_pmu_init::start(&mut io, &plan.inputs, transport, || unsafe {
+        crate::nt::KeStallExecutionProcessor(1)
+    })
+    .map_err(|status| StageCError::new(ERR_PMU_START, status.0))?;
+    drop(transport_alloc);
+    let frequency = u32::from_le_bytes(receipt.arguments[0..4].try_into().unwrap_or([0; 4]));
+    Ok((receipt.falcon_value, frequency))
+}
+
+/// Stage D PMU start, called only after a verified SEC2 receipt. Allocates the
+/// Stage D instance/surface DMA plan and tables, then drives `pmu_start_with`.
+#[inline(never)]
+fn run_stage_d_pmu_start(
+    bar0: &mut MappedBar0,
+    pack: &Pack<'_>,
+    chip_id: u32,
+    config: &PreGspConfig,
+) -> Result<(u16, u32), StageCError> {
+    if let Some(register) = config.first_unreadable() {
+        return Err(StageCError::new(ERR_PMU_START, register));
+    }
+    let prepared = stage_d_prepare(pack, chip_id)?;
+    let table_bytes = gp104_pmu_init::INSTANCE_BYTES as usize;
+    let tables = &prepared.buffer.as_slice()[..table_bytes];
+    pmu_start_with(bar0, &prepared.plan, tables)
+}
+
 /// StartDevice hook for the Stage C preparation. Called only when
 /// `Trial\PreGspStageC` is present; logs `PreGspStageC` with a result code,
 /// WPR addresses and total/clients (success) or error code/detail (failure).
 /// When `upload` is true (`Trial\PreGspStageCUpload` also present), the prepared
 /// images are uploaded through the PRAMIN window and `PreGspUpload` is logged.
-/// No register write occurs unless `upload` is true; no Falcon start occurs at
-/// all and the returned StartDevice status stays Code 43.
+/// When `run_sec2` is also true (`Trial\PreGspStageCRun`), the kernel SEC2
+/// runner executes and logs `PreGspSec2`; `run_pmu` (`Trial\PreGspStageDRun`)
+/// starts the Stage D PMU only after `PreGspSec2` reports verified receipts.
+/// Without those Trial values no register write or Falcon start occurs, and
+/// the returned StartDevice status stays Code 43.
 ///
 /// # Safety
 /// Must be called at `PASSIVE_LEVEL` from StartDevice with a live BAR0 mapping.
@@ -673,6 +866,8 @@ pub(crate) unsafe fn run_stage_c_entry(
     identity: &ProbedIdentity,
     bar0: &mut MappedBar0,
     upload: bool,
+    run_sec2: bool,
+    run_pmu: bool,
 ) {
     let firmware = match unsafe { crate::firmware::load_driver_store_pascal_fw() } {
         Ok(firmware) => firmware,
@@ -689,48 +884,115 @@ pub(crate) unsafe fn run_stage_c_entry(
         }
     };
     let config = PreGspConfig::read(bar0);
-    match stage_c_prepare(bar0, &pack, identity.boot_id.chip_id, &config) {
-        Ok(mut prepared) => {
-            let region = prepared.wpr_region;
-            let total_and_clients =
-                u64::from(prepared.wpr_total_bytes) | ((prepared.wpr_clients as u64) << 32);
-            klog::record(
-                b"PreGspStageC",
-                2,
-                region.primary,
-                region.shadow,
-                total_and_clients,
-            );
-            if upload {
-                match stage_c_upload(&mut prepared, bar0) {
-                    Ok(()) => klog::record(
-                        b"PreGspUpload",
-                        1,
-                        region.primary,
-                        region.shadow,
-                        u64::from(prepared.wpr_total_bytes),
-                    ),
-                    Err(error) => klog::record(
-                        b"PreGspUpload",
-                        0,
-                        u64::from(error.code),
-                        u64::from(error.detail),
-                        0,
-                    ),
+    let Some(mut storage) = (unsafe {
+        DmaAllocation::alloc_coherent(size_of::<StageCPrepared>(), DEFAULT_DMA_MAX_PHYS)
+    }) else {
+        klog::record(b"PreGspStageC", 4, u64::from(ERR_ALLOC), 30, 0);
+        return;
+    };
+    let prepared = unsafe { &mut *storage.as_mut_ptr().cast::<StageCPrepared>() };
+    if let Err(error) =
+        stage_c_prepare_into(bar0, &pack, identity.boot_id.chip_id, &config, prepared)
+    {
+        klog::record(
+            b"PreGspStageC",
+            3,
+            u64::from(error.code),
+            u64::from(error.detail),
+            0,
+        );
+        return;
+    }
+    let region = prepared.wpr_region;
+    let total_and_clients =
+        u64::from(prepared.wpr_total_bytes) | ((prepared.wpr_clients as u64) << 32);
+    klog::record(
+        b"PreGspStageC",
+        2,
+        region.primary,
+        region.shadow,
+        total_and_clients,
+    );
+    if upload {
+        match stage_c_upload(prepared, bar0) {
+            Ok(()) => {
+                klog::record(
+                    b"PreGspUpload",
+                    1,
+                    region.primary,
+                    region.shadow,
+                    u64::from(prepared.wpr_total_bytes),
+                );
+                if run_sec2 {
+                    match run_stage_c_runner(bar0, prepared) {
+                        Ok(receipt) => {
+                            let packed = u64::from(receipt.saved_irq)
+                                | (u64::from(receipt.word_582) << 32)
+                                | (u64::from(receipt.verified) << 63);
+                            klog::record(
+                                b"PreGspSec2",
+                                1,
+                                u64::from(receipt.run.0),
+                                u64::from(receipt.finish.0),
+                                packed,
+                            );
+                            if run_pmu {
+                                if receipt.verified {
+                                    match run_stage_d_pmu_start(
+                                        bar0,
+                                        &pack,
+                                        identity.boot_id.chip_id,
+                                        &config,
+                                    ) {
+                                        Ok((falcon, frequency)) => klog::record(
+                                            b"PreGspPmuStart",
+                                            1,
+                                            u64::from(falcon),
+                                            u64::from(frequency),
+                                            0,
+                                        ),
+                                        Err(error) => klog::record(
+                                            b"PreGspPmuStart",
+                                            0,
+                                            u64::from(error.code),
+                                            u64::from(error.detail),
+                                            0,
+                                        ),
+                                    }
+                                } else {
+                                    klog::record(
+                                        b"PreGspPmuStart",
+                                        0,
+                                        u64::from(ERR_PMU_START),
+                                        1,
+                                        0,
+                                    );
+                                }
+                            }
+                        }
+                        Err(error) => klog::record(
+                            b"PreGspSec2",
+                            0,
+                            u64::from(error.code),
+                            u64::from(error.detail),
+                            0,
+                        ),
+                    }
                 }
             }
-            drop(prepared);
-        }
-        Err(error) => {
-            klog::record(
-                b"PreGspStageC",
-                3,
+            Err(error) => klog::record(
+                b"PreGspUpload",
+                0,
                 u64::from(error.code),
                 u64::from(error.detail),
                 0,
-            );
+            ),
         }
+    } else if run_sec2 {
+        klog::record(b"PreGspSec2", 0, u64::from(ERR_SEC2), 0x14, 0);
     }
+    unsafe { core::ptr::drop_in_place(prepared) };
+    drop(storage);
 }
 
 /// Read-only Stage F WDDM memory accounting from the BAR0 VRAM report and BAR1

@@ -193,10 +193,38 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
     - `reports/gtx1050-hardware-test-plan-2026-12-29.md`: isolated-vs-laptop test-signing
       options, phases 0-3 with trial keys and expected klog records, rollback/recovery,
       decision required; no host changes made.
-- Gap: the six-client PMU ACR shadow is staged offline and `PmuIo` implements the kernel
-  transport traits, but live wiring remains: Stage C SEC2/ACR runner services, PMU start
-  behind real Stage C receipts, kernel DMA/IOMMU + BAR2/PRAMIN ownership, and WPR bounds
-  reads.
+  - Third follow-up (gated SEC2 runner + PMU start wiring, offline-tested):
+    - `kernel-wddm/src/sec2.rs`: `KernelSec2Io` implements `RegisterIo`,
+      `gp106_sec2_control::Io` (QPC 4 s deadline, `KeStallExecutionProcessor` delay),
+      `gp106_sec2_tlb::Io` (flush/invalidate timer), `control::Retire` (idempotent stage
+      flags) and `gp106_sec2_run::Services` (`create_space` records Stage C-owned
+      instance/space/pinned, `map_image` requires uploaded mapping and calls
+      `gp106_sec2_tlb::publish` for flush/PDB invalidate, returning Executed statuses as
+      `Ok(status)` and Service errors as `Err`).
+    - `pregsp::stage_c_sec2_inputs` reads PMC_BOOT_0 at register 0 and PTOP/FIFO SEC2
+      inputs; `run_stage_c_runner` builds the `boot::Loader`, runs `gp106_sec2_run::run`,
+      always calls `State::finish`, and marks `Sec2Receipt.verified` only when run/finish
+      are OK, completion is OK, IRQ restored and all resources retired.
+    - `run_stage_c_entry` gates this with `Trial\PreGspStageC` + `PreGspStageCUpload` +
+      `Trial\PreGspStageCRun` (logs `PreGspSec2` `[1, run, finish, saved_irq |
+      word_582<<32 | verified<<63]`), and `Trial\PreGspStageDRun` starts the Stage D PMU
+      only after verified receipts (`PreGspPmuStart`); `run_stage_d_pmu_start` ->
+      `pmu_start_with` drives `gp104_pmu_init::start` through `PmuIo` with a Pascal
+      transport in pool memory. `run_stage_c_entry` now places `StageCPrepared` in pool
+      memory (`stage_c_prepare_into`) so the kernel stack stays 936 B after linking the
+      PMU runner code (was 1304 B with the prepared set/transport on stack).
+    - Host tests `tests/miniport/sec2.rs` drive the full `gp106_sec2_run::run` success
+      flow on a simulated register bus (reset, bind, PDB publish, loader, start, halt,
+      IRQ restore, retirement), the unuploaded-mapping refusal + `State::finish` recovery,
+      direct service/retire contract and failing-register error mapping.
+    - Live caveat: Stage C framebuffer allocations are still `DmaAllocation` host-memory
+      stand-ins, GP107 PTOP/SEC2 input read and PMU start are not hardware-verified;
+      `PreGspStageCRun`/`PreGspStageDRun` are diagnostic Trial gates only and must not be
+      enabled before a real VRAM/FB allocator owner and approved hardware test.
+- Gap: the six-client PMU ACR shadow and SEC2 runner/PMU start are staged/wired offline,
+  but live hardware readiness still needs a real VRAM/FB allocation owner (instead of DMA
+  host-memory stand-ins), kernel DMA/IOMMU + BAR2/PRAMIN ownership, WPR bounds reads, and
+  hardware verification of the GP107 PTOP/SEC2/PMU sequences.
 - Validation after Stage B (`[V]`, `target\validate-after-stageb-final.log`):
   `tools\validate_all.ps1` with LLVM on `PATH` **ALL 6/6 GATES PASSED** (fmt, clippy
   `-D warnings`, workspace + miniport 443 tests + Python gate tests, release `.sys`
@@ -271,6 +299,13 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
   `stage_d_pmu_acr_prepare_composes_six_client_shadow_in_dma`,
   `stage_d_prepare_places_pmu_layout_with_kernel_dma`, `stage_f_plan_uses_probe_vram_and_bar1`)
   and `tests/miniport/pmu.rs` 2 tests (simulated PRAMIN bus) passed.
+- Validation after gated SEC2 runner + Stage D PMU start wiring (`[V]`,
+  `target\validate-after-sec2-run.log`): `tools\validate_all.ps1` with LLVM on `PATH`
+  **ALL 6/6 GATES PASSED** (fmt, clippy `-D warnings`, workspace tests + miniport 455 tests
+  incl. 2 `sec2` simulated-bus tests + Python gate tests, release `.sys` 723,968 bytes,
+  PE gate `passed: true`, largest stack 936 B after moving `StageCPrepared` to pool memory
+  via `stage_c_prepare_into` and `Transport` to a pool allocation — was 1304 B with them
+  on the stack, 0 SIMD).
 
 ## Work plan
 

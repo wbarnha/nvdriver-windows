@@ -80,11 +80,13 @@ impl<'a, 't, R: RegisterIo> PmuIo<'a, 't, R> {
         })
     }
 
+    #[allow(dead_code)]
     pub(crate) fn surface_address(&self) -> u64 {
         self.surface
     }
 
     /// Restores the shared PRAMIN window after a failed transfer.
+    #[allow(dead_code)]
     pub(crate) fn recover(&mut self) -> Result<(), NvStatus> {
         let mut bus = Bus(&mut *self.io);
         self.window.recover(&mut bus).map_err(|_| IO_ERROR)
