@@ -188,8 +188,8 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
       default 8 GiB aperture, flags `0x0010_0091`/`0x0008_0800` (+`0x2000` host aperture in
       modern only); `pregsp::stage_f_segments` + `PreGspSeg` log; dxgk passes
       `ctx.bar1.host_aperture()`; `dxgk::write_pre_gsp_segments` writes type 2/5/11
-      descriptors from the segment plan without the R620 coherent-aperture path (host-tested,
-      not wired to a published adapter).
+      descriptors from the segment plan without the R620 coherent-aperture path (host-tested;
+      now routed by `query_segments` when `Trial\PreGspPublish` publishes the adapter).
     - `reports/gtx1050-hardware-test-plan-2026-12-29.md`: isolated-vs-laptop test-signing
       options, phases 0-3 with trial keys and expected klog records, rollback/recovery,
       decision required; no host changes made.
@@ -248,6 +248,32 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
       pages), so live path assumes exclusive framebuffer ownership with stock driver
       unbound; Stage C/D gates now perform reversible selector writes; PTOP/SEC2/PMU
       sequence still not hardware-verified -> Trial run keys remain not approved for use.
+  - Fifth follow-up (Stage F WDDM publication wiring behind `Trial\PreGspPublish`):
+    - `wddm_plan::publication(probe, bar1_bytes, system_memory_bytes, host, reserved_bytes)`
+      returns `PublicationPlan { memory, segments, system_memory_bytes }`;
+      `GP107_RESERVED_BYTES = 256 << 20` leaves a 4 GiB GP107 3840 MiB local after rounding.
+    - `kernel-wddm/src/stage_f.rs`: `PreGspRuntime` (`published`, `plan`; all-zero `EMPTY`)
+      stored in `WddmAdapterContext::pre_gsp`; `prepare` requires POSTed probe, runs reversible
+      `FbOwner::discover` (selectors restored, heap dropped), builds the plan; `activate`/
+      `unpublish` transitions. `pre_gsp_publish` also requires Pascal arch, runs read-only
+      VBIOS probes, sets identity/`set_vram_total`/`ctx.fb_bytes=firmware VRAM`/
+      `reservation_extra=0`/`native_preemption_for_model`, resets the interrupt vector map to
+      zero, logs `PreGspIntr` + `PreGspPub` `[1, fb_bytes, local_bytes, aperture_bytes]` (or
+      `[0, code, detail, 0]` with code 1 not POSTed / 2 FB owner / 3 plan), completes GPU init
+      with zero placeholder UUID; failures leave it unpublished and Code 43.
+    - `finish_start` skips the GSP completion poller when `pre_gsp.published` (no `hw_exec`/
+      `gsp_session` exists), so publication reaches access bind/registration. `query_segments`
+      routes types 2/5/11 through the plan, allocation placement and `page_table::apply` and
+      `MapCpuHostAperture` use plan budgets; `release_device_info` logs `PreGspUnpub`
+      `[fb_bytes, local_bytes, 0, 0]` and unpublishes on StopDevice/RemoveDevice.
+      `chip_specs` gains a GP107M row (GTX 1050, 5 SMs, 128-bit, 4 GiB, clocks/power zero
+      pending a stock capture). Host tests: `tests/miniport/stage_f.rs` (2), `contracts.rs`
+      published segment descriptors without R620 identity, `wddm_plan` publication test,
+      `controls.rs` GP107 specs test.
+    - Live caveat: host-tested only. `Trial\PreGspPublish` publishes without engine/FIFO/MMU/
+      interrupt programming, persistent VRAM reservations, a Pascal BAR1 host-aperture table
+      owner (host aperture stays `None`), or a real GPU UUID; must not be enabled on the dock
+      until the hardware test plan prerequisites are reviewed.
 - Gap: the six-client PMU ACR shadow, SEC2 runner/PMU start and VRAM owner are staged/wired
   offline, but live hardware readiness still needs exclusive framebuffer ownership/display
   reservation policy, kernel DMA/IOMMU + BAR2/PRAMIN ownership, and hardware verification of
@@ -340,6 +366,14 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
   `NV_WIN_PASCAL_FIRMWARE=target\pascal-fw\pascal_gp10x.bin`: miniport `fb` 2 tests,
   `pregsp` 9 tests (including low-VRAM rollback and VRAM lease placement/release for Stage
   C/D/ACR) passed. 0 Rust warnings in the kernel build.
+- Validation after Stage F publication wiring (`[V]`, `target\validate-after-stage-f-publish.log`):
+  `tools\validate_all.ps1` with LLVM on `PATH` **ALL 6/6 GATES PASSED** (fmt, clippy
+  `-D warnings`, workspace tests incl. `wddm_plan::publication` + GP107 `chip_specs`, miniport
+  461 tests incl. `stage_f` 2 and `pre_gsp_published_segments_use_segment_plan_without_gsp_identity`,
+  Python gate tests, release `.sys` 734,208 bytes SHA-256
+  `40901a946307be89b07d0e4e6d0d577d844020310be570efa0ac5d42b854048b`, PE gate `passed: true`,
+  largest stack 888 B, 0 SIMD, 0 errors). `Trial\PreGspPublish` remains host-tested only and is
+  not enabled on the dock.
 
 ## Work plan
 

@@ -123,11 +123,17 @@ returns `STATUS_NOT_SUPPORTED` (Code 43). Everything below M0 is planned work.
 - Read-only groundwork landed 2026-12-29: `pre_gsp::wddm_plan` derives `fb_bytes`,
   a reserved-byte-aware local upper bound, and GSP-era reference spans from the
   `PreGspStateProbe` VRAM word and BAR1; `pregsp::stage_f_report` logs `PreGspMem` behind
-  `Trial\PreGspStageF`. Remaining blockers identified in `dxgk.rs`: `query_segments` /
-  UMDRIVERPRIVATE wide-memory fields depend on `GspAbiVersion::R620`
-  (`coherent_aperture_bytes` returns `None` otherwise), `ctx.fb_bytes` is only populated
-  from a GSP session's `static_info.fb_length`, and the pre-GSP division of VRAM, BAR1 host
-  aperture and interrupt setup still need Pascal-specific publication code.
+  `Trial\PreGspStageF`.
+- Stage F publication wiring landed host-tested behind `Trial\PreGspPublish`
+  (`stage_f::PreGspRuntime`, `wddm_plan::PublicationPlan`, `pre_gsp_publish` in `dxgk.rs`):
+  POSTed probe + reversible `FbOwner::discover` + 256 MiB GP107 reserve gives a 3840 MiB
+  Windows local segment, sets identity/VRAM/system-memory/preemption, routes query types
+  2/5/11 and allocation/page-table budgets through the plan, skips the GSP completion poller
+  for pre-GSP publication, and unpublishes on stop/remove; default path still returns Code 43.
+  Remaining blockers for a real published Pascal adapter: persistent VRAM/PTE/MMU backing for
+  VidMm allocations, engine/FIFO/GR discovery and hardware interrupts, a Pascal BAR1
+  host-aperture table owner (currently `None`), non-zero GPU UUID, and live validation under
+  the hardware test plan. `Trial\PreGspPublish` must not be enabled on the dock yet.
 
 ### M4 — Compute/graphics engine + user-mode interface
 - FIFO channel/runlist, GR context, compute and 3D classes, engine discovery for WDDM.

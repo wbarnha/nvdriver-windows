@@ -425,6 +425,7 @@ impl ProbedIdentity {
             ArchFamily::Turing => "NVIDIA GeForce RTX 2080 Ti",
             ArchFamily::Volta => "NVIDIA Tesla V100-SXM2-32GB",
             ArchFamily::Pascal if self.boot_id.implementation == 4 => "NVIDIA Tesla P4",
+            ArchFamily::Pascal if self.boot_id.chip_id == 0x137 => "NVIDIA GeForce GTX 1050",
             ArchFamily::Pascal => "NVIDIA GeForce GTX 1080 Ti",
             ArchFamily::Maxwell1 | ArchFamily::Maxwell2 => "NVIDIA GeForce GTX 980 Ti",
             ArchFamily::Kepler => "NVIDIA GeForce GTX 770",

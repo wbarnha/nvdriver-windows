@@ -450,6 +450,42 @@ which Pascal does not have), publish a Pascal adapter-info/VRAM/segment set from
 wire BAR1 host aperture and the pre-GSP identity without a GSP session, and add
 StopDevice/RemoveDevice unwinding.
 
+**Stage F publication wiring landed behind `Trial\PreGspPublish` (`kernel-wddm/src/stage_f.rs`,
+`dxgk.rs`, `wddm_plan.rs`; `[V]` host tests):** `wddm_plan::publication(probe, bar1_bytes,
+system_memory_bytes, host, reserved_bytes)` returns `PublicationPlan { memory, segments,
+system_memory_bytes }`; `GP107_RESERVED_BYTES = 256 MiB` leaves a 4 GiB GP107 board a
+3840 MiB Windows local segment. `stage_f::PreGspRuntime` (`published`, `plan`; all-zero is the
+unpublished default) is stored in `WddmAdapterContext::pre_gsp`. With `Trial\PreGspPublish`
+present, `pre_gsp_publish` requires a POSTed card (read-only `PreGspStateProbe`), runs the
+reversible `FbOwner::discover` selector probe (no VRAM lease is retained), builds the plan from
+`ctx.bar1_size`, `rm_server.system_memory_bytes` and `ctx.bar1.host_aperture()` (currently
+`None` until a Pascal BAR1 table owner exists, so no host aperture is published), runs the
+read-only VBIOS probes, sets `ctx.adapter.identity`, `rm_server.set_vram_total(fb_bytes)`,
+`ctx.fb_bytes = fb_bytes`, `reservation_extra = 0`, `preemption_caps` from
+`native_preemption_for_model`, resets the interrupt vector map to zero (no GSP/DPC/engine
+interrupt is programmed), activates `ctx.pre_gsp`, logs `PreGspPub` `[1, fb_bytes, local_bytes,
+aperture_bytes]` or `[0, code, detail, 0]` (code 1 not POSTed, 2 FB owner, 3 plan; detail 1-3
+nested), and completes GPU init with a zero placeholder UUID. Any failed precondition leaves
+the adapter unpublished and StartDevice still returns `STATUS_NOT_SUPPORTED`; absent the gate
+nothing changes.
+
+`finish_start` skips starting the GSP completion poller when `pre_gsp.published` is set (no
+`hw_exec`/`gsp_session` exists), so a successful gated publication reaches access bind and
+global adapter registration instead of being unwound by a failed poller start. `query_segments`
+and the allocation placement check route through the plan (`write_pre_gsp_segments` for types
+2/5/11, `local_segment_budget`/`aperture_segment_budget`); `page_table::apply` and
+`MapCpuHostAperture` use the same local budget. `release_device_info` logs `PreGspUnpub`
+`[fb_bytes, local_bytes, 0, 0]` and clears `pre_gsp` on StopDevice/RemoveDevice, so a later
+start begins unpublished. The `UMDRIVERPRIVATE` wide-memory fallback uses the populated
+`vram_total`/`system_memory_bytes`; `chip_specs` now has a GP107M row (GTX 1050, 5 SMs,
+128-bit, 4 GiB, clocks/power unreported pending a stock capture). Host tests cover the
+publication plan, posted/VRAM/BAR1 failure codes, reversible selector restore, published
+segment descriptors with no R620 identity, and GP107 specs. Still open for live Stage F:
+persistent VRAM reservations and Pascal MMU/PTE backing for VidMm allocations, engine/FIFO/GR
+discovery and hardware interrupts, a Pascal BAR1 host-aperture table owner, and a non-zero GPU
+UUID; `Trial\PreGspPublish` is host-tested only and must not be enabled on the dock until the
+hardware test plan's prerequisite stages are reviewed.
+
 ## 4. Stage gates and logging
 
 `PreGspStage` (`Card=0`, `Firmware=1`, `HardwareBoot=2`, `Inputs=3`) and `PreGspStop` codes
@@ -476,11 +512,16 @@ start `[1, falcon_value, cpu_frequency_hz, 0]` / `[0, code, detail, 0]`), `PreGs
 or `[0, ERR_SEC2, detail, 0]`), `PreGspMem` (Stage F memory
 plan `[1, fb_bytes, reference_local_span, reference_division_own]` or `[0, code, detail,
 0]`), and `PreGspSeg` (Stage F provisional segment preview `[1, local_bytes,
-aperture_bytes, flags]` or `[0, code, detail, 0]`). `PreGspStageC` tag 4 records a pool
-allocation failure for the Stage C prepared set; tag 3 records preparation errors. None of
-these changes the Code 43 result. The first-hardware-test procedure, safety envelope and rollback runbook are in
-`gtx1050-hardware-test-plan-2026-12-29.md`. No record is emitted for a start path that succeeded,
-because none exists yet. Each future hardware stage adds its own `PreGspStage`/stop pair and
+aperture_bytes, flags]` or `[0, code, detail, 0]`). With `Trial\PreGspPublish` also present:
+`PreGspIntr` `[intr_trial_on, bar1_bound, host_present, 16]`, `PreGspPub` (publication result
+`[1, fb_bytes, local_bytes, aperture_bytes]` or `[0, code, detail, 0]`) and, on stop/remove,
+`PreGspUnpub` `[fb_bytes, local_bytes, 0, 0]`. `PreGspStageC` tag 4 records a pool
+allocation failure for the Stage C prepared set; tag 3 records preparation errors. Absent the
+explicit `Trial\PreGspPublish` gate none of these changes the Code 43 result; with that gate
+present and its preconditions met the adapter is published, otherwise it remains fail-closed to
+Code 43. The first-hardware-test procedure, safety envelope and rollback runbook are in
+`gtx1050-hardware-test-plan-2026-12-29.md`. Each future hardware stage adds its own
+`PreGspStage`/stop pair and
 klog receipt before the next stage is attempted; every stage refuses if its precondition or
 completion token is missing.
 

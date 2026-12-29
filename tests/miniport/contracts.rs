@@ -826,6 +826,106 @@ fn segment_provider_exports_the_coherent_aperture_before_bar1() {
 }
 
 #[test]
+fn pre_gsp_published_segments_use_segment_plan_without_gsp_identity() {
+    use nv_win_core::gpu::pre_gsp::state_probe::PreGspStateProbe;
+    use nv_win_core::gpu::pre_gsp::wddm_plan;
+    use nv_win_core::segments::HostAperture;
+
+    with_adapter(|ctx| {
+        // The zeroed fixture has no GSP identity and no R620 system aperture:
+        // the old segment path cannot export a coherent aperture here.
+        let probe = PreGspStateProbe {
+            boot0: 0x1370_00a1,
+            devinit_status: 2,
+            pmc_enable: 0,
+            local_memory_range: 0x2b,
+            wpr_info: 0,
+            vpr_info: 0,
+            strap: 0,
+            fb_10ebb0: 0,
+            pmu_cpuctl: 0,
+            sec2_cpuctl: 0,
+        };
+        let host = Some(HostAperture {
+            physical: 0x2000_0000,
+            pages: 0x0200,
+        });
+        let plan = crate::stage_f::PreGspRuntime::plan_from_probe(
+            &probe,
+            256 << 20,
+            16 << 30,
+            host,
+            wddm_plan::GP107_RESERVED_BYTES,
+        )
+        .unwrap();
+        ctx.pre_gsp.activate(plan);
+
+        let mut header = [0u8; 0x28];
+        let mut table = [0x55u8; 0x58 * 2];
+        header[..4].copy_from_slice(&2u32.to_le_bytes());
+        header[8..16].copy_from_slice(&(table.as_mut_ptr() as usize).to_le_bytes());
+        header[0x20..].copy_from_slice(&0x58u64.to_le_bytes());
+        assert_eq!(segment_query(ctx, 11, &mut header), 0);
+        assert_eq!(&header[0x10..0x14], &1u32.to_le_bytes());
+        let aperture = &table[..0x58];
+        let aperture_flags = u32::from_le_bytes(aperture[..4].try_into().unwrap());
+        assert_eq!(
+            aperture_flags & 0x001f_3fff,
+            wddm_plan::SEGMENT_APERTURE_FLAGS
+        );
+        assert_eq!(
+            u64::from_le_bytes(aperture[0x10..0x18].try_into().unwrap()),
+            8 << 30
+        );
+        assert_eq!(&aperture[0x28..0x30], &[0; 8]);
+        // Inactive host-aperture length is preserved, as in 621.47.
+        assert_eq!(&aperture[0x30..0x34], &[0x55; 4]);
+        let local = &table[0x58..];
+        let local_flags = u32::from_le_bytes(local[..4].try_into().unwrap());
+        assert_eq!(
+            local_flags & 0x001f_3fff,
+            wddm_plan::SEGMENT_LOCAL_FLAGS | wddm_plan::SEGMENT_HOST_APERTURE_FLAG
+        );
+        assert_eq!(
+            u64::from_le_bytes(local[0x10..0x18].try_into().unwrap()),
+            3840 << 20
+        );
+        assert_eq!(
+            u64::from_le_bytes(local[0x28..0x30].try_into().unwrap()),
+            0x2000_0000
+        );
+        assert_eq!(&local[0x30..0x34], &0x0200u32.to_le_bytes());
+
+        // Legacy exports also route through the plan and never carry the host
+        // aperture even though the modern descriptor above does.
+        for (kind, stride, flag_offset) in [(2u32, 0x38usize, 0x30usize), (5, 0x48, 0)] {
+            let mut h = [0u8; 0x20];
+            let mut legacy = std::vec![0x55u8; stride * 2];
+            assert_eq!(segment_query(ctx, kind, &mut h), 0);
+            h[8..16].copy_from_slice(&(legacy.as_mut_ptr() as usize).to_le_bytes());
+            assert_eq!(segment_query(ctx, kind, &mut h), 0);
+            let base = if kind == 5 { 8 } else { 0 };
+            let aperture = &legacy[..stride];
+            assert_eq!(
+                u64::from_le_bytes(aperture[base + 16..base + 24].try_into().unwrap()),
+                8 << 30
+            );
+            let local = &legacy[stride..stride * 2];
+            let flags = u32::from_le_bytes(local[flag_offset..flag_offset + 4].try_into().unwrap());
+            assert_eq!(
+                flags & 0x2000,
+                0,
+                "type {kind} must not export host aperture"
+            );
+            assert_eq!(
+                u64::from_le_bytes(local[base + 16..base + 24].try_into().unwrap()),
+                3840 << 20
+            );
+        }
+    });
+}
+
+#[test]
 fn descriptor_writes_preserve_caller_flags_and_unused_fields() {
     let mut desc = [0x55; 0x68];
     fill_segment_descriptor4(0, None, 0, Some(0x4_0000_0000), &mut desc).unwrap();

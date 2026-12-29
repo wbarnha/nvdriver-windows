@@ -17,6 +17,9 @@ use nv_win_abi::NvStatus;
 
 /// Minimum remaining local-segment budget accepted by the scaffold check.
 pub const MIN_WINDOWS_LOCAL_BYTES: u64 = 256 << 20;
+/// GP107 pre-GSP VRAM reserve kept out of the Windows local segment: 256 MiB
+/// (Linux GP107 sees 3840 MiB on a 4 GiB board for the same reserve).
+pub const GP107_RESERVED_BYTES: u64 = 256 << 20;
 
 /// Segment flags of the legacy/modern discrete descriptor (coherent aperture,
 /// cache coherent, preserved during standby, non-local budget group).
@@ -59,7 +62,7 @@ impl SegmentFormat {
 /// The local size is the reserved-aware upper bound aligned down to 64 KiB;
 /// the coherent aperture uses the existing default (8 GiB) until the stock
 /// Pascal value is measured. Flags follow the 621 discrete descriptor layout.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SegmentPlan {
     pub aperture_bytes: u64,
     pub aperture_flags: u32,
@@ -158,7 +161,7 @@ pub enum Error {
 }
 
 /// Memory accounting for the future Pascal WDDM publication.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WddmMemoryPlan {
     /// Usable VRAM decoded from `0x100ce0`.
     pub fb_bytes: u64,
@@ -187,6 +190,55 @@ impl WddmMemoryPlan {
             host_aperture,
         }
     }
+}
+
+/// Values the pre-GSP publication path applies to the adapter and RM state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PublicationPlan {
+    pub memory: WddmMemoryPlan,
+    pub segments: SegmentPlan,
+    pub system_memory_bytes: u64,
+}
+
+impl PublicationPlan {
+    pub const EMPTY: Self = Self {
+        memory: WddmMemoryPlan {
+            fb_bytes: 0,
+            reserved_bytes: 0,
+            windows_local_upper_bound: 0,
+            bar1_bytes: 0,
+            reference_local_span: 0,
+            reference_division_own: 0,
+            reference_division_end: 0,
+            default_system_aperture: 0,
+        },
+        segments: SegmentPlan {
+            aperture_bytes: 0,
+            aperture_flags: 0,
+            local_bytes: 0,
+            local_flags: 0,
+            host_aperture: None,
+        },
+        system_memory_bytes: 0,
+    };
+}
+
+/// Builds the complete pre-GSP publication plan from a read-only probe,
+/// BAR1 size, system memory, optional BAR1 host aperture and the driver's
+/// VRAM reserve. No hardware is touched.
+pub fn publication(
+    probe: &PreGspStateProbe,
+    bar1_bytes: u64,
+    system_memory_bytes: u64,
+    host: Option<segments::HostAperture>,
+    reserved_bytes: u64,
+) -> Result<PublicationPlan, Error> {
+    let memory = plan(probe, bar1_bytes, reserved_bytes)?;
+    Ok(PublicationPlan {
+        segments: memory.segments(host),
+        memory,
+        system_memory_bytes,
+    })
 }
 
 /// Builds the WDDM memory accounting from a read-only probe and BAR1 size.
@@ -340,6 +392,37 @@ mod tests {
         assert_eq!(
             odd.segments(None).local_bytes,
             ((4u64 << 30) - 4219) & !0xffff
+        );
+    }
+
+    #[test]
+    fn publication_plan_carries_gp107_reserve_segments_and_rm_values() {
+        let p = probe(0x2b);
+        let host = Some(segments::HostAperture {
+            physical: 0x2000_0000,
+            pages: 0x0200,
+        });
+        let plan = publication(&p, 256 << 20, 16 << 30, host, GP107_RESERVED_BYTES).unwrap();
+        assert_eq!(plan.memory.fb_bytes, 4 << 30);
+        assert_eq!(plan.memory.reserved_bytes, GP107_RESERVED_BYTES);
+        assert_eq!(plan.memory.windows_local_upper_bound, 3840 << 20);
+        assert_eq!(plan.segments.local_bytes, 3840 << 20);
+        assert_eq!(plan.segments.aperture_bytes, 8 << 30);
+        assert_eq!(plan.segments.host_aperture, host);
+        assert_eq!(plan.system_memory_bytes, 16 << 30);
+        assert_eq!(PublicationPlan::EMPTY.segments, SegmentPlan::default());
+        let no_reserve = publication(&p, 256 << 20, 0, None, 0).unwrap();
+        assert_eq!(no_reserve.segments.local_bytes, 4 << 30);
+        assert_eq!(no_reserve.segments.host_aperture, None);
+        assert_eq!(no_reserve.system_memory_bytes, 0);
+        assert_eq!(
+            publication(&probe(u32::MAX), 256 << 20, 0, None, 0),
+            Err(Error::VramUnknown)
+        );
+        assert_eq!(publication(&p, 0, 0, None, 0), Err(Error::Bar1Missing));
+        assert_eq!(
+            publication(&p, 256 << 20, 0, None, 8 << 30),
+            Err(Error::VramTooSmall)
         );
     }
 

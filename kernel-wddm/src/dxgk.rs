@@ -134,6 +134,7 @@ use crate::nt::{
     DPFLTR_IHVVIDEO_ID, NVWIN_POOL_TAG, POOL_FLAG_NON_PAGED,
 };
 use crate::pci::{resources::DeviceResources, MappedBar0};
+use crate::stage_f::PreGspRuntime;
 use crate::sync::SpinLock;
 use core::ffi::c_void;
 use core::mem::{offset_of, size_of};
@@ -535,6 +536,8 @@ pub struct WddmAdapterContext {
     pub bar1_size: u64,
     /// Video memory GSP-RM reported at this start; 0 before that.
     pub fb_bytes: u64,
+    /// Stage F pre-GSP publication state; zeroed pool is `PreGspRuntime::EMPTY`.
+    pub(crate) pre_gsp: PreGspRuntime,
     // Reserved under state_lock across physical and virtual submission.
     gp_sequences: [u32; GP_LANES],
     // Nonpaged. Its all-zero representation denotes no outstanding builds.
@@ -2238,6 +2241,7 @@ unsafe extern "system" fn dxgk_ddi_add_device(
         c.bar1_pa = 0;
         c.bar1_size = 0;
         c.fb_bytes = 0;
+        c.pre_gsp = PreGspRuntime::EMPTY;
         // Queue and per-engine records are zero-valid in the cleared pool.
         c.d3d_q_head = AtomicU32::new(0);
         c.d3d_q_tail = AtomicU32::new(0);
@@ -2308,6 +2312,16 @@ unsafe fn capture_device_info(ctx: &mut WddmAdapterContext) -> NtStatusRaw {
 /// 141938158 -> 141937530. PASSIVE_LEVEL after users have stopped,
 /// including unwind of partial StartDevice initialization.
 unsafe fn release_device_info(ctx: &mut WddmAdapterContext) {
+    if ctx.pre_gsp.published {
+        klog::record(
+            b"PreGspUnpub",
+            ctx.pre_gsp.plan.memory.fb_bytes,
+            ctx.pre_gsp.plan.segments.local_bytes,
+            0,
+            0,
+        );
+    }
+    ctx.pre_gsp.unpublish();
     // 1400F6871/6886 and 1400F53FB/5402 withdraw the object before
     // releasing the group. Registration retirement is a later stage.
     ctx.rm_server.detach_gpu();
@@ -2652,6 +2666,11 @@ unsafe fn finish_start(
 ) -> NtStatusRaw {
     let status = if initialized < 0 {
         initialized
+    } else if unsafe { (*ptr).pre_gsp.published } {
+        // Pre-GSP publication owns no GSP session, channel manager or
+        // hardware-completion interrupt source yet: do not start the GSP
+        // completion poller (it has no initialized hardware to service).
+        initialized
     } else {
         let worker = unsafe { start_hw_completion_poller(&mut *ptr) };
         if worker < 0 && unsafe { (*ptr).marked_objects.load(Ordering::Acquire) } != 0 {
@@ -2980,6 +2999,12 @@ unsafe fn start_runtime(
         // WDDM memory accounting without publishing or changing the adapter.
         if unsafe { driver_settings::trial_dword("PreGspStageF") }.is_some() {
             crate::pregsp::stage_f_report(&ctx.bar0_map, ctx.bar1_size, ctx.bar1.host_aperture());
+        }
+        // Stage F publication gate. Absent on an installed system; when present
+        // the pre-GSP publication plan is built and applied behind fail-closed
+        // preconditions; any missing precondition still returns Code 43.
+        if unsafe { driver_settings::trial_dword("PreGspPublish") }.is_some() {
+            return unsafe { pre_gsp_publish(ctx, &identity) };
         }
         return status.raw();
     }
@@ -4058,11 +4083,126 @@ unsafe extern "system" fn dxgk_ddi_unload() {
     unsafe { boot_registry::unpublish() };
 }
 
+/// Stage F pre-GSP publication attempt, gated by `Trial\PreGspPublish`.
+/// Builds the plan from the read-only probe and reversible VRAM owner, applies
+/// the Pascal identity/VRAM/RM values and zero interrupt vector map, activates
+/// `ctx.pre_gsp`, and returns `STATUS_SUCCESS`. Any failed precondition leaves
+/// the adapter unpublished and returns `STATUS_NOT_SUPPORTED` (Code 43).
+#[inline(never)]
+unsafe fn pre_gsp_publish(
+    ctx: &mut WddmAdapterContext,
+    identity: &nv_win_core::gpu::ProbedIdentity,
+) -> NtStatusRaw {
+    if identity.arch_family != ArchFamily::Pascal {
+        return NtStatus::NOT_SUPPORTED.raw();
+    }
+    let reserved = nv_win_core::gpu::pre_gsp::wddm_plan::GP107_RESERVED_BYTES;
+    let host = ctx.bar1.host_aperture();
+    let plan = match crate::stage_f::PreGspRuntime::prepare(
+        &mut ctx.bar0_map,
+        ctx.bar1_size,
+        ctx.rm_server.system_memory_bytes,
+        host,
+        reserved,
+    ) {
+        Ok(plan) => plan,
+        Err(error) => {
+            klog::record(
+                b"PreGspPub",
+                0,
+                u64::from(error.code()),
+                u64::from(error.detail()),
+                0,
+            );
+            return NtStatus::NOT_SUPPORTED.raw();
+        }
+    };
+    // Read-only VBIOS probes as on the normal start path.
+    ctx.adapter.probe_vbios_version(&ctx.bar0_map);
+    ctx.rm_server
+        .probe_vbios_volt_devices(ctx.adapter.bar0.size, &ctx.bar0_map);
+    ctx.rm_server
+        .probe_vbios_volt_policies(ctx.adapter.bar0.size, &ctx.bar0_map);
+    ctx.rm_server
+        .probe_vbios_pwr_devices(ctx.adapter.bar0.size, &ctx.bar0_map);
+    ctx.rm_server.probe_vbios_nvdec_caps(
+        identity.boot0,
+        identity.pci_device_id,
+        ctx.adapter.bar0.size,
+        &ctx.bar0_map,
+    );
+    // Pre-GSP identity/VRAM/RM values consumed by query_adapter_info.
+    ctx.adapter.identity = Some(*identity);
+    ctx.rm_server.set_vram_total(plan.memory.fb_bytes);
+    ctx.fb_bytes = plan.memory.fb_bytes;
+    ctx.reservation_extra = 0;
+    ctx.preemption_caps = nv_win_core::rmapi::native_preemption_for_model(
+        *identity,
+        ctx.preemption_settings,
+        ctx.model.adapter(),
+    );
+    // Interrupt vector setup: no GSP engine table exists for pre-GSP Pascal,
+    // so reset the vector map to zero and keep the vector state closed. The
+    // completion poller is not started for this published adapter
+    // (`finish_start`), so the GSP interrupt tree is never programmed here.
+    let masks = [0u32; nv_win_core::gpu::intr_table::VECTORS];
+    ctx.gsp_lock.intr.map_vectors(&masks);
+    klog::record(
+        b"PreGspIntr",
+        u64::from(intr::on()),
+        u64::from(ctx.bar1.bound()),
+        u64::from(host.is_some()),
+        u64::from(masks.len() as u32),
+    );
+    ctx.pre_gsp.activate(plan);
+    klog::record(
+        b"PreGspPub",
+        1,
+        plan.memory.fb_bytes,
+        plan.segments.local_bytes,
+        plan.segments.aperture_bytes,
+    );
+    ctx.rm_server
+        .complete_gpu_init(nv_win_abi::NvStatus::OK, [0; 16]);
+    NtStatus::SUCCESS.raw()
+}
+
+fn local_segment_budget(ctx: &WddmAdapterContext) -> u64 {
+    if ctx.pre_gsp.published {
+        ctx.pre_gsp.plan.segments.local_bytes
+    } else {
+        segments::local_bytes(segments::local_span(ctx.adapter.bar1.size, ctx.fb_bytes))
+    }
+}
+
+/// Raw-pointer form for paths that already hold fields of `ctx` by raw pointer
+/// (e.g. MapCpuHostAperture with BAR1 locked).
+unsafe fn raw_local_segment_budget(ctx: *const WddmAdapterContext) -> u64 {
+    if unsafe { (&raw const (*ctx).pre_gsp.published).read() } {
+        unsafe { (&raw const (*ctx).pre_gsp.plan.segments.local_bytes).read() }
+    } else {
+        segments::local_bytes(segments::local_span(
+            unsafe { (&raw const (*ctx).adapter.bar1.size).read() },
+            unsafe { (&raw const (*ctx).fb_bytes).read() },
+        ))
+    }
+}
+
+fn aperture_segment_budget(ctx: &WddmAdapterContext) -> u64 {
+    if ctx.pre_gsp.published {
+        ctx.pre_gsp.plan.segments.aperture_bytes
+    } else {
+        segments::aperture_bytes(nv_win_core::rmapi::coherent_aperture_bytes(
+            ctx.adapter.identity,
+            ctx.rm_server.system_memory_bytes,
+        ))
+    }
+}
+
 /// Pre-GSP Pascal segment descriptor writer for QueryAdapterInfo types 2, 5
 /// and 11, built from `wddm_plan::SegmentPlan` without the GSP-era R620
-/// `coherent_aperture_bytes` path or an RM session. Not yet called by a
-/// published adapter; `stage_f_report` prepares the same budgets.
-#[allow(dead_code)]
+/// `coherent_aperture_bytes` path or an RM session. Used when
+/// `ctx.pre_gsp.published` is set by the `Trial\PreGspPublish` gate.
 pub(crate) unsafe fn write_pre_gsp_segments(
     seg: &nv_win_core::gpu::pre_gsp::wddm_plan::SegmentPlan,
     q_type: u32,
@@ -4124,23 +4264,35 @@ unsafe fn query_segments(ctx: &WddmAdapterContext, q: &mut DxgkArgQueryAdapterIn
         {
             return NtStatus::INVALID_PARAMETER.raw();
         }
-        let aperture =
-            coherent_aperture_bytes(ctx.adapter.identity, ctx.rm_server.system_memory_bytes);
-        let span = segments::local_span(ctx.adapter.bar1.size, ctx.fb_bytes);
-        // 621.47 1419c0da0: the local segment is not `CpuVisible`; the CPU
-        // reaches it through the host aperture, a range of BAR1 that
-        // `DxgkDdiMapCpuHostAperture` fills. Without a bound BAR1 the
-        // segment has no CPU access at all.
-        let host = ctx.bar1.host_aperture();
-        for i in 0..segments::COUNT {
-            let d = unsafe { core::slice::from_raw_parts_mut(ptr.add(i as usize * stride), len) };
-            let result = if modern {
-                fill_segment_descriptor4(i, host, span, aperture, d)
-            } else {
-                fill_legacy_segment(i, span, aperture, q.r#type == 5, d)
+        if ctx.pre_gsp.published {
+            // Pre-GSP Pascal: SegmentPlan budgets and host aperture without the
+            // GSP-era R620 coherent-aperture requirement.
+            let status = unsafe {
+                write_pre_gsp_segments(&ctx.pre_gsp.plan.segments, q.r#type, ptr, stride, count)
             };
-            if let Err(status) = result {
-                return NtStatus::from_nv_status(status).raw();
+            if status < 0 {
+                return status;
+            }
+        } else {
+            let aperture =
+                coherent_aperture_bytes(ctx.adapter.identity, ctx.rm_server.system_memory_bytes);
+            let span = segments::local_span(ctx.adapter.bar1.size, ctx.fb_bytes);
+            // 621.47 1419c0da0: the local segment is not `CpuVisible`; the CPU
+            // reaches it through the host aperture, a range of BAR1 that
+            // `DxgkDdiMapCpuHostAperture` fills. Without a bound BAR1 the
+            // segment has no CPU access at all.
+            let host = ctx.bar1.host_aperture();
+            for i in 0..segments::COUNT {
+                let d =
+                    unsafe { core::slice::from_raw_parts_mut(ptr.add(i as usize * stride), len) };
+                let result = if modern {
+                    fill_segment_descriptor4(i, host, span, aperture, d)
+                } else {
+                    fill_legacy_segment(i, span, aperture, q.r#type == 5, d)
+                };
+                if let Err(status) = result {
+                    return NtStatus::from_nv_status(status).raw();
+                }
             }
         }
     }
@@ -5047,14 +5199,10 @@ unsafe fn create_allocation_record(
     }
     let policy = &input.policy;
     let placement = policy.placement;
-    let aperture = nv_win_core::rmapi::coherent_aperture_bytes(
-        ctx.adapter.identity,
-        ctx.rm_server.system_memory_bytes,
-    );
     if !placement.fits(
         input.size,
-        segments::local_bytes(segments::local_span(ctx.adapter.bar1.size, ctx.fb_bytes)),
-        segments::aperture_bytes(aperture),
+        local_segment_budget(ctx),
+        aperture_segment_budget(ctx),
     ) {
         return Err(NtStatus::NO_MEMORY);
     }
@@ -6353,10 +6501,7 @@ unsafe extern "system" fn dxgk_ddi_map_cpu_host_aperture(
     // SAFETY: Dxgkrnl keeps the context alive across the call.
     let bar1 = unsafe { &mut *(&raw mut (*ctx).bar1) };
     let mut bar0 = unsafe { crate::pci::RawBar0::of(&raw const (*ctx).bar0_map) };
-    let limit = segments::local_bytes(segments::local_span(
-        unsafe { (&raw const (*ctx).adapter.bar1.size).read() },
-        unsafe { (&raw const (*ctx).fb_bytes).read() },
-    ));
+    let limit = unsafe { raw_local_segment_budget(ctx) };
     let mut bytes = 0u64;
     let mut ok = true;
     for run in map_runs(aperture, segment) {

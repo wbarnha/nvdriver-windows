@@ -20,6 +20,7 @@ pub mod pmu;
 pub mod pregsp;
 pub mod process_exit;
 pub mod sec2;
+pub mod stage_f;
 pub mod sync;
 
 #[cfg(test)]

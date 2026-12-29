@@ -470,6 +470,30 @@ pub(super) fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
                 bar0_mb: 16,
             }
         }
+        ArchFamily::Pascal if identity.is_some_and(|id| id.boot_id.chip_id == 0x137) => {
+            // GP107M (GTX 1050 Mobile, 10de:1c8d, 4 GiB GDDR5) in the Lenovo
+            // Thunderbolt 3 Graphics Dock: 5 SMs / 640 CUDA cores, 128-bit bus,
+            // cc 6.1. No stock Windows capture is in this repository, so clocks
+            // and power are left unreported until a capture supplies them; the
+            // firmware-reported VRAM overrides `vram_mb` at start.
+            ChipSpecs {
+                name: b"NVIDIA GeForce GTX 1050\0",
+                short_name: b"GP107\0",
+                pci_device_id: 0x1c8d,
+                vram_mb: 4 * 1024,
+                bus_width_bits: 128,
+                sm_count: 5,
+                max_threads_per_sm: 2048,
+                cc_major: 6,
+                pcie_gen: 3,
+                pcie_lanes: 16,
+                uses_gsp: false,
+                gb202_row: false,
+                clocks_khz: (0, 0),
+                power_mw: (0, 0),
+                bar0_mb: 16,
+            }
+        }
         ArchFamily::Pascal => ChipSpecs {
             name: b"NVIDIA GeForce GTX 1080 Ti\0",
             short_name: b"GP102\0",
@@ -1900,6 +1924,21 @@ mod tests {
             pci_device_id,
             pci_subsys_id: 0,
         }
+    }
+
+    #[test]
+    fn gp107m_chip_specs_report_gtx_1050_mobile_geometry() {
+        let gp107 = identity(ArchFamily::Pascal, 0x137 << 20, 0x1c8d, None);
+        let specs = chip_specs(Some(gp107));
+        assert_eq!(specs.name, b"NVIDIA GeForce GTX 1050");
+        assert_eq!(specs.short_name, b"GP107");
+        assert_eq!(specs.pci_device_id, 0x1c8d);
+        assert_eq!(specs.vram_mb, 4 * 1024);
+        assert_eq!(specs.sm_count, 5);
+        assert_eq!(specs.bus_width_bits, 128);
+        assert_eq!((specs.cc_major, specs.max_threads_per_sm), (6, 2048));
+        assert_eq!((specs.clocks_khz, specs.power_mw), ((0, 0), (0, 0)));
+        assert!(!specs.uses_gsp);
     }
 
     #[test]

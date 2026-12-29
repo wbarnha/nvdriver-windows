@@ -188,6 +188,17 @@ with one new receipt, clean unwinding, and dock PSU power-cycle on hang. No live
 hardware writes have been validated yet, and enabling any `PreGspStage*` key now
 performs the reversible VPR/WPR selector probe.
 
+The Stage F publication gate `Trial\PreGspPublish` is present in the driver but
+must not be enabled in Phase 2 or Phase 3 yet. With it, StartDevice builds
+`PublicationPlan` from the POSTed probe and reversible VRAM discovery (4 GiB
+board -> 3840 MiB local after the 256 MiB GP107 reserve; no BAR1 host aperture
+until a Pascal BAR1 owner exists), sets identity/VRAM/system-memory/preemption,
+routes segment and paging budgets through the plan, skips the GSP completion
+poller, and returns success without engine/FIFO/MMU/interrupt programming or
+persistent VRAM reservations. It logs `PreGspIntr`, `PreGspPub` tag 1
+`[fb_bytes, local_bytes, aperture_bytes]` and `PreGspUnpub` on stop; a failed
+precondition logs `PreGspPub` tag 0 and still returns Code 43.
+
 ## 4. Data to record per run
 
 - Timestamp, build commit, OS build, Secure Boot/VBS/HVCI/testsigning state,
@@ -205,7 +216,8 @@ performs the reversible VPR/WPR selector probe.
 Stop immediately and roll back if: bugcheck, GPU Code 43 persists after
 removing trial values, dock link does not recover after cable/PSU power-cycle,
 klog shows `PreGspStop` with `FirmwareRole`/`FirmwareFormat`/`InputsUnreadable`
-or an unexpected `PreGspUpload` failure, or any unexpected register/FB write
+or an unexpected `PreGspUpload` failure, any unexpected `PreGspPub` success
+record, or any unexpected register/FB write
 occurs. Rollback order: delete trial values -> `install_driver.ps1 -Uninstall`
 or switch back to stock 582.78 -> verify stock binding -> disable testsigning
 -> restore VBS/HVCI and Secure Boot -> reboot -> verify security state. If
