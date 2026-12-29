@@ -122,6 +122,14 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
   returns `INVALID_STATE`, marks transport failed/not ready. Real container: PMU image
   300,288 B, bootloader 255 B, app 300,032 B, sig version 2, framebuffer
   `0x100000000`/`0x100007000`/`0x10020f000`.
+- Stage E graphics offline glue (`pre_gsp/gr_plan.rs` + `gp104_gr_boot_tests`):
+  `validate_fecs_and_gpccs` checks real FECS/GPCCS records (Falcon 2/3 signatures),
+  `parse_netlist` decodes `Gp102Role::GrNetlist` (90,504 B) via `firmware_unpack` and
+  parses `NetlistInitLists`. Env-gated test drives the real netlist through
+  `gp104_gr_boot::init_gr` + `create_golden` with the mock P4 GR model: 4 GPC / 20 TPC /
+  8 ROP, nonctx 2,472 B, bundle 7,680 B, ctx 6,216 B, method 12,288 B, golden
+  `(OK, step 7, unload_failed=false)`. `gr_fecs_start` remains the GV100 sequence; GP107
+  FECS/GPCCS bootstrap/start and GP107 GR tables need REA/port.
 - Gap: DPU is not in `wpr_blob` (Linux GP107 loads it as a PMU ACR auxiliary client via
   `gp107_wpr::compose_pmu_clients`; needs its own REA-informed port); kernel DMA/IOMMU +
   BAR2/PRAMIN services and WPR bounds reads remain too.
@@ -171,6 +179,13 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
   passed with `NV_WIN_PASCAL_FIRMWARE=target\pascal-fw\pascal_gp10x.bin` (PMU image
   300,288 B, bootloader 255 B, app 300,032 B, signature version 2, framebuffer
   `0x100000000`/`0x100007000`/`0x10020f000`).
+- Validation after Stage E graphics glue (`[V]`, `target\validate-after-stage-e-gr.log`):
+  `tools\validate_all.ps1` with LLVM on `PATH` **ALL 6/6 GATES PASSED** (fmt, clippy
+  `-D warnings`, workspace + miniport 447 tests + Python gate tests, release `.sys`
+  689,152 bytes, PE gate `passed: true`, largest stack 952 B, 0 SIMD);
+  `gr_plan` tests + `gp104_gr_boot::tests::staged_container_netlist_drives_init_gr_and_create_golden`
+  passed with `NV_WIN_PASCAL_FIRMWARE=target\pascal-fw\pascal_gp10x.bin` (4 GPC/20 TPC/
+  8 ROP, nonctx 2,472 B, bundle 7,680 B, ctx 6,216 B, method 12,288 B, golden OK step 7).
 
 ## Work plan
 

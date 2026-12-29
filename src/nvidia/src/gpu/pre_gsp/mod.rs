@@ -9,6 +9,7 @@
 pub mod acr;
 pub mod falcon;
 pub mod gr;
+pub mod gr_plan;
 pub mod mc;
 pub mod pascal_images;
 pub mod pmu;

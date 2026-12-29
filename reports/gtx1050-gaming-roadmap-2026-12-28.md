@@ -33,6 +33,10 @@ returns `STATUS_NOT_SUPPORTED` (Code 43). Everything below M0 is planned work.
   and builds `pmu_ls_start::Inputs`; env-gated test drives `gp104_pmu_init::start` with a
   combined scripted model and receives INIT (image 300,288 B, framebuffer
   `0x100000000`/`0x100007000`/`0x10020f000`).
+- Stage E graphics offline glue (follow-up commit): `pre_gsp::gr_plan` validates real
+  FECS/GPCCS records and decodes the real 90,504-byte netlist into `NetlistInitLists`;
+  env-gated test drives `gp104_gr_boot::init_gr` + `create_golden` with the mock P4 GR
+  model (4 GPC/20 TPC/8 ROP, golden OK step 7).
 - Ported but not wired to StartDevice: `gp106_acr`, `gp106_wpr`, `wpr_blob`,
   `gp106_sec2_boot/control/run`, `gp106_upload`, `acr_load`, `gp104_pmu_init`,
   `gp104_sec2`, `gp106_gr_init`, `gr_fecs_start`, `gr_golden`, etc. (offline/unit-tested).

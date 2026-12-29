@@ -187,3 +187,55 @@ fn init_gr_and_create_golden_complete_end_to_end_on_tesla_p4() {
         }
     }
 }
+
+/// Decodes the real 43-role container's GP102/GP10x netlist, validates the
+/// FECS/GPCCS records, then drives `init_gr` and `create_golden` with the mock
+/// P4 GR register model. Skipped unless `NV_WIN_PASCAL_FIRMWARE` names the file.
+#[test]
+fn staged_container_netlist_drives_init_gr_and_create_golden() {
+    use crate::gpu::firmware_pack::Pack;
+    use crate::gpu::firmware_unpack::Workspace;
+    use crate::gpu::pre_gsp::gr_plan;
+    use std::boxed::Box;
+
+    let Some(path) = std::env::var_os("NV_WIN_PASCAL_FIRMWARE") else {
+        std::eprintln!("NV_WIN_PASCAL_FIRMWARE unset; skipping");
+        return;
+    };
+    let bytes = std::fs::read(path).unwrap();
+    let pack = Pack::parse(&bytes).unwrap();
+    let mut workspace = Box::new(Workspace::new());
+    let size = gr_plan::netlist_scratch_bytes(&pack).unwrap();
+    assert_eq!(size, 90504);
+    let mut scratch = std::vec![0u8; size];
+    let lists = gr_plan::parse_netlist(&pack, &mut scratch, &mut workspace)
+        .expect("real GP102 netlist must parse");
+    assert!(!lists.sw_nonctx.is_empty());
+    assert!(!lists.sw_bundle_init.is_empty());
+    assert!(!lists.sw_ctx_load.is_empty());
+    assert!(!lists.sw_method_init.is_empty());
+
+    let cbs = global_ctx_buffers(0x1_0000_6000, 0x1_0020_0000, 0x1_0100_0000).unwrap();
+    let mut gr = MockP4Gr::default();
+    let topo = init_gr(&mut gr, &lists).expect("GR init on the real netlist");
+    assert!(topo.gpc_count > 0);
+    assert!(topo.tpc_count > 0);
+    assert!(topo.rop_count > 0);
+    assert!(topo.pascal.ppc_masks[0] != 0);
+    let out = create_golden(&mut gr, 0x10_0000, &topo, &lists, &cbs);
+    assert_eq!(
+        (out.status, out.step, out.unload_failed),
+        (NvStatus::OK, 7, false)
+    );
+    assert!(gr.writes.iter().any(|&(reg, _)| reg == 0x41_9a3c));
+    std::eprintln!(
+        "gp102 gr plan: gpc={} tpc={} rop={} nonctx={}B bundle={}B ctx={}B method={}B",
+        topo.gpc_count,
+        topo.tpc_count,
+        topo.rop_count,
+        lists.sw_nonctx.len(),
+        lists.sw_bundle_init.len(),
+        lists.sw_ctx_load.len(),
+        lists.sw_method_init.len(),
+    );
+}

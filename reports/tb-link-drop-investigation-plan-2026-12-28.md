@@ -66,6 +66,38 @@ Rules: one variable per run; stop a run at the first drop, wait for GPU recovery
 run capped and record commands/exit codes. No registry/driver/BIOS changes without user
 approval; no test-signing needed for this investigation.
 
+## Read-only findings, 29 December 2026 (no settings changed)
+
+- **Power plan:** active scheme Balanced. PCI Express Link State Power Management is
+  `Off` on AC (`0`) and `Maximum power savings` (`2`) on battery; `Win32_Battery`
+  `BatteryStatus = 2` (AC connected), so ASPM is currently off. Changing the DC setting to
+  Off is still a cheap removal of a battery-mode risk.
+- **Thunderbolt power management (currently enabled):** `MSPower_DeviceEnable` is `True`
+  for host controller `8086:15BF`, dock xHCI `8086:15D4`, `8086:15C1` and the dock audio
+  HID. `nhi` Parameters: `PowerPolicyIdleTimeoutType = 2`,
+  `ClearDownstreamPortQosEnabled = 1`, `DmaRemappingCompatible = 1`.
+- **NHI/RTD3 churn:** last 2 days `nhi` event counts: 9007 (enter RTD3) 49, 9008 (exit
+  RTD3) 47, 9003 (disconnect) 31, 9002 (connect) 36, 9001 (init) 4. Latest drops
+  (19:01:01 and 19:07:22) log `9008 -> 9003 -> 9002` within ~2 s; after reconnect `9007`
+  (enter RTD3) follows ~4 minutes later while idle. Earlier tests with TB PM disabled
+  still showed drops (`9003 -> 9002` without RTD3 events), so PM/RTD3 is an active
+  aggravator but not proven to be the sole cause.
+- **Firmware/driver versions:** BIOS `N2UET81W` 1.61 (2026-09-06; Lenovo's support pages
+  list 1.61 as N2UET80W/N2UUJ41W, Oct 2026, so BIOS is current). Host Thunderbolt
+  controller NVM `21:3` (from `nhi` 9001; Lenovo's 20SY firmware package is N2UTF07W =
+  NVM 21). Intel Thunderbolt driver `1.41.1379.0` (2023-07-26, `TbtBusDrv.sys`), HSA/Toast
+  components `1.41.1353.0` (2022-12-11). Dock reports NVM `26:0` (Lenovo Graphics Dock
+  V003 package). No newer firmware/driver is visibly pending from these facts.
+- **PCIe link state at enumeration:** GPU `10de:1c8d` trains PCIe Gen3 x4
+  (`CurrentLinkSpeed = 3`, `CurrentLinkWidth = 4`; GPU max x16) — the expected full TB3
+  PCIe tunnel width. Host `8086:15BF` link is Gen1 x4 (max Gen1 x4, normal Alpine Ridge
+  NHI). Bridge port speed/width properties are unpopulated and Windows exposes no TB3
+  lane-rate/cable identity. No PCIe AER or corrected WHEA events in the last 2 days; the
+  only WHEA event 1s are the fatal post-BSOD records at 18:02:40 and 18:32:51.
+- **Cable:** the Graphics Dock uses a detachable 0.5 m passive Thunderbolt 3 USB-C cable;
+  a swap with a known-good 40 Gbps TB3 cable and the laptop's other TB3 port are still
+  untested physically (not done; investigation held by user decision).
+
 ## Deliverables
 
 - A table of runs with time-to-drop, negotiated link speed/width, GPU clocks/temp/power at

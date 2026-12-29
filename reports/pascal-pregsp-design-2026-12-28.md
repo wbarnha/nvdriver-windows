@@ -237,6 +237,20 @@ input adapter and DMA/instance services.
    (`pre_gsp::vbios_devinit::uses_gp107_sequence`, `ChipId::Gp107` in this tree), not GP102's
    GDDR5X/GR tables.
 
+**Stage E offline glue landed (`pre_gsp/gr_plan.rs`, `[V]`):** `validate_fecs_and_gpccs`
+checks the FECS (`0x11492f0/0x11493f8/0x1148ae0`, Falcon 2) and GPCCS
+(`0x114a478/0x114a568/0x1149c98`, Falcon 3) bootloader/metadata/signature records;
+`parse_netlist` decodes the `Gp102Role::GrNetlist` record (90,504 bytes) through
+`firmware_unpack` and parses it with `gp104_gr_boot::NetlistInitLists::parse`. The
+env-gated test in `gp104_gr_boot_tests` drives the real netlist through
+`gp104_gr_boot::init_gr` and `create_golden` with the mock P4 GR model (`MockP4Gr`):
+4 GPCs / 20 TPCs / 8 ROPs, `sw_nonctx` 2,472 B, `sw_bundle_init` 7,680 B, `sw_ctx_load`
+6,216 B, `sw_method_init` 12,288 B, golden outcome `(OK, step 7, unload_failed=false)`, and
+FECS/GPCCS `wpr_blob` plan assembly was already covered by the Stage B test. Note:
+`gr_fecs_start` in this tree is the GV100 FECS/GPCCS start/context-size sequence; GP107's
+own FECS/GPCCS bootstrap/start and `gp107_gr` tables are not ported yet and remain REA
+work before live GR init.
+
 ### Stage F - WDDM adapter publication
 Only after the pre-GSP receipt proves MC/ACR/PMU/FECS and memory are owned can StartDevice
 attempt the existing WDDM publication path (VidMm VRAM/MMU segments, BARs, interrupts,
