@@ -1,0 +1,173 @@
+# Pascal GP10x pre-GSP StartDevice: stage design and wiring (GP107M target)
+
+28 December 2026. Branch `feat/gp107-pregsp` (base `686031c`), companion to
+[`gp107-pregsp-plan-2026-12-28.md`](gp107-pregsp-plan-2026-12-28.md). Hardware target:
+Lenovo Thunderbolt 3 Graphics Dock, GeForce GTX 1050 Mobile (GP107M, `10de:1c8d`,
+`PMC_BOOT_42` chip ID `0x137`, 4 GiB GDDR5). Upstream issue: `nvdriver/nvdriver-windows#86`.
+
+**Evidence categories:** `[A]` static reading of the Linux `nvdriver` reference and this
+tree's ports; `[V]` offline tests / build gate; no `[O]`, VM or `[H]` run exists for this
+design yet. No proprietary binary or firmware blob is in the repository; the staged
+container comes from the user's own 582.78 `nvlddmkm.sys` at runtime
+(`tools/stage_pascal_firmware.py`).
+
+## 1. What this change wires (and what it deliberately does not)
+
+`start_gate::start_device_gate(family, chip_id)` now returns `StartGate::PreGspBoot` for GP10x
+Pascal (`0x132` GP102, `0x134` GP104, `0x136` GP106, `0x137` GP107, `0x138` GP108). GP100
+(`0x130`, separate PMU firmware), Maxwell and Volta stay `Unsupported(NoPreGspStartPath)` at
+the gate, with the same `StartUnsup` + `PreGspProbe` logs as before; GSP-era families stay
+`Unsupported(NoGspBootPath)`; Blackwell2 is unchanged (`LiveGspBoot`).
+
+`kernel-wddm/src/dxgk.rs::start_runtime` sends every gate-admitted Pascal part into
+`nv_win_core::gpu::pre_gsp::start::attempt_start` (`src/nvidia/src/gpu/pre_gsp/start.rs`):
+
+1. **Card probe** (`PreGspProbe` two lines): the same ten read-only BAR0 registers as the
+   refusal path (`PreGspStateProbe`, shared borrow of `MappedBar0`; zero writes).
+   `NotPosted` (VBIOS devinit bit clear in `NV_PTOP_SCRATCH0` `0x2240c` bit 1) stops here.
+2. **Firmware** (`PreGspFw` klog record, plus `PreGspStop` on failure): PASSIVE-level
+   `firmware::load_driver_store_pascal_fw()` reads `\SystemRoot\System32\drivers\pascal_gp10x.bin`,
+   then `firmware_pack::Pack::parse` validates the `NVRSFW01` structure and
+   `Pack::validate_for_chip(chip_id)` checks the required roles: all 22 GP10x roles for every
+   GP10x chip, plus the 21 GP102 roles for GP102. A missing file, parse error or missing role
+   stops with its code/name in `PreGspStop`.
+3. **Hardware boot**: not wired yet. The attempt stops at `HardwareBootNotWired` and returns
+   the same `STATUS_NOT_SUPPORTED` (Code 43) as the old refusal. `finish_start` -> `stop_runtime`
+   unwinds BAR0/adapter state; no GSP command, FLR/SBR, WPR lock or register write runs.
+
+The logs give the first VM run a complete record of where a card stops (`PreGspProbe`,
+`PreGspFw`, `PreGspStop` with chip ID, stage, reason code, detail). This is a fail-closed
+preflight, not a working Pascal adapter: no WDDM adapter is published.
+
+## 2. Firmware role map (`pascal_gp10x.bin`, 43 records)
+
+| Stage | Roles (`firmware_pack.rs`) | Linux reference use |
+| --- | --- | --- |
+| SEC2 HS bootloader | `Gp102Role::AcrBlCode` / `AcrBlHeader` (bundle `0x11401d8`), `Gp10xRole::AcrLoadImage/Layout/SigProd/SigDebug/PatchLocation/PatchIndex` (bundle `0x1143150`) | `gp107_firmware::prepare_image` (`acr/ucode_load`, `acr/bl`), `gp107_acr::parse_stock_load` / `prepare_load` |
+| WPR shadow (FECS/GPCCS/SEC2/DPU/NVDEC) | `Gp10xRole::Sec2LsImage/Desc/Sig` (`0x1153af0`/`0x1153b08`/`0x1153b20`), `DpuLsImage/Desc/Sig`, `NvdecLsImage/Desc/Sig`, `PmuHsBlHeader/Code` | `gp107_wpr::compose` / `compose_pmu_clients`, `gp107_firmware::compose_full_pmu` |
+| PMU LS | `Gp10xRole::PmuLsLayout` (`0x114f680`), `PmuLsImage` (`0x114f698`), `PmuLsSig` (`0x114b120`) | `gp107_pmu.rs` PMU start/shutdown, `pmu_ls_start`, `pmu_surface_size`, `pmu_fbq` |
+| ACR unload | `Gp10xRole::AcrUnloadBlHeader/Code` (bundle `0x11432e0`), `Gp102Role::AcrUnloadImage/Layout/SigProd/SigDebug/PatchLocation/PatchIndex` | `gp107_acr::prepare_unload`, `acr_unload` |
+| GR (GP102 pack; not yet used on GP107M) | `Gp102Role::GrNetlist`, `FecsBl/BlDesc/Sig`, `GpccsBl/BlDesc/Sig` | `acr_load`, `gp104_gr_boot`, `gr_fecs_start` |
+| Scrubber (GP102 pack, later) | `Gp102Role::ScrubberImage/Layout/Patch*/Sig*` | VPR scrubber (needed only once VPR/display path exists) |
+
+`Pack::validate_for_chip(0x137)` therefore requires the 22 GP10x roles and accepts a
+container without the GP102 pack; GP102 (`0x132`) requires both sets. The 582.78 staging tool
+writes all 43 roles today.
+
+## 3. Real hardware boot stages still to implement
+
+Linux references: `nvdriver/nvdriver` master `adapter_start.rs::boot_maxwell_pascal_pre_gsp_inner`
+and the `gp107-laptop` branch (`src/nvidia/kernel/gp107_firmware.rs`, `gp107_pmu.rs`;
+`src/nvidia/src/gpu/gp107_acr.rs`, `gp107_wpr.rs`, `gp107_sec2.rs`, `gp107_pmu_init.rs`,
+`gp107_gr.rs`). The ports already in this repository (tests/offline only) are the parts to
+compose; none are called from StartDevice yet.
+
+### Stage A - card state, devinit, MC
+- Precondition already checked: `NV_PTOP_SCRATCH0` devinit bit (`0x2240c` bit 1) must be set.
+  Stock/OVMF POST leaves it set on a warm PCI function; the probe on the dock GPU is the
+  first live datum to collect. Cold cards need devinit; existing offline ports:
+  `gpu/vbios_devinit.rs`, `gpu/vbios_devinit/`, `gpu/gp100_cold_post.rs`,
+  `gpu/gp100_cold_devinit.rs`, `gpu/gp100_vbios_devinit.rs`. A cold (un-POSTed) card must
+  fail closed (`NotPosted`) until a validated devinit sequence exists.
+- MC reset/enable (OBJMC: `PMC_ENABLE` mask per engine) follows stock's GP10x order; the
+  toy `pre_gsp/mc.rs` is only a fixture and must not be wired to hardware.
+
+### Stage B - WPR layout and bus-master resources
+Linux GP107 reserves (see `gp107_firmware.rs` constants): WPR shadow/load region `0x40000`
+bytes (`REGION_BYTES`, 128 KiB aligned), ACR unload region sized by `AcrFirmware::image_size()`,
+PMU region `0x100000` bytes, plus a protected address (PMU framebuffer/instance area) and
+the ACR-owned pages; all addresses must avoid the protected/VGA/ROM/InfoROM ranges from the
+probe (`wpr_bounds` reads `0x100cd4` after selector writes on Linux; Windows currently reads
+only the current selector). WPR1 locking uses `NV_PFB_PRI_MMU_WPR1_ADDR_LO/HI`
+(`0x1fa820`/`0x1fa824`) and must be cleared by ACR unload in the rollback path.
+- Frame-buffer/instance allocations: SEC2 needs an instance block, root/directory/page
+  tables and a mapped HS image (`gp106_sec2_run::Services::create_space/map_image` in this
+  tree; `gp107_firmware.rs::instance_image`, `gp107_sec2`); PMU needs its own instance
+  pages and `0x400_0000`-style surface (`gp104_pmu_init::Framebuffer::place`,
+  `pmu_surface_size`).
+- Transfers: `gp106_upload` (PRAMIN window copy) and the BAR2 windows
+  (`acr_load_bar2`, `mmu/bar2_setup`, `mmu/gp106_bar2_tables`). Windows needs the real
+  DMA/IOMMU services (non-paged pool, MDL/physical
+  addresses, WDDM DMA adapter or `MmAllocateContiguousMemory` equivalent) and BAR1/BAR2 map
+  access; `kernel-wddm` already owns BAR0/BAR1/BAR2 mapped ranges from StartDevice and has
+  DMA/MDL modules (`kernel-wddm/src/dma*.rs`, `bar1.rs`).
+- Windows unwind rule: every partial allocation (WPR, instance pages, command buffers) is
+  tracked and freed in the error path; `finish_start` -> `stop_runtime` is the single
+  failed-start unwind. Never require a reboot to recover from a failed StartDevice.
+
+### Stage C - SEC2/ACR (signed HS ucode)
+1. Compose the WPR shadow image in host memory from the role records (existing offline
+   composer: `gp106_wpr.rs` + `wpr_blob.rs` + `lsf_*`/`firmware_unpack`; GP107-specific
+   client set from `gp107_wpr`).
+2. Allocate and populate FB regions; lock WPR1; fill the HS ACR load image with
+   `acr_image`/`gp107_acr`-equivalent preparation using the prod/debug signature selected by
+   the fuse/debug word (`gp106_acr::Image`).
+3. Reset SEC2, bind its instance block, load the HS bootloader into IMEM
+   (`gp106_sec2_boot`, `gp106_sec2_run`, `gp106_sec2_control`), start it, and poll mailbox 0
+   for the 4 s HS halt budget using the real kernel microsecond clock and pause (the toy
+   `pre_gsp/falcon.rs` timeout behaviour is covered by `bdf874a`; do not busy-wait at
+   DISPATCH_LEVEL).
+4. Check mailbox 0 == 0 (`gp106_sec2_run` reply handling; non-zero is a failure without
+   retry loops). Later teardown must run the ACR unload image on PMU/SEC2 to clear WPR1
+   (`acr_unload.rs`, `pmu_unload.rs`).
+
+### Stage D - PMU LS start
+1. Build the PMU LS image from `PmuLsLayout/Image/Sig` in the WPR region.
+2. Load LS PMU DMEM/surface, start PMU (non-halting start), write the PMU INIT message/queues
+   (`pmu_ls_start`, `gp104_pmu_init`, `pmu_fbq`, `pmu_irq_service` in this tree).
+3. Wait for the PMU ACK/INIT reply and parse HPQ/LPQ/MSGQ (the toy `pre_gsp/pmu.rs` models the
+   39-byte `0x0f` INIT frame only as a fixture). Any missing ACK stops closed.
+
+### Stage E - FECS/GPCCS and GR
+1. Send signed FECS and GPCCS bootstrap commands through the SEC2 EMEM command/message queue
+   (`gp104_sec2.rs`), using the FECS/GPCCS bootloader/descriptor/signature roles.
+2. Start FECS/GPCCS, wait for mailbox readiness, query the ten context sizes (main 0x10,
+   zcull 0x16, PM 0x25, preemption 0x1a, etc.; `gr_fecs_start.rs`, `gp106_gr_init.rs`,
+   `gp104_gr_boot.rs`, `gr_golden.rs`, `gr_netlist.rs`).
+3. PGRAPH init: topology, SW non-context lists, golden context; one compute channel ready is
+   the first meaningful live milestone. GP107M uses the GP107/GP108 devinit/GR sequence
+   (`pre_gsp::vbios_devinit::uses_gp107_sequence`, `ChipId::Gp107` in this tree), not GP102's
+   GDDR5X/GR tables.
+
+### Stage F - WDDM adapter publication
+Only after the pre-GSP receipt proves MC/ACR/PMU/FECS and memory are owned can StartDevice
+attempt the existing WDDM publication path (VidMm VRAM/MMU segments, BARs, interrupts,
+`query_adapter_info`, paging). The Blackwell2 path (`try_start_live` -> GSP RPCs) is not a
+model for this: no GSP session exists on pre-GSP Pascal. This is the largest open piece of
+#86; until it exists StartDevice returns `STATUS_NOT_SUPPORTED` and the GPU stays Code 43.
+
+## 4. Stage gates and logging
+
+`PreGspStage` (`Card=0`, `Firmware=1`, `HardwareBoot=2`) and `PreGspStop` codes are stable
+numbers carried in the `PreGspStop` klog record:
+
+| word | content |
+| --- | --- |
+| 1 | `chip_id` (e.g. `0x137`) |
+| 2 | `stage | (NTSTATUS << 32)` |
+| 3 | stop code: 1 `HardwareBootNotWired`, 2 `UnsupportedChip`, 3 `NotPosted`, 4 `FirmwareUnavailable`, 5 `FirmwareFormat`, 6 `FirmwareRole` |
+| 4 | detail: chip ID, NTSTATUS, parse-error code or role code (GP10x `0..21`, GP102 `0x100..0x114`) |
+
+`PreGspProbe` keeps the two read-only card/protection lines; `PreGspFw` records
+`loaded | parsed<<8`, record count, the first SHA-256 word of the source driver, and
+`error_code<<32 | error_detail`. No record is emitted for a start path that succeeded,
+because none exists yet. Each future hardware stage adds its own `PreGspStage`/stop pair and
+klog receipt before the next stage is attempted; every stage refuses if its precondition or
+completion token is missing.
+
+## 5. Verification plan
+
+- **Offline (`[V]`, this branch):** `firmware_pack::tests::validate_for_chip_checks_gp10x_and_gp102_roles`,
+  `pre_gsp::start::tests::*` (cold GP107M, missing/invalid/incomplete GP10x/GP102 containers,
+  no BAR0 writes, stop-line buffer bounds), `start_gate::tests::*` (GP10x admission, GP100 and
+  other families still refused, Blackwell2 unchanged), miniport `firmware.rs` loader tests
+  (staged path, missing file, read failure), full `tools\validate_all.ps1` + PE hygiene gate.
+- **Disposable VM next:** Windows 11 test-signing guest with the GPU passed through; stage
+  `pascal_gp10x.bin` into `C:\Windows\System32\drivers`; collect `nvwin_klog.txt`. Current
+  build must show `PreGspProbe`, `PreGspFw` (43 records for the 582.78 container) and
+  `PreGspStop` code 1 (`HardwareBootNotWired`) on a POSTed GP107M/GP102, and Code 43; a cold
+  card shows code 3 (`NotPosted`); a missing container shows code 4 with `0xc0000034`. No
+  register writes occur, so this run is safe for the card.
+- **Per-stage live gates after that:** each stage is enabled only in a VM with KDNET/dump
+  capture, and only when its offline receipt + firmware-role validation tests pass. Bare
+  metal on the dock is the last step, never the first (AGENTS.md section 2).

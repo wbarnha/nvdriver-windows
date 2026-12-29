@@ -2,13 +2,20 @@
 //! this miniport has a start path for the adapter at all, and formats the `nvwin_klog.txt` line
 //! that names the chip when it does not.
 //!
-//! Only `ArchFamily::Blackwell2` has a live start path today (`GspRuntimeSession::try_start_live`
+//! Only `ArchFamily::Blackwell2` has a live GSP-RM start path today (`GspRuntimeSession::try_start_live`
 //! returns `NV_ERR_NOT_SUPPORTED` for every other family before any GSP boot step; it only reads
 //! `NV_USABLE_FB_SIZE_IN_MB` first). The old path then still ran the `GspFlr` reset and retry. Reporting
 //! `STATUS_SUCCESS` for any other family left VidMm initialising a half-started adapter, which
 //! bugchecked `0x7E` in `dxgmms2!VIDMM_GLOBAL::InitPagingProcessVaSpace` on GA106 (issue #55).
+//!
+//! Pascal GP10x parts (`is_gp10x_chip`: GP102/GP104/GP106/GP107/GP108) are handed to the
+//! fail-closed pre-GSP preflight (`pre_gsp::start::attempt_start`): it reads the card state and
+//! validates the staged firmware container, then returns `STATUS_NOT_SUPPORTED` until the
+//! hardware boot sequence is wired. GP100 and every other pre-GSP family (Maxwell/Volta) are
+//! refused here after the read-only state probe, exactly as before.
 
 use crate::gpu::chip_arch::ArchFamily;
+use crate::gpu::firmware_pack::is_gp10x_chip;
 use crate::gpu::pre_gsp::state_probe::{
     format_probe_line, PreGspStateProbe, ProbeLine, PROBE_LINE_CAP,
 };
@@ -28,7 +35,8 @@ pub const fn unsupported_start_status() -> NtStatus {
 /// Why `DxgkDdiStartDevice` refuses an adapter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UnsupportedReason {
-    /// Maxwell/Pascal/Volta: no pre-GSP (devinit/ACR/PMU/FECS) start path is wired into StartDevice.
+    /// Maxwell, Volta, GP100 or an unknown Pascal chip: no pre-GSP (devinit/ACR/PMU/FECS)
+    /// start path is wired into StartDevice.
     NoPreGspStartPath,
     /// GSP-era family other than `Blackwell2`: no GSP-RM boot sequence is wired for it yet.
     NoGspBootPath,
@@ -56,14 +64,21 @@ impl UnsupportedReason {
 pub enum StartGate {
     /// Run the existing live GSP-RM boot (FSP wait, WPR2 guard, `try_start_live`, `GspFlr` retry).
     LiveGspBoot,
+    /// Run the fail-closed pre-GSP preflight (`pre_gsp::start::attempt_start`): read-only probe,
+    /// staged firmware validation, then `STATUS_NOT_SUPPORTED` until the hardware boot is wired.
+    PreGspBoot,
     /// Fail StartDevice before any boot attempt or reset.
     Unsupported(UnsupportedReason),
 }
 
 /// Must stay in lockstep with the family check at the top of `GspRuntimeSession::try_start_live`.
-pub const fn start_device_gate(family: ArchFamily) -> StartGate {
+///
+/// `chip_id` is `identity.boot_id.chip_id` (e.g. `0x137` for GP107); only GP10x Pascal parts
+/// covered by `pascal_gp10x.bin` enter [`StartGate::PreGspBoot`].
+pub const fn start_device_gate(family: ArchFamily, chip_id: u32) -> StartGate {
     match family {
         ArchFamily::Blackwell2 => StartGate::LiveGspBoot,
+        ArchFamily::Pascal if is_gp10x_chip(chip_id) => StartGate::PreGspBoot,
         f if f.is_pre_gsp() => StartGate::Unsupported(UnsupportedReason::NoPreGspStartPath),
         _ => StartGate::Unsupported(UnsupportedReason::NoGspBootPath),
     }
@@ -92,10 +107,11 @@ pub trait StartRefusalOps {
 /// StartDevice admission step, run right after the `PMC_BOOT_42` probe and before any GSP boot
 /// step, FLR/SBR or GSP DMA.
 ///
-/// - Admitted (`Blackwell2`): returns `Ok(())` and touches nothing; StartDevice continues unchanged.
-/// - Refused: logs the named chip line; for pre-GSP families (Maxwell/Pascal/Volta) also logs the
-///   read-only card-state probe ([`log_pre_gsp_state`]: BAR0 reads only, no writes); then returns
-///   the NTSTATUS StartDevice must return.
+/// - Admitted (`Blackwell2` → live GSP boot; GP10x Pascal → fail-closed pre-GSP preflight):
+///   returns `Ok(())` and touches nothing; the caller runs the selected start path.
+/// - Refused: logs the named chip line; for pre-GSP families (Maxwell, GP100, Volta) also logs
+///   the read-only card-state probe ([`log_pre_gsp_state`]: BAR0 reads only, no writes); then
+///   returns the NTSTATUS StartDevice must return.
 ///
 /// Out of line so the 128-byte line buffer never lands in StartDevice's own stack frame.
 #[inline(never)]
@@ -103,7 +119,9 @@ pub fn admit_or_refuse(
     identity: &ProbedIdentity,
     ops: &mut impl StartRefusalOps,
 ) -> Result<(), NtStatus> {
-    let StartGate::Unsupported(reason) = start_device_gate(identity.arch_family) else {
+    let StartGate::Unsupported(reason) =
+        start_device_gate(identity.arch_family, identity.boot_id.chip_id)
+    else {
         return Ok(());
     };
     let status = unsupported_start_status();
@@ -284,14 +302,24 @@ mod tests {
     const GP102: Mmio = Mmio {
         boot42: (0x132 << 20) | (0xa << 16) | (0x1 << 12),
     };
+    // GTX 1050 Mobile (dock): GP107M-A1 (`chip_id 0x137`, PCI `10de:1c8d`).
+    const GP107M: Mmio = Mmio {
+        boot42: (0x137 << 20) | (0xa << 16) | (0x1 << 12),
+    };
+    // Tesla P100: GP100-A1 (`chip_id 0x130`). Uses GP100 PMU firmware, not GP10x.
+    const GP100: Mmio = Mmio {
+        boot42: (0x130 << 20) | (0xa << 16) | (0x1 << 12),
+    };
     // RTX 5090: GB202-A1 (`chip_id 0x1b2`, PCI `10de:2b85`).
     const GB202: Mmio = Mmio {
         boot42: (0x1b2 << 20) | (0xa << 16) | (0x1 << 12),
     };
 
     fn line(identity: &ProbedIdentity) -> ([u8; UNSUPPORTED_LINE_CAP], usize) {
-        let StartGate::Unsupported(reason) = start_device_gate(identity.arch_family) else {
-            panic!("expected an unsupported family");
+        let StartGate::Unsupported(reason) =
+            start_device_gate(identity.arch_family, identity.boot_id.chip_id)
+        else {
+            panic!("expected an unsupported gate");
         };
         let mut buf = [0u8; UNSUPPORTED_LINE_CAP];
         let n = format_unsupported_line(identity, reason, &mut buf);
@@ -299,42 +327,56 @@ mod tests {
     }
 
     #[test]
-    fn only_blackwell2_is_admitted_to_live_start() {
+    fn only_blackwell2_is_admitted_to_live_start_and_pascal_gp10x_to_pregsp() {
         use ArchFamily::*;
-        assert_eq!(start_device_gate(Blackwell2), StartGate::LiveGspBoot);
-        for f in [Maxwell1, Maxwell2, Pascal, Volta] {
+        assert_eq!(start_device_gate(Blackwell2, 0x1b2), StartGate::LiveGspBoot);
+        for chip in [0x132, 0x134, 0x136, 0x137, 0x138] {
             assert_eq!(
-                start_device_gate(f),
+                start_device_gate(Pascal, chip),
+                StartGate::PreGspBoot,
+                "{chip:#x}"
+            );
+        }
+        for chip in [0x130, 0x13f] {
+            assert_eq!(
+                start_device_gate(Pascal, chip),
+                StartGate::Unsupported(UnsupportedReason::NoPreGspStartPath),
+                "{chip:#x}"
+            );
+        }
+        for f in [Maxwell1, Maxwell2, Volta] {
+            assert_eq!(
+                start_device_gate(f, 0x124),
                 StartGate::Unsupported(UnsupportedReason::NoPreGspStartPath)
             );
         }
         for f in [Turing, Ampere, Hopper, Ada, Blackwell1, Rubin] {
             assert_eq!(
-                start_device_gate(f),
+                start_device_gate(f, 0x176),
                 StartGate::Unsupported(UnsupportedReason::NoGspBootPath)
             );
         }
     }
 
     #[test]
-    fn gp102_probe_is_refused_with_named_klog_line_and_unwinds() {
+    fn gp100_probe_is_refused_with_named_klog_line_and_unwinds() {
         let mut adapter = GpuAdapter::new_added();
         let id = adapter
             .start_with_bars_mmio(
                 BAR0,
                 PciResourceBar::default(),
                 PciResourceBar::default(),
-                &GP102,
+                &GP100,
             )
             .unwrap();
         assert_eq!(id.arch_family, ArchFamily::Pascal);
-        assert_eq!(id.boot_id.chip_id, 0x132);
+        assert_eq!(id.boot_id.chip_id, 0x130);
         assert_eq!(adapter.lifecycle, AdapterLifecycle::Started);
 
         let (buf, n) = line(&id);
         assert_eq!(
             &buf[..n],
-            b"Pascal GP102 (chip_id 0x132) not yet supported: no pre-GSP StartDevice path; failing StartDevice"
+            b"Pascal GP100 (chip_id 0x130) not yet supported: no pre-GSP StartDevice path; failing StartDevice"
         );
 
         // StartDevice failure unwind (`finish_start` -> `stop_runtime` -> `GpuAdapter::stop`):
@@ -347,17 +389,44 @@ mod tests {
                 BAR0,
                 PciResourceBar::default(),
                 PciResourceBar::default(),
-                &GP102,
+                &GP100,
             )
             .unwrap();
         assert!(matches!(
-            start_device_gate(again.arch_family),
+            start_device_gate(again.arch_family, again.boot_id.chip_id),
             StartGate::Unsupported(_)
         ));
         adapter.stop();
         // ... and DxgkDdiRemoveDevice still completes the lifecycle.
         adapter.remove();
         assert_eq!(adapter.lifecycle, AdapterLifecycle::Removed);
+    }
+
+    #[test]
+    fn gp102_and_gp107m_gates_are_admitted_to_pre_gsp_preflight() {
+        for mmio in [&GP102, &GP107M] {
+            let mut adapter = GpuAdapter::new_added();
+            let id = adapter
+                .start_with_bars_mmio(
+                    BAR0,
+                    PciResourceBar::default(),
+                    PciResourceBar::default(),
+                    mmio,
+                )
+                .unwrap();
+            assert_eq!(
+                start_device_gate(id.arch_family, id.boot_id.chip_id),
+                StartGate::PreGspBoot
+            );
+            let mut ops = Recorder::new();
+            assert_eq!(admit_or_refuse(&id, &mut ops), Ok(()));
+            assert_eq!(ops.calls, 0, "the gate must leave logging to the preflight");
+            assert_eq!(ops.probe_n, 0, "the gate must not probe a preflight chip");
+            assert_eq!(ops.bar0.nwrites, 0);
+            adapter.stop();
+            adapter.remove();
+            assert_eq!(adapter.lifecycle, AdapterLifecycle::Removed);
+        }
     }
 
     #[test]
@@ -394,7 +463,10 @@ mod tests {
             .unwrap();
         assert_eq!(id.arch_family, ArchFamily::Blackwell2);
         assert_eq!(id.gsp_firmware, Some("gsp_ga10x.bin"));
-        assert_eq!(start_device_gate(id.arch_family), StartGate::LiveGspBoot);
+        assert_eq!(
+            start_device_gate(id.arch_family, id.boot_id.chip_id),
+            StartGate::LiveGspBoot
+        );
         assert_eq!(adapter.lifecycle, AdapterLifecycle::Started);
         assert_eq!(adapter.identity, Some(id));
     }
@@ -527,29 +599,33 @@ mod tests {
     }
 
     #[test]
-    fn startdevice_gp102_fails_not_supported_and_logs_once() {
+    fn startdevice_gp100_fails_not_supported_and_logs_once() {
         let mut adapter = GpuAdapter::new_added();
-        let id = probe(&mut adapter, &GP102);
-        let mut ops = Recorder::new();
+        let id = probe(&mut adapter, &GP100);
+        let mut ops = Recorder::with_bar0({
+            let mut values = GP102_COLD;
+            values[0] = 0x1300_00a1;
+            values
+        });
         assert_eq!(admit_or_refuse(&id, &mut ops), Err(NtStatus::NOT_SUPPORTED));
         assert_eq!(ops.calls, 1);
         assert_eq!(
             ops.logged,
             Some((
-                0x132,
+                0x130,
                 UnsupportedReason::NoPreGspStartPath,
                 NtStatus::NOT_SUPPORTED
             ))
         );
         assert!(
-            ops.line[..ops.line_len].starts_with(b"Pascal GP102 (chip_id 0x132) not yet supported")
+            ops.line[..ops.line_len].starts_with(b"Pascal GP100 (chip_id 0x130) not yet supported")
         );
         // Pre-GSP refusal logs the two read-only probe lines, with zero BAR0 writes.
         assert_eq!(ops.probe_n, 2);
         assert_eq!(ops.bar0.nwrites, 0, "the refusal path must not write BAR0");
         assert!(ops
             .probe_line(0)
-            .starts_with(b"card: boot0=0x132000a1 post=0x00000000 posted=no"));
+            .starts_with(b"card: boot0=0x130000a1 post=0x00000000 posted=no"));
         assert!(ops.probe_line(1).ends_with(b"(read-only, no index writes)"));
 
         // The gate does no teardown itself: the failed start is unwound by `stop_runtime`.
@@ -558,7 +634,7 @@ mod tests {
         assert_eq!(adapter.lifecycle, AdapterLifecycle::Stopped);
 
         // PnP start retry on the same context: refused again.
-        let id = probe(&mut adapter, &GP102);
+        let id = probe(&mut adapter, &GP100);
         let mut ops = Recorder::new();
         assert_eq!(admit_or_refuse(&id, &mut ops), Err(NtStatus::NOT_SUPPORTED));
         assert_eq!(ops.calls, 1);
@@ -585,7 +661,7 @@ mod tests {
         use ArchFamily::*;
         for (chip, family) in [
             (0x124, Maxwell2),
-            (0x132, Pascal),
+            (0x130, Pascal), // GP100: not covered by the GP10x container
             (0x140, Volta),
             (0x162, Turing),
             (0x176, Ampere),
@@ -607,17 +683,19 @@ mod tests {
     }
 
     #[test]
-    fn startdevice_gp102_posted_probe_is_logged_then_refused() {
+    fn startdevice_gp100_posted_probe_is_logged_then_refused() {
         let mut adapter = GpuAdapter::new_added();
-        let id = probe(&mut adapter, &GP102);
-        let mut ops = Recorder::with_bar0(GP102_POSTED);
+        let id = probe(&mut adapter, &GP100);
+        let mut values = GP102_POSTED;
+        values[0] = 0x1300_00a1;
+        let mut ops = Recorder::with_bar0(values);
         assert_eq!(admit_or_refuse(&id, &mut ops), Err(NtStatus::NOT_SUPPORTED));
         assert_eq!(ops.calls, 1);
         assert_eq!(ops.probe_n, 2);
         assert_eq!(ops.bar0.nwrites, 0);
         assert_eq!(
             ops.probe_line(0),
-            b"card: boot0=0x132000a1 post=0x00000002 posted=yes pmc=0x5c6cf1e1 \
+            b"card: boot0=0x130000a1 post=0x00000002 posted=yes pmc=0x5c6cf1e1 \
 fb=0x000000ba vram=11264MiB strap=0x00400080 r10ebb0=0x40210f02"
         );
     }

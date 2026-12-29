@@ -38,6 +38,14 @@ pub const MAX_RECORDS: u32 = 4096;
 /// File name of the staged GP10x container below `\SystemRoot\System32\drivers\`.
 pub const DRIVER_STORE_PASCAL_FILENAME: &str = "pascal_gp10x.bin";
 
+/// Pascal `PMC_BOOT_42` chip IDs whose firmware lives in the staged GP10x
+/// container: GP102 (`0x132`), GP104 (`0x134`), GP106 (`0x136`), GP107
+/// (`0x137`) and GP108 (`0x138`). GP100 (`0x130`) uses separate PMU firmware
+/// and is not covered.
+pub const fn is_gp10x_chip(chip_id: u32) -> bool {
+    matches!(chip_id, 0x132 | 0x134 | 0x136 | 0x137 | 0x138)
+}
+
 /// Decoded size and storage flags of one record (`crate::gpu::firmware_unpack::Header`).
 pub use super::firmware_unpack::Header;
 
@@ -53,6 +61,78 @@ pub enum Error {
     Duplicate(u32),
     /// A stored-only record whose declared and stored sizes differ.
     Size(u32),
+}
+
+impl Error {
+    /// Stable numeric code for `PreGspStop` klog records.
+    pub const fn code(self) -> u32 {
+        match self {
+            Self::Truncated => 1,
+            Self::Magic => 2,
+            Self::Version => 3,
+            Self::RecordCount => 4,
+            Self::Bounds(_) => 5,
+            Self::Duplicate(_) => 6,
+            Self::Size(_) => 7,
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Truncated => "Truncated",
+            Self::Magic => "Magic",
+            Self::Version => "Version",
+            Self::RecordCount => "RecordCount",
+            Self::Bounds(_) => "Bounds",
+            Self::Duplicate(_) => "Duplicate",
+            Self::Size(_) => "Size",
+        }
+    }
+}
+
+/// A role required for a Pascal GP10x chip that is absent from a parsed container.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MissingPascalRole {
+    Gp10x(Gp10xRole),
+    Gp102(Gp102Role),
+}
+
+impl MissingPascalRole {
+    /// Stable numeric code: GP10x roles `0..22`, GP102 roles `0x100 + index`.
+    pub const fn code(self) -> u32 {
+        match self {
+            Self::Gp10x(missing) => {
+                let mut index = 0u32;
+                while index < Gp10xRole::ALL.len() as u32 {
+                    if matches!((Gp10xRole::ALL[index as usize], missing), (a, b) if a as u32 == b as u32)
+                    {
+                        return index;
+                    }
+                    index += 1;
+                }
+                Gp10xRole::ALL.len() as u32
+            }
+            Self::Gp102(missing) => {
+                let mut index = 0u32;
+                while index < Gp102Role::ALL.len() as u32 {
+                    if matches!((Gp102Role::ALL[index as usize], missing), (a, b) if a as u32 == b as u32)
+                    {
+                        return 0x100 + index;
+                    }
+                    index += 1;
+                }
+                0x100 + Gp102Role::ALL.len() as u32
+            }
+        }
+    }
+
+    /// Role name from the staging tool's role table.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Gp10x(role) => role.spec().name,
+            Self::Gp102(role) => role.spec().name,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -226,6 +306,22 @@ impl<'a> Pack<'a> {
             Some(role) => Err(*role),
             None => Ok(()),
         }
+    }
+
+    /// Check the roles a Pascal chip needs from the staged container. Every
+    /// [`is_gp10x_chip`] chip needs all 22 GP10x roles (SEC2/ACR loader, PMU,
+    /// DPU/NVDEC and ACR unload); GP102 (`0x132`) additionally needs the 21
+    /// `gp102-gr`/`gp102-r580-l2` roles. Other chips are rejected with the
+    /// first GP10x role, matching [`Pack::validate_gp10x`].
+    pub fn validate_for_chip(&self, chip_id: u32) -> Result<(), MissingPascalRole> {
+        if !is_gp10x_chip(chip_id) {
+            return Err(MissingPascalRole::Gp10x(Gp10xRole::ALL[0]));
+        }
+        self.validate_gp10x().map_err(MissingPascalRole::Gp10x)?;
+        if chip_id == 0x132 {
+            self.validate_gp102().map_err(MissingPascalRole::Gp102)?;
+        }
+        Ok(())
     }
 }
 
@@ -749,6 +845,104 @@ pub(crate) mod tests {
 
     fn synthetic_gp10x() -> Vec<u8> {
         synthetic(&gp10x_specs())
+    }
+
+    /// A complete 43-role container (22 GP10x + 21 GP102) for downstream tests.
+    pub(crate) fn synthetic_pascal() -> Vec<u8> {
+        synthetic(&pascal_specs())
+    }
+
+    #[test]
+    fn validate_for_chip_checks_gp10x_and_gp102_roles() {
+        assert!(!is_gp10x_chip(0x130)); // GP100 has its own firmware
+        for chip in [0x132, 0x134, 0x136, 0x137, 0x138] {
+            assert!(is_gp10x_chip(chip), "{chip:#x}");
+        }
+        assert_eq!(MissingPascalRole::Gp10x(Gp10xRole::ALL[0]).code(), 0);
+        assert_eq!(MissingPascalRole::Gp10x(Gp10xRole::ALL[21]).code(), 21);
+        assert_eq!(MissingPascalRole::Gp102(Gp102Role::ALL[0]).code(), 0x100);
+        assert_eq!(MissingPascalRole::Gp102(Gp102Role::ALL[20]).code(), 0x114);
+        assert_eq!(
+            MissingPascalRole::Gp10x(Gp10xRole::PmuLsImage).name(),
+            "pmu_ls_image"
+        );
+        assert_eq!(
+            MissingPascalRole::Gp102(Gp102Role::GrNetlist).name(),
+            "gr_netlist"
+        );
+        assert_eq!(Error::Bounds(7).code(), 5);
+        assert_eq!(Error::Size(7).name(), "Size");
+
+        let full = synthetic_pascal();
+        let pack = Pack::parse(&full).unwrap();
+        for chip in [0x132, 0x134, 0x136, 0x137, 0x138] {
+            assert_eq!(pack.validate_for_chip(chip), Ok(()), "{chip:#x}");
+        }
+        assert_eq!(
+            pack.validate_for_chip(0x130),
+            Err(MissingPascalRole::Gp10x(Gp10xRole::ALL[0]))
+        );
+
+        // GP107 only needs the GP10x roles: dropping a GP102 role is fine for it,
+        // while GP102 then reports that role by name.
+        let mut gp10x_only = gp10x_specs();
+        gp10x_only.push(Gp102Role::GrNetlist.spec());
+        let payloads: Vec<Vec<u8>> = gp10x_only
+            .iter()
+            .map(|s| std::vec![0x3c; s.stored_size as usize])
+            .collect();
+        let rows: Vec<Row<'_>> = gp10x_only
+            .iter()
+            .zip(&payloads)
+            .map(|(s, payload)| {
+                (
+                    s.descriptor,
+                    s.bundle,
+                    s.tag,
+                    s.decoded_size,
+                    s.flags,
+                    payload.as_slice(),
+                )
+            })
+            .collect();
+        let bytes = build(&rows);
+        let partial = Pack::parse(&bytes).unwrap();
+        assert_eq!(partial.validate_for_chip(0x137), Ok(()));
+        assert_eq!(
+            partial.validate_for_chip(0x132),
+            Err(MissingPascalRole::Gp102(Gp102Role::FecsBl))
+        );
+
+        // A missing GP10x role is reported for every GP10x chip.
+        let mut specs = gp10x_specs();
+        specs.pop();
+        let payloads: Vec<Vec<u8>> = specs
+            .iter()
+            .map(|s| std::vec![0x3c; s.stored_size as usize])
+            .collect();
+        let rows: Vec<Row<'_>> = specs
+            .iter()
+            .zip(&payloads)
+            .map(|(s, payload)| {
+                (
+                    s.descriptor,
+                    s.bundle,
+                    s.tag,
+                    s.decoded_size,
+                    s.flags,
+                    payload.as_slice(),
+                )
+            })
+            .collect();
+        let bytes = build(&rows);
+        let truncated = Pack::parse(&bytes).unwrap();
+        for chip in [0x132, 0x134, 0x136, 0x137, 0x138] {
+            assert_eq!(
+                truncated.validate_for_chip(chip),
+                Err(MissingPascalRole::Gp10x(Gp10xRole::AcrUnloadBlCode)),
+                "{chip:#x}"
+            );
+        }
     }
 
     #[test]

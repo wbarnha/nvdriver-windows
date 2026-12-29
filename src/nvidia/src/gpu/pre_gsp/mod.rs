@@ -11,6 +11,7 @@ pub mod falcon;
 pub mod gr;
 pub mod mc;
 pub mod pmu;
+pub mod start;
 pub mod state_probe;
 pub mod vbios_devinit;
 

@@ -391,6 +391,52 @@ fn dispatch_and_directory_edges() {
     check_done(before);
 }
 
+#[test]
+fn pascal_container_loader_reads_the_staged_driver_store_file() {
+    let before = host::pool_balance();
+    reset(0, 0, 17);
+    let file = unsafe { load_driver_store_pascal_fw() }.expect("mock file opens");
+    assert_eq!(file.as_slice().len(), 17);
+    assert_eq!(file.as_slice()[..8], [0x5a; 8]);
+    assert_eq!(file.as_slice()[8..], [0; 9]);
+    state(|s| {
+        assert_eq!(s.opens.len(), 1);
+        assert_eq!(s.opens[0], r"\SystemRoot\System32\drivers\pascal_gp10x.bin");
+        assert_eq!(s.closes, 1);
+        assert_eq!(s.reads, 1);
+        assert_eq!(s.strings, 0);
+        assert!(!s.bad_args);
+    });
+    drop(file);
+    check_done(before);
+
+    // Missing file: ZwCreateFile returns failure, no read or handle close happens.
+    reset(1, 0, 17);
+    assert_eq!(
+        unsafe { load_driver_store_pascal_fw() }.err(),
+        Some(NtStatus(-1))
+    );
+    state(|s| {
+        assert_eq!(s.opens.len(), 1);
+        assert_eq!((s.reads, s.closes), (0, 0));
+        assert!(!s.bad_args);
+    });
+    check_done(before);
+
+    // Read failure: the opened handle is closed and the partial pool allocation is freed.
+    reset(0, 5, 33);
+    assert_eq!(
+        unsafe { load_driver_store_pascal_fw() }.err(),
+        Some(NtStatus(-1))
+    );
+    state(|s| {
+        assert_eq!(s.opens.len(), 1);
+        assert_eq!((s.reads, s.closes), (1, 1));
+        assert!(!s.bad_args);
+    });
+    check_done(before);
+}
+
 // StopDevice may request a diagnostic flush. The fixture has no writable files.
 #[unsafe(no_mangle)]
 unsafe extern "system" fn RtlInitUnicodeString(out: *mut UnicodeString, text: *const u16) {

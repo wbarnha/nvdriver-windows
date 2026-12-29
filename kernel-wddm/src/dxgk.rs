@@ -2935,6 +2935,19 @@ unsafe fn start_runtime(
     ) {
         return status.raw();
     }
+    // Pascal GP10x parts admitted by the gate (StartGate::PreGspBoot) run the fail-closed
+    // pre-GSP preflight: the read-only BAR0 probe, then pascal_gp10x.bin load/parse/role
+    // validation, then STOP until the WPR/ACR/PMU/FECS hardware boot exists. It touches no
+    // register, issues no GSP/FLR command and returns STATUS_NOT_SUPPORTED, which unwinds
+    // through finish_start -> stop_runtime exactly like the old refusal (Code 43).
+    if identity.arch_family == nv_win_core::gpu::chip_arch::ArchFamily::Pascal {
+        let mut ops = KernelPreGspStart {
+            bar0: &ctx.bar0_map,
+            firmware: None,
+        };
+        let status = nv_win_core::gpu::pre_gsp::start::attempt_start(&identity, &mut ops);
+        return status.raw();
+    }
     ctx.adapter.probe_vbios_version(&ctx.bar0_map);
     ctx.rm_server
         .probe_vbios_volt_devices(ctx.adapter.bar0.size, &ctx.bar0_map);
@@ -3202,6 +3215,87 @@ impl nv_win_core::gpu::start_gate::StartRefusalOps for KernelStartRefusal<'_> {
     /// (`pre_gsp::state_probe`). PASSIVE_LEVEL.
     fn log_pre_gsp_probe(&mut self, line: &[u8]) {
         klog::record_str(b"PreGspProbe", line);
+        unsafe {
+            DbgPrintEx(
+                DPFLTR_IHVVIDEO_ID,
+                DPFLTR_ERROR_LEVEL,
+                c"[nvdriver_wddm] StartDevice: pre-GSP %.*s\n"
+                    .as_ptr()
+                    .cast(),
+                line.len() as i32,
+                line.as_ptr(),
+            );
+        }
+    }
+}
+
+/// Kernel side of the fail-closed pre-GSP StartDevice preflight
+/// (`pre_gsp::start::attempt_start`). Runs at PASSIVE_LEVEL inside `start_runtime`, after the
+/// StartDevice gate admits a Pascal GP10x chip. Holds the loaded firmware buffer so the slice
+/// returned to the preflight stays alive for parse/validation.
+struct KernelPreGspStart<'a> {
+    bar0: &'a MappedBar0,
+    firmware: Option<crate::firmware::FirmwareBuffer>,
+}
+
+impl nv_win_core::gpu::pre_gsp::start::PreGspStartOps for KernelPreGspStart<'_> {
+    type Bar0 = MappedBar0;
+
+    fn bar0(&self) -> &MappedBar0 {
+        self.bar0
+    }
+
+    fn load_pascal_firmware(&mut self) -> Result<&[u8], NtStatus> {
+        // StartDevice runs at PASSIVE_LEVEL; load_driver_store_pascal_fw uses
+        // ZwCreateFile/ZwReadFile on \SystemRoot\System32\drivers\pascal_gp10x.bin.
+        let buffer = unsafe { crate::firmware::load_driver_store_pascal_fw() }?;
+        self.firmware = Some(buffer);
+        Ok(self.firmware.as_ref().map(|b| b.as_slice()).unwrap_or(&[]))
+    }
+
+    fn log_pre_gsp_probe(&mut self, line: &[u8]) {
+        klog::record_str(b"PreGspProbe", line);
+        unsafe {
+            DbgPrintEx(
+                DPFLTR_IHVVIDEO_ID,
+                DPFLTR_ERROR_LEVEL,
+                c"[nvdriver_wddm] StartDevice: pre-GSP %.*s\n"
+                    .as_ptr()
+                    .cast(),
+                line.len() as i32,
+                line.as_ptr(),
+            );
+        }
+    }
+
+    fn log_firmware(&mut self, log: nv_win_core::gpu::pre_gsp::start::PreGspFirmwareLog) {
+        let flags = u64::from(log.loaded) | (u64::from(log.parsed) << 8);
+        klog::record(
+            b"PreGspFw",
+            flags,
+            u64::from(log.records),
+            u64::from(log.source_sha32),
+            log.error_word(),
+        );
+    }
+
+    fn log_stop(
+        &mut self,
+        identity: &nv_win_core::gpu::ProbedIdentity,
+        stop: nv_win_core::gpu::pre_gsp::start::PreGspStop,
+        status: NtStatus,
+        line: &[u8],
+    ) {
+        let stage_and_status =
+            u64::from(stop.stage() as u32) | (u64::from(status.raw() as u32) << 32);
+        klog::record(
+            b"PreGspStop",
+            u64::from(identity.boot_id.chip_id),
+            stage_and_status,
+            u64::from(stop.code()),
+            u64::from(stop.detail()),
+        );
+        klog::record_str(b"PreGspStop", line);
         unsafe {
             DbgPrintEx(
                 DPFLTR_IHVVIDEO_ID,
