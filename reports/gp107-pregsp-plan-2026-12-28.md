@@ -1,0 +1,52 @@
+# GP107M (GeForce GTX 1050 Mobile, `10de:1c8d`) pre-GSP bring-up plan
+
+28 December 2026. Fork `wbarnha/nvdriver-windows`, branch `feat/gp107-pregsp`, base `main` = upstream `686031c`.
+
+## Target hardware
+
+- **GPU:** Lenovo Thunderbolt 3 Graphics Dock, `NVIDIA GeForce GTX 1050` (GP107M, mobile), `PCI\VEN_10DE&DEV_1C8D&SUBSYS_506717AA&REV_A1`, 4 GiB Micron GDDR5, VBIOS `86.07.3c.00.46`, 640 SP / 40 TMU / 16 ROP, 1354/1494 MHz core, 7009 MHz memory, 75 W TDP reported by `furmark --gpuinfo`.
+- **Host:** ThinkPad X13 Yoga Gen 1 (`20SY`), Windows 11 Pro 26H2 build 26300.10251, Intel UHD Graphics 31.0.101.2135 drives the internal panel; the dock GPU sits behind the dock's Thunderbolt 3 bridge (`8086:15d3`, dock NVM 26.0) and is hot-pluggable.
+- **Stock driver on the machine:** 582.78 / 32.0.15.8278, `nvlddmkm.sys` in DriverStore `nvlti.inf_amd64_fc2271e4849237c2` (110,691,560 bytes).
+- **Context:** stock 582.78 + this dock suffers sporadic Thunderbolt link drops -> `nvlddmkm` Event 14 -> GPU Code 43, hot-plug states Code 47 / xHCI Code 10, and kernel PnP-worker bugchecks on GPU disappearance (see `wbarnha/thinkpad-x13-dock-drivers` stress-test log, 2026-12-28). An alternative driver does not fix a physical/TB link drop, but it gives us control over GPU reset/removal handling and is the requested project.
+
+## Gap analysis on `main` @ `686031c` `[A]`
+
+| Area | Current state | Gap for GP107M |
+| --- | --- | --- |
+| Identity table (`src/nvidia/src/hardware.rs`, `PRODUCTS`) | Pascal entries incl. `0x1c82` GTX 1050 Ti, `0x1c03`, `0x1d01`, `0x1b06`, `0x1b00/1b02/1b38/1b80/1b81/1bb3`, `0x15f8/15f9` all `ArchFamily::Pascal`, `Route::PreGsp` | **`0x1c8d` is not in `PRODUCTS`**. `device_names.rs` already carries the 580.178.04 rows for `0x1c8d` (e.g. index 110, 116 = "NVIDIA GeForce GTX 1050" / "with Max-Q Design"). |
+| INF (`packaging/inf/nvdriver_wddm.inf`) | 25 PCI IDs; Pascal targets P100 `15F8`, GTX 1080 Ti `1B06`; no `1C8D`, no `1C82` | `1C8D` entry + string needed to bind the test package to the dock GPU. |
+| StartDevice gate (`src/nvidia/src/gpu/start_gate.rs`, `kernel-wddm/src/dxgk.rs` ~2922) | `start_device_gate(Pascal)` = `Unsupported(NoPreGspStartPath)`; read-only `PreGspStateProbe` logged; `dxgk_ddi_start_device` refuses before GSP/FLR; only `ArchFamily::Blackwell2` runs `try_start_live` (~2955) | No live start path for any pre-GSP family. |
+| Pre-GSP boot (`src/nvidia/src/gpu/pre_gsp/`) | `boot_pre_gsp_gpu_timed` = devinit -> MC reset/enable -> ACR (WPR1, HS) -> LS PMU -> GR FECS/GPCCS start; unit-tested with fakes only; **no kernel caller**. `vbios_devinit.rs` has `ChipId::Gp107` (chip id `0x137`) and `uses_gp107_sequence()`; `state_probe.rs` mentions GP107M goldens | Wire this pipeline into StartDevice; supply `AcrWprConfig` + `pmu_init_frame` from the staged firmware; handle BARs, unwind, VRAM/MMU and WDDM publication without a GSP session. |
+| Firmware (`src/nvidia/src/gpu/firmware_pack.rs`) | `NVRSFW01` container parser; `DRIVER_STORE_PASCAL_FILENAME = "pascal_gp10x.bin"`; role tables (GP10x + GP102, 43 roles) include the `gp107-acr` and `gp107-pmu` packs; real-container test gated by `NV_WIN_PASCAL_FIRMWARE` | Kernel loader must read the container from `\SystemRoot\System32\drivers\` and feed the pre-GSP boot. |
+
+Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` merged (fail-closed gate, staging tool, Pascal firmware staging, read-only probe). Pascal live boot has no PR yet.
+
+## Local verification done 2026-12-28 `[V]`
+
+- Toolchain installed: LLVM 23.1.7 (`winget LLVM.LLVM`), WDK `10.0.26100` (`winget Microsoft.WindowsWDK.10.0.26100`; `ntoskrnl.lib` present), repo Rust `1.100.1` auto-installed by rustup from `rust-toolchain.toml`.
+- `python tools\stage_pascal_firmware.py --sys <DriverStore nvlti...\nvlddmkm.sys>` against the installed 582.78 driver: source build 582.78, **43/43 roles resolved** (including `gp107-acr` and `gp107-pmu` records), container written to `target\pascal-fw\pascal_gp10x.bin` (408,896 bytes, SHA-256 `B87793F4AB0E0A142838C6098731A6508CB748DEEF5E1CCC097B142EACC7A5B4`).
+- Baseline on `686031c`: `cargo fmt --check` (workspace + kernel-wddm), `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` passed (`target\validate-baseline.log`, `target\gate4-workspace-tests.log`); the first full `validate_all.ps1` run hit the 900 s shell timeout during the cold test build, so gates 5-6 were not reached in that run.
+
+## P0 landed 2026-12-28 (branch `feat/gp107-pregsp`)
+
+- `src/nvidia/src/hardware.rs`: added `p(0x1c8d, "NVIDIA GeForce GTX 1050", ArchFamily::Pascal, Route::PreGsp)` to `PRODUCTS` and `(0x1c8d, ArchFamily::Pascal, Route::PreGsp)` to the generation sweep in `admits_rtx_5090_and_rejects_non_nvidia`. The entry matches the existing `hardware/device_names.rs` row (generic `0x1c8d` → "NVIDIA GeForce GTX 1050", Max-Q subsystem rows unchanged).
+- `packaging/inf/nvdriver_wddm.inf`: added `%NV_GTX1050M_DESC% = NvDriver_WDDM_Install, PCI\VEN_10DE&DEV_1C8D` and `NV_GTX1050M_DESC = "NVIDIA GeForce GTX 1050 (nvdriver-windows)"`, and updated the Pre-GSP section comment to `Pascal (GP100 / GP102 / GP107)`.
+- `start_gate.rs` is untouched: `start_device_gate(Pascal)` stays `Unsupported(NoPreGspStartPath)`, so StartDevice still fails closed (Code 43) and logs the read-only `PreGspProbe` lines, exactly as for GP102. No live behaviour changes on Blackwell2.
+- Validation after P0:
+  - `tools\validate_all.ps1` gates 1/6-5/6 passed (`target\validate-after-p0.log`): fmt (workspace + kernel-wddm), clippy `-D warnings`, `cargo test --workspace` + example/miniport/Python gate tests, `check_wddm_callbacks.py`, release `.sys` build (`target\wddm\nvdriver_wddm.sys`, 632,320 bytes, LNK4216 warning only).
+  - Gate 6 passed when run with `C:\Program Files\LLVM\bin` on `PATH` (the `validate_all.ps1` shell did not inherit the updated user PATH, so `llvm-objdump` was not found): `check_kernel_module.py` → `passed: true`, 0 errors, imports 70 `ntoskrnl.exe` + 2 `HAL.dll`, largest stack 888 B, 0 SIMD; `test_pe_gate_cases.py` 8 OK, `test_ntoskrnl_def.py` 6 OK, `test_wddm_callbacks_gate.py` 11 OK.
+  - `tools\package_driver.ps1` (no `-Sign`): `Inf2Cat /os:10_VB_X64` signability test `Errors: None`, `Warnings: None`, `target\package\nvdriver_wddm.cat` generated.
+
+## Work plan
+
+- **P0 — admit GP107M in the offline tables.** *(done, see above.)*
+- **P1 — kernel firmware loading.** Load `pascal_gp10x.bin` (NVRSFW01) in the kernel path, map roles to `AcrWprConfig` and `pmu_init_frame`, fail closed if missing/short. Offline test: `NV_WIN_PASCAL_FIRMWARE=target\pascal-fw\pascal_gp10x.bin cargo test -p nv-win-core staged_container_from_env_parses_and_holds_every_pascal_role`.
+- **P2 — pre-GSP StartDevice.** New `StartGate::PreGspBoot` variant for `is_pre_gsp()`; in `dxgk_ddi_start_device`, after the same BAR0 probe, call `pre_gsp::boot_pre_gsp_gpu_timed` with the real microsecond clock and pause callbacks; keep the current refusal when firmware is absent; unwind through `finish_start`/`stop_runtime` on error; then complete the WDDM adapter publication path without a GSP session (VRAM/MMU/engine discovery from the pre-GSP receipt). REA against stock 582.78 Pascal behaviour and the Linux `nvdriver` GP107 flow first.
+- **P3 — test-signing environment.** Loading `nvdriver_wddm.sys` needs `bcdedit /set testsigning on`, Secure Boot disabled in UEFI, VBS/HVCI off (per `docs/GPU_BRINGUP_GUIDE.md`). That is a change to this daily-driver laptop and needs an explicit user decision; the dock GPU is external, so a wedged GPU can be recovered by unplugging the dock PSU (no flashing is done by the driver). A disposable VFIO Windows VM with a Pascal card is the upstream-preferred alternative but not available here.
+- **P4 — hardware bring-up.** Test-signed install on the dock GPU, klog / WinDbg via KDNET if available, iterate on devinit/ACR/PMU/GR receipts; feed results into issue `#86` as the GP107M data point.
+
+## Open questions
+
+- GP107M devinit uses the GP107/GP108 sequence; verify the GP107 PMU/DPU records from `gp107-pmu` are the right set for the mobile 1050 (4 GiB) and how WPR bounds differ from GP102.
+- eGPU specifics: GPU behind a Thunderbolt bridge (no direct root port), BAR1 size / no Resizable BAR, no outputs on the internal panel (dock DP/HDMI only), surprise-removal handling.
+- The sporadic Thunderbolt link drops remain a platform/dock issue independent of the GPU driver; a replacement driver must tolerate surprise removal without bugchecking the PnP path.

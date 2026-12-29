@@ -212,6 +212,12 @@ pub const PRODUCTS: &[Product] = &[
         Route::PreGsp,
     ),
     p(
+        0x1c8d,
+        "NVIDIA GeForce GTX 1050",
+        ArchFamily::Pascal,
+        Route::PreGsp,
+    ),
+    p(
         0x1d01,
         "NVIDIA GeForce GT 1030",
         ArchFamily::Pascal,
@@ -1062,6 +1068,7 @@ mod tests {
             (0x1380, ArchFamily::Maxwell1, Route::PreGsp),
             (0x17c8, ArchFamily::Maxwell2, Route::PreGsp),
             (0x1b06, ArchFamily::Pascal, Route::PreGsp),
+            (0x1c8d, ArchFamily::Pascal, Route::PreGsp), // GTX 1050 Mobile (GP107M)
             (0x1db5, ArchFamily::Volta, Route::PreGsp),
             (0x1e04, ArchFamily::Turing, Route::BothGsp),
             (0x20b2, ArchFamily::Ampere, Route::BothGsp),
