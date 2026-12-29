@@ -362,7 +362,6 @@ pub(crate) fn write_channel(
     bar0: &mut MappedBar0,
     pages: &ChannelPages,
 ) -> Result<(), StageFError> {
-    let userd_page = pages.userd_fb & !0xfff;
     if pages.shim_fb & 0xfff != 0
         || pages.instance_fb & 0xfff != 0
         || pages.gpfifo_fb & 0xfff != 0
@@ -381,13 +380,6 @@ pub(crate) fn write_channel(
     };
     let mut ramfc = [0u8; pascal_channel::RAMFC_BYTES as usize];
     pascal_channel::encode_ramfc(&mut ramfc, &channel).ok_or(StageFError::Root(3))?;
-    let ptes = pascal_wddm::channel_slot_ptes(
-        pages.tables_fb,
-        pages.channel_id,
-        pages.gpfifo_fb,
-        userd_page,
-    )
-    .map_err(|_| StageFError::Root(3))?;
     zero_page(bar0, pages.instance_fb, pascal_wddm::INSTANCE_BYTES)
         .map_err(|_| StageFError::Root(4))?;
     write_bytes(bar0, pages.instance_fb, &ramfc).map_err(|_| StageFError::Root(4))?;
@@ -396,9 +388,25 @@ pub(crate) fn write_channel(
         .map_err(|_| StageFError::Root(4))?;
     zero_page(bar0, pages.userd_fb, pascal_channel::USERD_BYTES)
         .map_err(|_| StageFError::Root(4))?;
+    write_slot_mappings(bar0, pages)
+}
+
+/// Writes the channel's two PTEs (GPFIFO and USERD pages) into the per-root
+/// PTE page. The ring, USERD and RAMFC contents are not touched, so a channel
+/// that moves to another root keeps its GP_GET/GP_PUT position.
+pub(crate) fn write_slot_mappings(
+    bar0: &mut MappedBar0,
+    pages: &ChannelPages,
+) -> Result<(), StageFError> {
+    let ptes = pascal_wddm::channel_slot_ptes(
+        pages.tables_fb,
+        pages.channel_id,
+        pages.gpfifo_fb,
+        pages.userd_fb & !0xfff,
+    )
+    .map_err(|_| StageFError::Root(3))?;
     write_u64(bar0, ptes.gpfifo_address, ptes.gpfifo_word).map_err(|_| StageFError::Root(4))?;
-    write_u64(bar0, ptes.userd_address, ptes.userd_word).map_err(|_| StageFError::Root(4))?;
-    Ok(())
+    write_u64(bar0, ptes.userd_address, ptes.userd_word).map_err(|_| StageFError::Root(4))
 }
 
 /// Binds a Pascal channel's instance block in CCSR (`_nv027684rm`,

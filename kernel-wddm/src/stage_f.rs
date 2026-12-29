@@ -26,6 +26,7 @@ use nv_win_core::mmu::pascal_wddm::{
     self, Bar1Plan, CHANNEL_TABLE_BYTES, INSTANCE_BYTES, ROOT_SHIM_BYTES,
 };
 use nv_win_core::segments::HostAperture;
+use nv_win_core::wddm_state::{scheduler_node, SCHEDULER_NODES};
 
 const MAX_ROOTS: usize = 8;
 /// Outstanding pre-GSP submission fences kept in the completion queue.
@@ -46,7 +47,7 @@ pub(crate) enum StageFError {
     Reserve,
     /// Pascal channel/root-shim failure detail: 1 invalid root/channel/alignment,
     /// 2 slot/table exhaustion, 3 shim/table/RAMFC encoding, 4 PRAMIN write,
-    /// 5 WDDM root-table mapping/write.
+    /// 5 WDDM root-table mapping/write, 6 CCSR status/enable, 7 TLB invalidate.
     Root(u32),
     /// Pascal BAR1 host-aperture/USERD table owner failure detail: 1 existing/
     /// unreadable register state or unbound owner, 2 geometry/layout/range,
@@ -426,10 +427,25 @@ impl PreGspRuntime {
         Ok(())
     }
 
-    /// Removes publication state, restores the BAR1 USERD registers if bound,
-    /// unmaps the BAR1 window and drops the persistent VRAM owner. Active
-    /// reservations live in that owner and disappear with it.
+    /// Stops every bound channel, removes publication state, restores the BAR1
+    /// USERD registers if bound, unmaps the BAR1 window and drops the persistent
+    /// VRAM owner. Active reservations live in that owner and disappear with it.
     pub(crate) fn unpublish(&mut self, bar0: &mut MappedBar0) {
+        for index in 0..MAX_ROOTS {
+            let slot = self.roots[index];
+            if !slot.bound {
+                continue;
+            }
+            if let Err(error) = self.stop_channel(bar0, slot.handle) {
+                crate::klog::record(
+                    b"PreGspChan",
+                    u64::MAX,
+                    u64::from(error.code()),
+                    u64::from(error.detail()),
+                    u64::from(slot.handle),
+                );
+            }
+        }
         if self.bar1_bound
             && crate::pascal_mmu::restore_userd_bar1(bar0, self.previous_block, self.previous_userd)
                 .is_err()
@@ -691,6 +707,7 @@ impl PreGspRuntime {
         &mut self,
         bar0: &mut MappedBar0,
         root: &mut crate::pascal_mmu::RootPage,
+        old_root: Option<&mut crate::pascal_mmu::RootPage>,
         handle: u32,
         root_pa: u64,
     ) -> Result<u64, StageFError> {
@@ -705,7 +722,7 @@ impl PreGspRuntime {
             return Ok(slot.tables_fb);
         }
         if slot.root_pa != 0 {
-            let error = self.detach_root_of_slot(bar0, Some(root), slot);
+            let error = self.detach_root_of_slot(bar0, old_root, slot);
             self.roots[index].root_pa = 0;
             self.roots[index].tables_fb = 0;
             if let Some(error) = error {
@@ -764,7 +781,7 @@ impl PreGspRuntime {
     /// root `root_pa`, creating and installing the per-root 12 KiB table set
     /// on first use. A context already attached to the same root returns its
     /// existing table set; moving to another root detaches from the old one.
-    /// The WDDM root page is mapped/unmapped outside the state spinlock.
+    /// The WDDM root pages are mapped/unmapped outside the state spinlock.
     #[inline(never)]
     pub(crate) fn attach_root(
         &mut self,
@@ -781,10 +798,19 @@ impl PreGspRuntime {
             return Err(StageFError::Root(1));
         }
         let mut root = unsafe { crate::pascal_mmu::RootPage::map(root_pa)? };
+        let old_pa = self.root_for_handle(handle).map_or(0, |slot| slot.root_pa);
+        let mut old_root = if old_pa != 0 && old_pa != root_pa {
+            unsafe { crate::pascal_mmu::RootPage::map(old_pa) }.ok()
+        } else {
+            None
+        };
         let result = {
             let _guard = unsafe { (&*(&raw const self.lock)).lock_raise_to_dpc() };
-            self.attach_root_locked(bar0, &mut root, handle, root_pa)
+            self.attach_root_locked(bar0, &mut root, old_root.as_mut(), handle, root_pa)
         };
+        if let Some(page) = old_root {
+            unsafe { page.unmap() };
+        }
         unsafe { root.unmap() };
         result
     }
@@ -841,6 +867,8 @@ impl PreGspRuntime {
     }
 
     /// Records the WDDM root table and bound channel state for a context slot.
+    /// A newly bound channel starts at `GP_PUT` 0; one that was already bound
+    /// keeps its ring position.
     pub(crate) fn record_root(
         &mut self,
         system: bool,
@@ -854,28 +882,63 @@ impl PreGspRuntime {
         };
         self.roots[index].root_pa = root_pa;
         self.roots[index].entries = entries;
-        self.roots[index].put = 0;
+        if !self.roots[index].bound {
+            self.roots[index].put = 0;
+        }
         self.roots[index].bound = true;
         self.roots[index].enabled = true;
         Ok(())
     }
 
-    /// Marks a slot unbound/unenabled after a post-bind failure so the next
-    /// SetRootPageTable retries cleanly.
-    pub(crate) fn mark_unbound(&mut self, handle: u32) {
-        let _guard = unsafe { (&*(&raw const self.lock)).lock_raise_to_dpc() };
-        if let Some(index) = self.handle_index(handle) {
-            self.roots[index].bound = false;
+    /// Disables a bound channel in CCSR and publishes the runlist without it.
+    /// Its ring, USERD and queued fences stay valid. A failure leaves the slot
+    /// bound, because the GPU can still own its memory.
+    #[inline(never)]
+    pub(crate) fn suspend_channel(
+        &mut self,
+        bar0: &mut MappedBar0,
+        handle: u32,
+    ) -> Result<(), StageFError> {
+        let channel = {
+            let _guard = unsafe { (&*(&raw const self.lock)).lock_raise_to_dpc() };
+            let index = self.handle_index(handle).ok_or(StageFError::Root(2))?;
             self.roots[index].enabled = false;
+            self.roots[index].channel
+        };
+        crate::pascal_mmu::disable_channel(bar0, channel)?;
+        self.publish_runlist(bar0)
+    }
+
+    /// Suspends and unbinds `handle`'s channel. Its queued fences become
+    /// faulted so they never wait on a recycled slot. Does nothing for a slot
+    /// that is not bound. After a failure the channel memory must be kept.
+    #[inline(never)]
+    pub(crate) fn stop_channel(
+        &mut self,
+        bar0: &mut MappedBar0,
+        handle: u32,
+    ) -> Result<(), StageFError> {
+        let Some(slot) = self.root_for_handle(handle).filter(|slot| slot.bound) else {
+            return Ok(());
+        };
+        self.suspend_channel(bar0, handle)?;
+        crate::pascal_mmu::unbind_channel(bar0, slot.channel)?;
+        let _guard = unsafe { (&*(&raw const self.lock)).lock_raise_to_dpc() };
+        self.roots[usize::from(slot.channel)].bound = false;
+        for record in &mut self.pending[..usize::from(self.pending_len)] {
+            if record.channel == slot.channel {
+                record.channel = FAULT_CHANNEL;
+            }
         }
+        Ok(())
     }
 
     /// Releases one context's channel slot: detaches its per-root table
     /// reference (clearing its PTEs or the root PDE2 entry and releasing the
     /// tables when the last user leaves) and returns its GPFIFO, instance and
-    /// root-shim pages to the persistent VRAM owner. The caller unbinds CCSR
-    /// first. Release errors leave the slot reusable and only the failed range
-    /// held until StopDevice drops the owner.
+    /// root-shim pages to the persistent VRAM owner. The caller stops the
+    /// channel first ([`Self::stop_channel`]). Release errors leave the slot
+    /// reusable and only the failed range held until StopDevice drops the owner.
     #[inline(never)]
     pub(crate) fn release_root(
         &mut self,
@@ -1102,42 +1165,6 @@ impl PreGspRuntime {
         Ok(())
     }
 
-    /// Removes `handle` from runlist 0 (marking it unbound/unenabled) and
-    /// publishes the remaining bound channels. Pending fences for the removed
-    /// channel become faulted so they never wait on a recycled slot.
-    #[inline(never)]
-    pub(crate) fn remove_channel_from_runlist(
-        &mut self,
-        bar0: &mut MappedBar0,
-        handle: u32,
-    ) -> Result<(), StageFError> {
-        let _run = unsafe { (&*(&raw const self.runlist_lock)).lock_raise_to_dpc() };
-        let mut words = [0u32; MAX_RUNLIST_CHANNELS * 4];
-        let (runlist_fb, count) = {
-            let _guard = unsafe { (&*(&raw const self.lock)).lock_raise_to_dpc() };
-            let Some(index) = self.handle_index(handle) else {
-                return Ok(());
-            };
-            let channel = self.roots[index].channel;
-            self.roots[index].bound = false;
-            self.roots[index].enabled = false;
-            for i in 0..usize::from(self.pending_len) {
-                if self.pending[i].channel == channel {
-                    self.pending[i].channel = FAULT_CHANNEL;
-                }
-            }
-            if !self.published || self.runlist_fb == 0 {
-                return Err(StageFError::NotPublished);
-            }
-            let count = self.build_runlist(&mut words)?;
-            (self.runlist_fb, count)
-        };
-        crate::pascal_mmu::submit_runlist(bar0, runlist_fb, &words[..count * 4])?;
-        let _guard = unsafe { (&*(&raw const self.lock)).lock_raise_to_dpc() };
-        self.runlist_entries = (count * 2) as u32;
-        Ok(())
-    }
-
     /// Programs one Pascal GPFIFO entry for `pushbuffer_va`/`length_bytes` at
     /// the channel's current production index, advances `GP_PUT` and rings
     /// the Pascal BAR1 USERD doorbell. Callers hold the state spinlock.
@@ -1307,10 +1334,11 @@ impl PreGspRuntime {
     }
 
     /// Collects up to `out.len()` completed fences without removing them.
-    /// Per-channel order is preserved: a fence behind an unconsumed older
-    /// entry on the same channel is never reported. The caller notifies
-    /// dxgkrnl and then calls [`Self::ack_completions`] with the reported
-    /// sequence numbers.
+    /// Order is preserved per channel and per scheduler node: a fence behind an
+    /// unfinished older entry on the same channel or node is never reported,
+    /// because WDDM reads fence N on a node as "everything up to N is done".
+    /// The caller notifies dxgkrnl and then calls [`Self::ack_completions`]
+    /// with the reported sequence numbers.
     #[inline(never)]
     pub(crate) fn poll_completions(
         &mut self,
@@ -1322,6 +1350,7 @@ impl PreGspRuntime {
             return Err(StageFError::NotPublished);
         }
         let mut blocked = [false; 8];
+        let mut node_blocked = [false; SCHEDULER_NODES as usize];
         let mut loaded = [false; 8];
         let mut gp_get = [0u32; 8];
         let mut found = 0usize;
@@ -1359,7 +1388,12 @@ impl PreGspRuntime {
             } else {
                 true
             };
-            if complete {
+            let node = scheduler_node(record.node, record.engine);
+            if !complete {
+                if let Some(node) = node {
+                    node_blocked[node] = true;
+                }
+            } else if node.is_none_or(|node| !node_blocked[node]) {
                 out[found] = CompletedFence {
                     seq: record.seq,
                     fence: record.fence,

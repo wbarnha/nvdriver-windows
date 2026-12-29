@@ -6477,6 +6477,11 @@ unsafe fn service_pre_gsp_completions(ctx: &mut WddmAdapterContext) -> bool {
             break;
         }
     }
+    // A preemption requested while fences were pending is acknowledged once its
+    // node drains. No other thread services lanes on the pre-GSP path.
+    for node in 0..nv_win_core::wddm_state::SCHEDULER_NODES as usize {
+        unsafe { service_preemption(ctx, node * 8) };
+    }
     ctx.pre_gsp.has_pending()
 }
 
@@ -6610,6 +6615,24 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
                 return;
             }
         };
+        // The channel already runs on this root: its ring, USERD and queued
+        // fences are live and must not be rewritten.
+        if slot.enabled && slot.root_pa == arg.segment_offset && slot.entries == arg.num_entries {
+            return;
+        }
+        // A bound channel changes roots off the runlist and keeps its ring.
+        if slot.bound {
+            if let Err(error) = ctx.pre_gsp.suspend_channel(&mut ctx.bar0_map, ctx_h) {
+                klog::record(
+                    b"PreGspRoot",
+                    0,
+                    u64::from(error.code()),
+                    u64::from(error.detail()),
+                    0,
+                );
+                return;
+            }
+        }
         let tables_fb = match ctx.pre_gsp.attach_root(
             &mut ctx.bar0_map,
             ctx_h,
@@ -6631,7 +6654,13 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
         let pages = crate::stage_f::PreGspRuntime::channel_pages(&slot, tables_fb);
         let written =
             crate::pascal_mmu::write_root_shim(&mut ctx.bar0_map, slot.shim_fb, arg.segment_offset)
-                .and_then(|()| crate::pascal_mmu::write_channel(&mut ctx.bar0_map, &pages));
+                .and_then(|()| {
+                    if slot.bound {
+                        crate::pascal_mmu::write_slot_mappings(&mut ctx.bar0_map, &pages)
+                    } else {
+                        crate::pascal_mmu::write_channel(&mut ctx.bar0_map, &pages)
+                    }
+                });
         if let Err(error) = written {
             klog::record(
                 b"PreGspRoot",
@@ -6646,13 +6675,24 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
             klog::record(b"PreGspRoot", 0, 6, 4, 0);
             return;
         }
+        // The shim page and channel VAs are reused across contexts and roots.
+        if crate::pascal_mmu::flush_all(&mut ctx.bar0_map).is_err() {
+            klog::record(b"PreGspRoot", 0, 6, 7, 0);
+            return;
+        }
         {
             let mut bar0 = unsafe { crate::pci::RawBar0::of(&raw const ctx.bar0_map) };
-            let started =
+            let bound = if slot.bound {
+                Ok(())
+            } else {
                 crate::pascal_mmu::bind_channel(&mut bar0, slot.channel, slot.instance_fb)
-                    .and_then(|()| crate::pascal_mmu::enable_channel(&mut bar0, slot.channel));
+            };
+            let started =
+                bound.and_then(|()| crate::pascal_mmu::enable_channel(&mut bar0, slot.channel));
             if let Err(error) = started {
-                let _ = crate::pascal_mmu::unbind_channel(&mut bar0, slot.channel);
+                if !slot.bound {
+                    let _ = crate::pascal_mmu::unbind_channel(&mut bar0, slot.channel);
+                }
                 klog::record(
                     b"PreGspChan",
                     u64::MAX,
@@ -6684,10 +6724,15 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
                 0,
                 0,
             );
-            ctx.pre_gsp.mark_unbound(ctx_h);
-            let mut bar0 = unsafe { crate::pci::RawBar0::of(&raw const ctx.bar0_map) };
-            let _ = crate::pascal_mmu::disable_channel(&mut bar0, slot.channel);
-            let _ = crate::pascal_mmu::unbind_channel(&mut bar0, slot.channel);
+            if let Err(error) = ctx.pre_gsp.stop_channel(&mut ctx.bar0_map, ctx_h) {
+                klog::record(
+                    b"PreGspChan",
+                    u64::MAX,
+                    u64::from(error.code()),
+                    u64::from(error.detail()),
+                    u64::from(ctx_h),
+                );
+            }
             klog::record(
                 b"PreGspRoot",
                 0,
@@ -7604,34 +7649,14 @@ unsafe extern "system" fn dxgk_ddi_destroy_context(h_context: Pvoid) -> NtStatus
             );
         }
         if ctx.pre_gsp.published {
-            if let Some(slot) = ctx.pre_gsp.root_for_handle(w.handle) {
-                if slot.bound {
-                    let mut bar0 = unsafe { crate::pci::RawBar0::of(&raw const ctx.bar0_map) };
-                    if slot.enabled {
-                        if let Err(error) =
-                            crate::pascal_mmu::disable_channel(&mut bar0, slot.channel)
-                        {
-                            klog::record(
-                                b"PreGspChan",
-                                u64::MAX,
-                                u64::from(error.code()),
-                                u64::from(error.detail()),
-                                u64::from(w.handle),
-                            );
-                        }
-                    }
-                    if let Err(error) = ctx
-                        .pre_gsp
-                        .remove_channel_from_runlist(&mut ctx.bar0_map, w.handle)
-                    {
-                        klog::record(
-                            b"PreGspRunlist",
-                            0,
-                            (u64::from(error.code()) << 32) | u64::from(error.detail()),
-                            0,
-                            0,
-                        );
-                    }
+            // A channel that could not be stopped keeps its slot and pages:
+            // the GPU can still fetch from them.
+            let released = ctx
+                .pre_gsp
+                .stop_channel(&mut ctx.bar0_map, w.handle)
+                .and_then(|()| ctx.pre_gsp.release_root(&mut ctx.bar0_map, w.handle));
+            match released {
+                Ok(Some(slot)) => {
                     klog::record(
                         b"PreGspRunlist",
                         1,
@@ -7639,25 +7664,14 @@ unsafe extern "system" fn dxgk_ddi_destroy_context(h_context: Pvoid) -> NtStatus
                         ctx.pre_gsp.runlist_fb(),
                         0,
                     );
-                    if let Err(error) = crate::pascal_mmu::unbind_channel(&mut bar0, slot.channel) {
-                        klog::record(
-                            b"PreGspChan",
-                            u64::MAX,
-                            u64::from(error.code()),
-                            u64::from(error.detail()),
-                            u64::from(w.handle),
-                        );
-                    }
+                    klog::record(
+                        b"PreGspChan",
+                        0,
+                        u64::from(slot.channel),
+                        slot.instance_fb,
+                        u64::from(w.handle),
+                    );
                 }
-            }
-            match ctx.pre_gsp.release_root(&mut ctx.bar0_map, w.handle) {
-                Ok(Some(slot)) => klog::record(
-                    b"PreGspChan",
-                    0,
-                    u64::from(slot.channel),
-                    slot.instance_fb,
-                    u64::from(w.handle),
-                ),
                 Ok(None) => {}
                 Err(error) => klog::record(
                     b"PreGspChan",
@@ -8114,6 +8128,13 @@ unsafe fn pre_gsp_submit_command(
 ) -> NtStatusRaw {
     let fence = arg.submission_fence_id;
     let engine_ord = arg.engine_ordinal;
+    // `SchedulerLane::drained` compares this with the completed fence before a
+    // preemption is acknowledged.
+    if let Some(node) = scheduler_node(node_ord, engine_ord) {
+        ctx.lanes[node * 8]
+            .submitted
+            .store(fence, Ordering::Release);
+    }
     let va = if sub_len == 0 {
         0
     } else {
@@ -10871,13 +10892,18 @@ unsafe fn reset_from_timeout(miniport_device_context: Pvoid) -> NtStatusRaw {
         ctx.rm_server.recovery.begin_adapter_reset();
     }
     // klog `RstTmoWhy`: which refusal ended the reset (1 dispatch mutex,
-    // 3 hung channels not recovered, 4 live records). A busy GSP owner is
+    // 3 hung channels not recovered, 4 live records, 5 unfinished pre-GSP
+    // work, which has no engine reset). A busy GSP owner is
     // not a refusal: 140e67e7c waits for the adapter mutex without a
     // timeout, so RM work in flight finishes first and the reset follows.
     let Some(_dispatch) = (unsafe { ctx.dispatch_mutex.acquire() }) else {
         klog::record(b"RstTmoWhy", 1, 0, 0, 0);
         return NtStatus::UNSUCCESSFUL.raw();
     };
+    if ctx.pre_gsp.published && ctx.pre_gsp.has_pending() {
+        klog::record(b"RstTmoWhy", 5, 0, 0, 0);
+        return NtStatus::UNSUCCESSFUL.raw();
+    }
     let _owner = unsafe { GspLockGuard::acquire_passive(&ctx.gsp_lock) };
     // A channel whose release did not finish (the stop of a really hung
     // engine gets no reply) is quarantined with its fences cleared, so the
@@ -10938,8 +10964,13 @@ unsafe fn reset_from_timeout(miniport_device_context: Pvoid) -> NtStatusRaw {
         records.discard();
         lane.queued.store(0, Ordering::Release);
         lane.tracked.store(false, Ordering::Release);
-        lane.submitted
-            .store(records.cursors().issued_fence, Ordering::Release);
+        // Pre-GSP fences are not in `tracking`, and none is pending here.
+        let issued = if ctx.pre_gsp.published {
+            lane.completed.load(Ordering::Acquire)
+        } else {
+            records.cursors().issued_fence
+        };
+        lane.submitted.store(issued, Ordering::Release);
         lane.preemption.reset_engine();
     }
     NtStatus::from_nv_status(ctx.wddm_state.reset_from_timeout()).raw()

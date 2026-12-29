@@ -1024,6 +1024,8 @@ fn pre_gsp_set_root_page_table_binds_channel_instances_and_destroy_releases_them
             size: 0x0100_0000,
         };
         ctx.bar0_map = unsafe { MappedBar0::map(bar) }.expect("mock BAR0");
+        // PRI FIFO space and empty bits for the TLB invalidate.
+        MmioAccess::write32(&mut ctx.bar0_map, 0x0010_0c80, 0x0020_8001);
         let system = ctx.pre_gsp.roots()[0];
         let system_shim = system.shim_fb;
         let system_instance = system.instance_fb;
@@ -10985,5 +10987,233 @@ fn admin_caps_v1_translates_live_gsp_and_dxgk_escapes() {
             ctx.gsp_session = core::ptr::null_mut();
             ctx.bar0_map.unmap();
         }
+    });
+}
+
+/// Published pre-GSP adapter with context 0x55 (channel 1, node 3) running on
+/// the WDDM root `0x2222_2000`. Root pages keep their contents across maps.
+fn pre_gsp_running_context(ctx: &mut WddmAdapterContext) -> *mut WddmContextWrapper {
+    use nv_win_core::gpu::MmioAccess;
+    crate::host::keep_io_pages();
+    publish_pre_gsp_for_test(ctx, None, 16 << 30);
+    ctx.access.bind();
+    let bar = nv_win_abi::wddm::PciResourceBar {
+        bar_index: 0,
+        flags: 0,
+        physical_address: 0x3000_0000,
+        size: 0x0100_0000,
+    };
+    ctx.bar0_map = unsafe { MappedBar0::map(bar) }.expect("mock BAR0");
+    MmioAccess::write32(&mut ctx.bar0_map, 0x0010_0c80, 0x0020_8001);
+    MmioAccess::write32(&mut ctx.bar0_map, 0x0080_000c, 0x1100_0001);
+    ctx.pre_gsp
+        .bind_bar1(&mut ctx.bar0_map, 0x5000_0000, 256 << 20)
+        .unwrap();
+    let raw = unsafe {
+        ExAllocatePool2(
+            POOL_FLAG_NON_PAGED,
+            size_of::<WddmContextWrapper>(),
+            NVWIN_POOL_TAG,
+        )
+    }
+    .cast::<WddmContextWrapper>();
+    assert!(!raw.is_null());
+    let mut process = context(ctx);
+    process.handle = 0x55;
+    process.node_ordinal = 3;
+    unsafe { raw.write(process) };
+    pre_gsp_set_root(ctx, raw, 0x2222_2000);
+    let slot = ctx.pre_gsp.root_for_handle(0x55).unwrap();
+    assert!(slot.bound && slot.enabled && slot.channel == 1);
+    raw
+}
+
+fn pre_gsp_set_root(ctx: &mut WddmAdapterContext, raw: *mut WddmContextWrapper, root_pa: u64) {
+    let mut root: DxgkArgSetRootPageTable = unsafe { core::mem::zeroed() };
+    root.h_context = raw.cast();
+    root.segment_offset = root_pa;
+    root.num_entries = 512;
+    unsafe { dxgk_ddi_set_root_page_table(from_mut(ctx).cast(), &root) };
+}
+
+fn pre_gsp_submit(
+    ctx: &mut WddmAdapterContext,
+    raw: *mut WddmContextWrapper,
+    fence: u32,
+    bytes: u32,
+) {
+    let mut args: DxgkArgSubmitCommand = unsafe { core::mem::zeroed() };
+    args.h_context = raw.cast();
+    args.dma_buffer_virtual_address = 0x20000;
+    args.dma_buffer_submission_end_offset = bytes;
+    args.submission_fence_id = fence;
+    args.node_ordinal = 3;
+    assert_eq!(
+        unsafe { dxgk_ddi_submit_command(from_mut(ctx).cast(), &args) },
+        0
+    );
+}
+
+fn pre_gsp_preempt(ctx: &mut WddmAdapterContext, fence: u32) {
+    let mut args: DxgkArgPreemptCommand = unsafe { core::mem::zeroed() };
+    args.node_ordinal = 3;
+    args.preemption_fence_id = fence;
+    assert_eq!(
+        unsafe { dxgk_ddi_preempt_command(from_mut(ctx).cast(), &args) },
+        0
+    );
+}
+
+/// The GPU consumed context 0x55's ring up to `gp_get`.
+fn pre_gsp_consume(ctx: &mut WddmAdapterContext, gp_get: u32) {
+    let userd = ctx.pre_gsp.root_for_handle(0x55).unwrap().userd_fb;
+    let reg = 0x0070_0000 + ((userd + 0x88) & 0xffff) as u32;
+    nv_win_core::gpu::MmioAccess::write32(&mut ctx.bar0_map, reg, gp_get);
+}
+
+#[test]
+fn pre_gsp_root_move_clears_the_old_root_and_installs_the_new_one() {
+    with_adapter(|ctx| {
+        let raw = pre_gsp_running_context(ctx);
+        assert_ne!(crate::host::io_page_word(0x2222_2000, 3), 0);
+        pre_gsp_set_root(ctx, raw, 0x3333_3000);
+        assert_eq!(crate::host::io_page_word(0x2222_2000, 3), 0);
+        assert_eq!(
+            Some(crate::host::io_page_word(0x3333_3000, 3)),
+            ctx.pre_gsp.root_entry_for_pa(0x3333_3000)
+        );
+        let slot = ctx.pre_gsp.root_for_handle(0x55).unwrap();
+        assert!(slot.bound && slot.enabled && slot.root_pa == 0x3333_3000);
+        assert_eq!(ctx.pre_gsp.runlist_entries(), 2);
+        unsafe { ctx.bar0_map.unmap() };
+    });
+}
+
+#[test]
+fn pre_gsp_set_root_on_a_live_channel_keeps_its_pending_fence() {
+    for root_pa in [0x2222_2000, 0x3333_3000] {
+        with_adapter(|ctx| {
+            let raw = pre_gsp_running_context(ctx);
+            let mut trace = InterruptTrace::default();
+            set_trace(ctx, &mut trace);
+            pre_gsp_submit(ctx, raw, 11, 16);
+            pre_gsp_consume(ctx, 1);
+            assert!(!unsafe { service_pre_gsp_completions(ctx) });
+            pre_gsp_submit(ctx, raw, 12, 16);
+
+            pre_gsp_set_root(ctx, raw, root_pa);
+            assert!(unsafe { service_pre_gsp_completions(ctx) });
+            assert_eq!(trace.packets, [[1, 11, 3, 0, 0, 0]]);
+            pre_gsp_consume(ctx, 2);
+            assert!(!unsafe { service_pre_gsp_completions(ctx) });
+            assert_eq!(trace.packets.last(), Some(&[1, 12, 3, 0, 0, 0]));
+            // The ring continues at entry 2.
+            pre_gsp_submit(ctx, raw, 13, 16);
+            assert_eq!(ctx.pre_gsp.root_for_handle(0x55).unwrap().put, 3);
+            unsafe { ctx.bar0_map.unmap() };
+        });
+    }
+}
+
+#[test]
+fn pre_gsp_set_root_invalidates_the_tlb_before_the_channel_runs() {
+    use nv_win_core::gpu::MmioAccess;
+    with_adapter(|ctx| {
+        let raw = pre_gsp_running_context(ctx);
+        assert_ne!(MmioAccess::read32(&ctx.bar0_map, 0x0010_0cbc), 0);
+        // No PRI FIFO space: the invalidate fails and the channel stays off.
+        MmioAccess::write32(&mut ctx.bar0_map, 0x0010_0c80, 0);
+        pre_gsp_set_root(ctx, raw, 0x3333_3000);
+        assert!(!ctx.pre_gsp.root_for_handle(0x55).unwrap().enabled);
+        assert_eq!(ctx.pre_gsp.runlist_entries(), 0);
+        unsafe { ctx.bar0_map.unmap() };
+    });
+}
+
+#[test]
+fn pre_gsp_fences_complete_in_node_order() {
+    with_adapter(|ctx| {
+        let raw = pre_gsp_running_context(ctx);
+        let mut trace = InterruptTrace::default();
+        set_trace(ctx, &mut trace);
+        pre_gsp_submit(ctx, raw, 11, 16);
+        // Zero length: nothing to wait for, but fence 11 is older.
+        pre_gsp_submit(ctx, raw, 12, 0);
+        assert!(unsafe { service_pre_gsp_completions(ctx) });
+        assert!(trace.packets.is_empty());
+        pre_gsp_consume(ctx, 1);
+        assert!(!unsafe { service_pre_gsp_completions(ctx) });
+        assert_eq!(trace.packets, [[1, 11, 3, 0, 0, 0], [1, 12, 3, 0, 0, 0]]);
+        unsafe { ctx.bar0_map.unmap() };
+    });
+}
+
+#[test]
+fn pre_gsp_preemption_is_acknowledged_when_the_node_drains() {
+    with_adapter(|ctx| {
+        let raw = pre_gsp_running_context(ctx);
+        let mut trace = InterruptTrace::default();
+        set_trace(ctx, &mut trace);
+        pre_gsp_submit(ctx, raw, 11, 16);
+        pre_gsp_preempt(ctx, 77);
+        assert!(unsafe { service_pre_gsp_completions(ctx) });
+        assert!(trace.packets.is_empty());
+        pre_gsp_consume(ctx, 1);
+        assert!(!unsafe { service_pre_gsp_completions(ctx) });
+        assert_eq!(trace.packets, [[1, 11, 3, 0, 0, 0], [2, 77, 11, 3, 0, 0]]);
+        // An idle node acknowledges at once.
+        pre_gsp_preempt(ctx, 78);
+        assert_eq!(trace.packets.last(), Some(&[2, 78, 11, 3, 0, 0]));
+        unsafe { ctx.bar0_map.unmap() };
+    });
+}
+
+#[test]
+fn pre_gsp_timeout_reset_refuses_unfinished_work() {
+    with_adapter(|ctx| {
+        let raw = pre_gsp_running_context(ctx);
+        let mut trace = InterruptTrace::default();
+        set_trace(ctx, &mut trace);
+        pre_gsp_submit(ctx, raw, 11, 16);
+        assert_eq!(
+            unsafe { reset_from_timeout(from_mut(ctx).cast()) },
+            NtStatus::UNSUCCESSFUL.raw()
+        );
+        pre_gsp_consume(ctx, 1);
+        assert!(!unsafe { service_pre_gsp_completions(ctx) });
+        assert_eq!(unsafe { reset_from_timeout(from_mut(ctx).cast()) }, 0);
+        pre_gsp_preempt(ctx, 77);
+        assert_eq!(trace.packets.last(), Some(&[2, 77, 11, 3, 0, 0]));
+        unsafe { ctx.bar0_map.unmap() };
+    });
+}
+
+#[test]
+fn pre_gsp_unpublish_stops_bound_channels() {
+    use nv_win_core::gpu::MmioAccess;
+    with_adapter(|ctx| {
+        pre_gsp_running_context(ctx);
+        assert_ne!(MmioAccess::read32(&ctx.bar0_map, 0x0080_0008), 0);
+        ctx.pre_gsp.unpublish(&mut ctx.bar0_map);
+        assert_eq!(MmioAccess::read32(&ctx.bar0_map, 0x0080_0008), 0);
+        assert_eq!(MmioAccess::read32(&ctx.bar0_map, 0x2274) & 0xfffff, 0);
+        assert!(ctx.pre_gsp.is_empty());
+        unsafe { ctx.bar0_map.unmap() };
+    });
+}
+
+#[test]
+fn pre_gsp_destroy_keeps_the_memory_of_a_channel_it_cannot_stop() {
+    use nv_win_core::gpu::MmioAccess;
+    with_adapter(|ctx| {
+        let raw = pre_gsp_running_context(ctx);
+        let free = ctx.pre_gsp.owner_free_ranges().to_vec();
+        // The runlist update never leaves the pending state.
+        MmioAccess::write32(&mut ctx.bar0_map, 0x2284, 0x0010_0000);
+        assert_eq!(unsafe { dxgk_ddi_destroy_context(raw.cast()) }, 0);
+        assert!(ctx.pre_gsp.root_for_handle(0x55).unwrap().bound);
+        assert_eq!(ctx.pre_gsp.owner_free_ranges(), &free[..]);
+        assert_ne!(MmioAccess::read32(&ctx.bar0_map, 0x0080_0008), 0);
+        unsafe { ctx.bar0_map.unmap() };
     });
 }

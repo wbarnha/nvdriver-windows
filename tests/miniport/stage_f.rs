@@ -308,7 +308,7 @@ fn channel_root_tables_share_per_root_and_bar1_userd_drives_submission() {
         bar_index: 0,
         flags: 0,
         physical_address: 0x2000_0000,
-        size: 0x0080_0000,
+        size: 0x0100_0000,
     };
     let mut mapped = unsafe { MappedBar0::map(bar) }.expect("mock MmMapIoSpace allocates");
     mapped.write32(0x0002_240c, 2).unwrap();
@@ -580,9 +580,7 @@ fn channel_root_tables_share_per_root_and_bar1_userd_drives_submission() {
 
     // Destroying the first context removes it from the runlist and clears only
     // its PTEs; the shared root table set stays for the second context.
-    runtime
-        .remove_channel_from_runlist(&mut mapped, 0x66)
-        .unwrap();
+    runtime.stop_channel(&mut mapped, 0x66).unwrap();
     assert_eq!(runtime.runlist_entries(), 4);
     let released2 = runtime.release_root(&mut mapped, 0x66).unwrap().unwrap();
     assert_eq!(released2.channel, 2);
@@ -601,9 +599,7 @@ fn channel_root_tables_share_per_root_and_bar1_userd_drives_submission() {
 
     // Destroying the last context clears the root PDE2 entry and releases the
     // table set and all per-slot pages back to the persistent owner.
-    runtime
-        .remove_channel_from_runlist(&mut mapped, 0x55)
-        .unwrap();
+    runtime.stop_channel(&mut mapped, 0x55).unwrap();
     assert_eq!(runtime.runlist_entries(), 2);
     let released1 = runtime.release_root(&mut mapped, 0x55).unwrap().unwrap();
     assert_eq!(released1.channel, 1);
@@ -615,7 +611,7 @@ fn channel_root_tables_share_per_root_and_bar1_userd_drives_submission() {
     assert_eq!(runtime.owner_free_ranges(), &after_system[..]);
 
     // Releasing the system slot clears the runlist and the last root table.
-    runtime.remove_channel_from_runlist(&mut mapped, 0).unwrap();
+    runtime.stop_channel(&mut mapped, 0).unwrap();
     assert_eq!(runtime.runlist_entries(), 0);
     assert_eq!(mapped.read32(0x2274).unwrap() & 0xfffff, 0);
     let released0 = runtime.release_root(&mut mapped, 0).unwrap().unwrap();
