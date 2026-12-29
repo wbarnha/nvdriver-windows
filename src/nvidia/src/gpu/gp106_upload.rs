@@ -103,4 +103,4 @@ pub fn upload<R: RegisterIo>(
 
 #[cfg(test)]
 #[path = "gp106_upload_tests.rs"]
-mod tests;
+pub(crate) mod tests;

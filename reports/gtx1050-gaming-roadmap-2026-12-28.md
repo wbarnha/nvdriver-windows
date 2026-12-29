@@ -87,7 +87,8 @@ Stock 582.78 loses the dock link under FurMark after ~2.5 minutes (Event 14 → 
 see `wbarnha/thinkpad-x13-dock-drivers` stress log). A driver cannot make a physically
 dropping TB3 link game-stable, so M5 also needs a root cause/fix or a workaround for the
 link drop (driver power-management, TB controller settings, dock firmware/NVM, or a
-different TB port/host). Track this in parallel once M1 gives us klog from our own driver.
+different TB port/host). The bounded test matrix and data to collect are in
+[`tb-link-drop-investigation-plan-2026-12-28.md`](tb-link-drop-investigation-plan-2026-12-28.md).
 
 ## Immediate order of work
 1. Finish and commit the in-flight `stage_gp102` region staging (`[V]`).

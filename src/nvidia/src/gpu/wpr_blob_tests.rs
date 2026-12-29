@@ -556,7 +556,7 @@ fn gp104_release_retries_only_pending_grants() {
     let separator = heap.allocate(page).unwrap();
     let shadow = heap.allocate(page).unwrap();
     let lower = heap.allocate(page).unwrap();
-    let mut regions = Gp104Regions::new(&mut heap, primary, shadow);
+    let mut regions = Gp104Regions::new(&mut heap, primary, shadow, [12, 12]);
 
     // The only free range is below both images, separated by a live page.
     assert_eq!(regions.release(), Err(placement::Error::Capacity));

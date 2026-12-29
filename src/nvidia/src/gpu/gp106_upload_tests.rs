@@ -2,7 +2,7 @@ extern crate std;
 use super::*;
 use std::{fs, vec, vec::Vec};
 #[path = "../../../../tests/gp106-runtime/pramin.rs"]
-mod mock;
+pub(crate) mod mock;
 
 #[test]
 #[ignore = "run tools/gp106/check.sh upload"]

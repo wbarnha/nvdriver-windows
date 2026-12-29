@@ -25,6 +25,11 @@ the gate, with the same `StartUnsup` + `PreGspProbe` logs as before; GSP-era fam
 1. **Card probe** (`PreGspProbe` two lines): the same ten read-only BAR0 registers as the
    refusal path (`PreGspStateProbe`, shared borrow of `MappedBar0`; zero writes).
    `NotPosted` (VBIOS devinit bit clear in `NV_PTOP_SCRATCH0` `0x2240c` bit 1) stops here.
+   The four configuration inputs are then read read-only and logged as `PreGspCfg`:
+   `0x10ac08` (debug/fuse word), `0x10a108` (PMU hwcfg), `0x87108` (SEC2 hwcfg) and
+   `0x21644` (NVDEC select). An all-ones/`0xbadf....` answer from the first three stops
+   with `InputsUnreadable(register)` (code 7); `0x21644` is optional because the four-client
+   image is valid without NVDEC (`Inputs` probe stage = 3).
 2. **Firmware** (`PreGspFw` klog record, plus `PreGspStop` on failure): PASSIVE-level
    `firmware::load_driver_store_pascal_fw()` reads `\SystemRoot\System32\drivers\pascal_gp10x.bin`,
    then `firmware_pack::Pack::parse` validates the `NVRSFW01` structure and
@@ -142,6 +147,18 @@ primary `0x1defe0000` grants `0x1defe0000` / `0x1def00000`; release returns the 
 `0x1def00000..0x1df0c0000`, and the four-client case grants `0x1defe0000` / `0x1def40000`
 with a `0xa0000` region. DPU stays outside this image set as noted above.
 
+**Stage C upload glue verified offline (`pascal_images::tests::staged_container_images_pass_stage_c_pramin_upload_with_mock_memory`, `[V]`):**
+on the real container this chains `wpr_blob::stage_gp102` (five-client WPR primary/shadow
+grants), `gp106_acr::prepare` + `patch_wpr` (ACR HS image, two fuse reads) and
+`prepare_loader`, the SEC2 `Mapping` (six page-table pages + HS image, `prepare` and
+`dma_descriptor`), and `gp106_upload::upload` through `pramin::Window` into the shared
+mock framebuffer/register service (`tests/gp106-runtime/pramin.rs`). It asserts the
+primary/shadow regions hold the composed 0xc6000 bytes, the HS image and all six page
+tables land at their mapping addresses, the descriptor has the `0x20 == 1` runner
+precondition, and region release returns the heap. The real kernel still needs the
+BAR0/PRAMIN register adapter, real non-paged/DMA allocations and the `gp106_sec2_run`
+service implementations before this path may write hardware.
+
 ### Stage C - SEC2/ACR (signed HS ucode)
 1. Compose the WPR shadow image in host memory from the role records (existing offline
    composer: `gp106_wpr.rs` + `wpr_blob.rs` + `lsf_*`/`firmware_unpack`; GP107-specific
@@ -185,17 +202,18 @@ model for this: no GSP session exists on pre-GSP Pascal. This is the largest ope
 
 ## 4. Stage gates and logging
 
-`PreGspStage` (`Card=0`, `Firmware=1`, `HardwareBoot=2`) and `PreGspStop` codes are stable
-numbers carried in the `PreGspStop` klog record:
+`PreGspStage` (`Card=0`, `Firmware=1`, `HardwareBoot=2`, `Inputs=3`) and `PreGspStop` codes
+are stable numbers carried in the `PreGspStop` klog record:
 
 | word | content |
 | --- | --- |
 | 1 | `chip_id` (e.g. `0x137`) |
 | 2 | `stage | (NTSTATUS << 32)` |
-| 3 | stop code: 1 `HardwareBootNotWired`, 2 `UnsupportedChip`, 3 `NotPosted`, 4 `FirmwareUnavailable`, 5 `FirmwareFormat`, 6 `FirmwareRole` |
-| 4 | detail: chip ID, NTSTATUS, parse-error code or role code (GP10x `0..21`, GP102 `0x100..0x114`) |
+| 3 | stop code: 1 `HardwareBootNotWired`, 2 `UnsupportedChip`, 3 `NotPosted`, 4 `FirmwareUnavailable`, 5 `FirmwareFormat`, 6 `FirmwareRole`, 7 `InputsUnreadable` |
+| 4 | detail: chip ID, register offset, NTSTATUS, parse-error code or role code (GP10x `0..21`, GP102 `0x100..0x114`) |
 
-`PreGspProbe` keeps the two read-only card/protection lines; `PreGspFw` records
+`PreGspProbe` keeps the two read-only card/protection lines; `PreGspCfg` records the four
+Falcon/fuse inputs (`debug_word`, `pmu_hwcfg`, `sec2_hwcfg`, `nvdec_select`); `PreGspFw` records
 `loaded | parsed<<8`, record count, the first SHA-256 word of the source driver, and
 `error_code<<32 | error_detail`. No record is emitted for a start path that succeeded,
 because none exists yet. Each future hardware stage adds its own `PreGspStage`/stop pair and

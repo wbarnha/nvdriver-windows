@@ -3268,6 +3268,16 @@ impl nv_win_core::gpu::pre_gsp::start::PreGspStartOps for KernelPreGspStart<'_> 
         }
     }
 
+    fn log_config(&mut self, config: nv_win_core::gpu::pre_gsp::start::PreGspConfig) {
+        klog::record(
+            b"PreGspCfg",
+            u64::from(config.debug_word),
+            u64::from(config.pmu_hwcfg),
+            u64::from(config.sec2_hwcfg),
+            u64::from(config.nvdec_select),
+        );
+    }
+
     fn log_firmware(&mut self, log: nv_win_core::gpu::pre_gsp::start::PreGspFirmwareLog) {
         let flags = u64::from(log.loaded) | (u64::from(log.parsed) << 8);
         klog::record(

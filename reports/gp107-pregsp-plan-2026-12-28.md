@@ -40,7 +40,7 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
 ## P1/P2 preflight landed 2026-12-28 (branch `feat/gp107-pregsp`)
 
 - `firmware_pack.rs`: `is_gp10x_chip(chip_id)` (`0x132/0x134/0x136/0x137/0x138`), `MissingPascalRole`, `Error::{code,name}`, and `Pack::validate_for_chip(chip_id)`: all 22 GP10x roles for every GP10x chip, plus the 21 GP102 roles for GP102 (`0x132`). Unit test covers a full 43-role container, GP107 without the GP102 pack, GP102 missing `gr_netlist`'s neighbours, a missing GP10x role, and GP100/unknown rejection.
-- `pre_gsp/start.rs`: fail-closed preflight `attempt_start` used by StartDevice. It reads the ten `PreGspStateProbe` registers (shared borrow, zero writes), logs the two `PreGspProbe` lines, stops `NotPosted` when `0x2240c` bit 1 is clear, otherwise calls `load_pascal_firmware` (PASSIVE `load_driver_store_pascal_fw`, `\SystemRoot\System32\drivers\pascal_gp10x.bin`), parses `NVRSFW01`, runs `validate_for_chip`, logs `PreGspFw` (loaded/parsed flags, record count, source-SHA first word, error code/detail), and always stops at `HardwareBootNotWired` with `STATUS_NOT_SUPPORTED`. `PreGspStop` record = `[chip_id, stage | status<<32, code, detail]` plus a formatted `klog` line. Codes: 1 `HardwareBootNotWired`, 2 `UnsupportedChip`, 3 `NotPosted`, 4 `FirmwareUnavailable`, 5 `FirmwareFormat`, 6 `FirmwareRole`.
+- `pre_gsp/start.rs`: fail-closed preflight `attempt_start` used by StartDevice. It reads the ten `PreGspStateProbe` registers (shared borrow, zero writes), logs the two `PreGspProbe` lines, reads the four Falcon/fuse inputs `0x10ac08`/`0x10a108`/`0x87108`/`0x21644` read-only and logs `PreGspCfg`, stops `NotPosted` when `0x2240c` bit 1 is clear, stops `InputsUnreadable(register)` if one of the first three inputs is all-ones/`0xbadf....`, otherwise calls `load_pascal_firmware` (PASSIVE `load_driver_store_pascal_fw`, `\SystemRoot\System32\drivers\pascal_gp10x.bin`), parses `NVRSFW01`, runs `validate_for_chip`, logs `PreGspFw` (loaded/parsed flags, record count, source-SHA first word, error code/detail), and always stops at `HardwareBootNotWired` with `STATUS_NOT_SUPPORTED`. `PreGspStop` record = `[chip_id, stage | status<<32, code, detail]` plus a formatted `klog` line. Stages: 0 `Card`, 1 `Firmware`, 2 `HardwareBoot`, 3 `Inputs`. Codes: 1 `HardwareBootNotWired`, 2 `UnsupportedChip`, 3 `NotPosted`, 4 `FirmwareUnavailable`, 5 `FirmwareFormat`, 6 `FirmwareRole`, 7 `InputsUnreadable`. Kernel side logs `PreGspCfg` via `KernelPreGspStart::log_config`.
 - `start_gate.rs`: `StartGate::PreGspBoot` and `start_device_gate(family, chip_id)`: GP10x Pascal enters the pre-GSP preflight; GP100 (`0x130`), Maxwell and Volta remain `Unsupported(NoPreGspStartPath)` with the old refusal logs; GSP-era and Blackwell2 paths unchanged. `admit_or_refuse` returns `Ok` for GP10x Pascal.
 - `kernel-wddm/src/dxgk.rs`: after the gate, `ArchFamily::Pascal` calls `attempt_start` through `KernelPreGspStart` (which owns the loaded `FirmwareBuffer` and logs `PreGspProbe`, `PreGspFw`, `PreGspStop` via klog/DbgPrintEx) and returns `NOT_SUPPORTED`, unwound by `finish_start` -> `stop_runtime`. No VBIOS probes, GSP commands, FLR/SBR or writes run on this path.
 - Miniport fixture test `pascal_container_loader_reads_the_staged_driver_store_file` covers the staged path string, successful read, missing file and read failure with pool balance.
@@ -88,6 +88,13 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
   the real container: primary `0x1defe0000`, shadow `0x1def00000` (5 clients), release
   restores `0x1def00000..0x1df0c0000`; 4-client case grants `0x1defe0000`/`0x1def40000`
   with `0xa0000`; alternate NVDEC selection fails before any grant.
+- Stage C upload glue behind fakes (`pre_gsp::pascal_images::tests::staged_container_images_pass_stage_c_pramin_upload_with_mock_memory`):
+  on the real container, `wpr_blob::stage_gp102` (5-client WPR primary/shadow) +
+  `gp106_acr::prepare`/`patch_wpr` + `prepare_loader` + `mmu::gp106_sec2::Mapping::prepare`/`dma_descriptor`
+  + `gp106_upload::upload` through `pramin::Window` into the shared mock framebuffer service.
+  Asserts primary/shadow contain the composed `0xc6000` bytes, HS image and six page
+  tables land at mapping addresses, descriptor `0x20 == 1`, and region release restores the
+  heap. No real registers are touched.
 - Gap: DPU is not in `wpr_blob` (Linux GP107 loads it as a PMU ACR auxiliary client via
   `gp107_wpr::compose_pmu_clients`; needs its own REA-informed port); kernel DMA/IOMMU +
   BAR2/PRAMIN services and WPR bounds reads remain too.
@@ -110,6 +117,13 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
   `wpr_blob::tests::gp102_full_client_image_composes_from_staged_container` and
   `wpr_blob::tests::gp102_staging_reserves_both_regions_and_rolls_back_no_space` passed on
   the real container.
+- Validation after Stage C preflight inputs + upload glue (`[V]`,
+  `target\validate-after-stagec-final.log`): `tools\validate_all.ps1` with LLVM on `PATH`
+  **ALL 6/6 GATES PASSED** (fmt, clippy `-D warnings`, workspace + miniport 443 tests +
+  Python gate tests, release `.sys` 645,120 bytes, PE gate `passed: true`, largest stack
+  888 B, 0 SIMD); `gpu::pre_gsp::start` 10 tests (incl. `PreGspCfg` reads,
+  `InputsUnreadable` code 7, optional `0x21644`); `gpu::pre_gsp::pascal_images` 4 tests
+  incl. real-container Stage C PRAMIN upload with mock memory.
 
 ## Work plan
 

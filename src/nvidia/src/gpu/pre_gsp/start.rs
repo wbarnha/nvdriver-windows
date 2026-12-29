@@ -22,7 +22,9 @@
 
 #![forbid(unsafe_code)]
 
-use super::state_probe::{format_probe_line, PreGspStateProbe, ProbeLine, PROBE_LINE_CAP};
+use super::state_probe::{
+    format_probe_line, is_unreadable, PreGspStateProbe, ProbeLine, PROBE_LINE_CAP,
+};
 use crate::gpu::chip_arch::ArchFamily;
 use crate::gpu::firmware_pack::{self, Error as PackError, MissingPascalRole, Pack};
 use crate::gpu::start_gate::{chip_codename, family_name, unsupported_start_status};
@@ -40,6 +42,8 @@ pub enum PreGspStage {
     Firmware = 1,
     /// WPR/ACR/PMU/FECS hardware boot (not wired in this build).
     HardwareBoot = 2,
+    /// Read-only Falcon/fuse configuration registers (`PreGspCfg`).
+    Inputs = 3,
 }
 
 /// Why the pre-GSP StartDevice path stopped before publishing a WDDM adapter.
@@ -57,6 +61,8 @@ pub enum PreGspStop {
     FirmwareFormat(PackError),
     /// The container parsed but is missing a role the chip requires.
     FirmwareRole(MissingPascalRole),
+    /// A critical Falcon/fuse register answered all-ones or `0xbadfXXXX`.
+    InputsUnreadable(u32),
 }
 
 impl PreGspStop {
@@ -69,6 +75,7 @@ impl PreGspStop {
             Self::FirmwareUnavailable(_) => 4,
             Self::FirmwareFormat(_) => 5,
             Self::FirmwareRole(_) => 6,
+            Self::InputsUnreadable(_) => 7,
         }
     }
 
@@ -77,21 +84,72 @@ impl PreGspStop {
         match self {
             Self::HardwareBootNotWired => PreGspStage::HardwareBoot,
             Self::UnsupportedChip(_) | Self::NotPosted => PreGspStage::Card,
+            Self::InputsUnreadable(_) => PreGspStage::Inputs,
             Self::FirmwareUnavailable(_) | Self::FirmwareFormat(_) | Self::FirmwareRole(_) => {
                 PreGspStage::Firmware
             }
         }
     }
 
-    /// Stage-specific detail word (chip ID, NTSTATUS, parse error or role code).
+    /// Stage-specific detail word (chip ID, register, NTSTATUS, parse error or role code).
     pub const fn detail(self) -> u32 {
         match self {
             Self::HardwareBootNotWired | Self::NotPosted => 0,
             Self::UnsupportedChip(chip_id) => chip_id,
+            Self::InputsUnreadable(register) => register,
             Self::FirmwareUnavailable(status) => status.raw() as u32,
             Self::FirmwareFormat(error) => error.code(),
             Self::FirmwareRole(role) => role.code(),
         }
+    }
+}
+
+/// `NV_PFUSE`/debug word read by the HS ACR selection (register `0x10ac08`).
+pub const REG_FUSE_10AC08: u32 = 0x0010_ac08;
+/// PMU Falcon IMEM/DMEM configuration word (`0x10a108`).
+pub const REG_PMU_HWCFG_10A108: u32 = 0x0010_a108;
+/// SEC2 Falcon IMEM/DMEM configuration word (`0x87108`).
+pub const REG_SEC2_HWCFG_87108: u32 = 0x0008_7108;
+/// NVDEC record-selection word (`0x21644`, bit 0 selects the registered NVDEC pack).
+pub const REG_NVDEC_SELECT_21644: u32 = 0x0002_1644;
+/// Every configuration register [`PreGspConfig::read`] touches, in read order.
+pub const CONFIG_REGISTERS: [u32; 4] = [
+    REG_FUSE_10AC08,
+    REG_PMU_HWCFG_10A108,
+    REG_SEC2_HWCFG_87108,
+    REG_NVDEC_SELECT_21644,
+];
+
+/// Read-only inputs for the future hardware boot stages (`PreGspCfg` klog record).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PreGspConfig {
+    pub debug_word: u32,
+    pub pmu_hwcfg: u32,
+    pub sec2_hwcfg: u32,
+    pub nvdec_select: u32,
+}
+
+impl PreGspConfig {
+    /// Reads [`CONFIG_REGISTERS`] through a shared borrow (no writes, no waits).
+    pub fn read(io: &impl MmioAccess) -> Self {
+        Self {
+            debug_word: io.read32(REG_FUSE_10AC08),
+            pmu_hwcfg: io.read32(REG_PMU_HWCFG_10A108),
+            sec2_hwcfg: io.read32(REG_SEC2_HWCFG_87108),
+            nvdec_select: io.read32(REG_NVDEC_SELECT_21644),
+        }
+    }
+
+    /// First critical register that did not answer, if any. `nvdec_select` is
+    /// not critical because the 4-client image is valid without NVDEC.
+    pub fn first_unreadable(&self) -> Option<u32> {
+        [
+            (REG_FUSE_10AC08, self.debug_word),
+            (REG_PMU_HWCFG_10A108, self.pmu_hwcfg),
+            (REG_SEC2_HWCFG_87108, self.sec2_hwcfg),
+        ]
+        .into_iter()
+        .find_map(|(register, value)| is_unreadable(value).then_some(register))
     }
 }
 
@@ -129,6 +187,8 @@ pub trait PreGspStartOps {
     fn load_pascal_firmware(&mut self) -> Result<&[u8], NtStatus>;
     /// Emit one read-only pre-GSP state probe line (`PreGspProbe`).
     fn log_pre_gsp_probe(&mut self, line: &[u8]);
+    /// Emit the read-only Falcon/fuse configuration record (`PreGspCfg`).
+    fn log_config(&mut self, config: PreGspConfig);
     /// Emit the firmware result record (`PreGspFw`).
     fn log_firmware(&mut self, log: PreGspFirmwareLog);
     /// Emit the stop record and its formatted line (`PreGspStop`).
@@ -155,6 +215,8 @@ pub fn attempt_start(identity: &ProbedIdentity, ops: &mut impl PreGspStartOps) -
             ops.log_pre_gsp_probe(&line[..n]);
         }
     }
+    let config = PreGspConfig::read(ops.bar0());
+    ops.log_config(config);
 
     let chip_id = identity.boot_id.chip_id;
     let stop =
@@ -162,6 +224,8 @@ pub fn attempt_start(identity: &ProbedIdentity, ops: &mut impl PreGspStartOps) -
             PreGspStop::UnsupportedChip(chip_id)
         } else if probe.posted() != Some(true) {
             PreGspStop::NotPosted
+        } else if let Some(register) = config.first_unreadable() {
+            PreGspStop::InputsUnreadable(register)
         } else {
             let mut firmware = PreGspFirmwareLog::default();
             let outcome = evaluate_firmware(ops, &mut firmware, chip_id);
@@ -274,6 +338,7 @@ pub fn format_stop_line(
     w.push(match stop.stage() {
         PreGspStage::Card => b"card",
         PreGspStage::Firmware => b"firmware",
+        PreGspStage::Inputs => b"inputs",
         PreGspStage::HardwareBoot => b"hardware boot",
     });
     w.push(b": ");
@@ -281,6 +346,11 @@ pub fn format_stop_line(
         PreGspStop::HardwareBootNotWired => w.push(b"live pre-GSP boot is not wired"),
         PreGspStop::UnsupportedChip(_) => w.push(b"chip is not covered by the GP10x container"),
         PreGspStop::NotPosted => w.push(b"VBIOS devinit not completed"),
+        PreGspStop::InputsUnreadable(register) => {
+            w.push(b"config register ");
+            w.push_hex(register);
+            w.push(b" unreadable");
+        }
         PreGspStop::FirmwareUnavailable(status) => {
             w.push(b"firmware load failed (status ");
             w.push_hex(status.raw() as u32);
@@ -357,15 +427,22 @@ mod tests {
 
     struct FakeBar0 {
         values: [u32; 10],
+        config: [u32; 4],
         nwrites: usize,
     }
 
     impl MmioAccess for FakeBar0 {
         fn read32(&self, offset: u32) -> u32 {
-            let idx = crate::gpu::pre_gsp::state_probe::PROBE_REGISTERS
+            if let Some(i) = crate::gpu::pre_gsp::state_probe::PROBE_REGISTERS
                 .iter()
-                .position(|&r| r == offset);
-            idx.map(|i| self.values[i]).unwrap_or(0)
+                .position(|&r| r == offset)
+            {
+                return self.values[i];
+            }
+            if let Some(i) = CONFIG_REGISTERS.iter().position(|&r| r == offset) {
+                return self.config[i];
+            }
+            0
         }
         fn write32(&mut self, _offset: u32, _value: u32) {
             self.nwrites += 1;
@@ -386,11 +463,15 @@ mod tests {
         0x0000_0000,
         0x0000_0000,
     ];
+    // Plausible readable configuration words: debug fuse bit 20 set, the traced
+    // WPR hwcfg pair, registered NVDEC select. Order matches CONFIG_REGISTERS.
+    const GP107M_CONFIG: [u32; 4] = [0x0010_0000, 0x400e_0100, 0x2042_0100, 1];
 
     struct Ops {
         bar0: FakeBar0,
         firmware: Result<Vec<u8>, NtStatus>,
         probe_lines: Vec<Vec<u8>>,
+        config_logs: Vec<PreGspConfig>,
         firmware_logs: Vec<PreGspFirmwareLog>,
         stop: Option<(PreGspStop, NtStatus, Vec<u8>)>,
     }
@@ -398,9 +479,14 @@ mod tests {
     impl Ops {
         fn new(values: [u32; 10], firmware: Result<Vec<u8>, NtStatus>) -> Self {
             Self {
-                bar0: FakeBar0 { values, nwrites: 0 },
+                bar0: FakeBar0 {
+                    values,
+                    config: GP107M_CONFIG,
+                    nwrites: 0,
+                },
                 firmware,
                 probe_lines: Vec::new(),
+                config_logs: Vec::new(),
                 firmware_logs: Vec::new(),
                 stop: None,
             }
@@ -420,6 +506,9 @@ mod tests {
         }
         fn log_pre_gsp_probe(&mut self, line: &[u8]) {
             self.probe_lines.push(line.to_vec());
+        }
+        fn log_config(&mut self, config: PreGspConfig) {
+            self.config_logs.push(config);
         }
         fn log_firmware(&mut self, log: PreGspFirmwareLog) {
             self.firmware_logs.push(log);
@@ -447,6 +536,15 @@ mod tests {
         assert_eq!(ops.probe_lines.len(), 2);
         assert!(ops.probe_lines[0].starts_with(b"card: boot0=0x137000a1 post=0x00000000 posted=no"));
         assert!(ops.probe_lines[1].ends_with(b"(read-only, no index writes)"));
+        assert_eq!(
+            ops.config_logs,
+            [PreGspConfig {
+                debug_word: 0x0010_0000,
+                pmu_hwcfg: 0x400e_0100,
+                sec2_hwcfg: 0x2042_0100,
+                nvdec_select: 1,
+            }]
+        );
         assert!(ops.firmware_logs.is_empty());
         let (stop, status, line) = ops.stop.unwrap();
         assert_eq!(stop, PreGspStop::NotPosted);
@@ -556,6 +654,74 @@ mod tests {
             b"Pascal GP107 (chip_id 0x137) pre-GSP stopped at hardware boot: live pre-GSP boot is not wired; failing StartDevice"
         );
         adapter.stop();
+    }
+
+    #[test]
+    fn unreadable_config_register_stops_at_inputs_before_firmware() {
+        let mut adapter = GpuAdapter::new_added();
+        let id = identity(&mut adapter);
+        let mut ops = Ops::new(POSTED_GP107M, Ok(synthetic_pascal()));
+        ops.bar0.config[1] = u32::MAX;
+        assert_eq!(attempt_start(&id, &mut ops), NtStatus::NOT_SUPPORTED);
+        assert_eq!(ops.bar0.nwrites, 0);
+        assert_eq!(ops.probe_lines.len(), 2);
+        assert_eq!(ops.config_logs.len(), 1);
+        assert_eq!(ops.config_logs[0].pmu_hwcfg, u32::MAX);
+        assert!(ops.firmware_logs.is_empty());
+        let (stop, status, line) = ops.stop.unwrap();
+        assert_eq!(stop, PreGspStop::InputsUnreadable(REG_PMU_HWCFG_10A108));
+        assert_eq!(status, NtStatus::NOT_SUPPORTED);
+        assert_eq!(stop.stage(), PreGspStage::Inputs);
+        assert_eq!(PreGspStage::Inputs as u32, 3);
+        assert_eq!(stop.code(), 7);
+        assert_eq!(stop.detail(), REG_PMU_HWCFG_10A108);
+        assert_eq!(
+            line,
+            b"Pascal GP107 (chip_id 0x137) pre-GSP stopped at inputs: config register 0x10a108 unreadable; failing StartDevice"
+        );
+        adapter.stop();
+    }
+
+    #[test]
+    fn unreadable_badf_sec2_hwcfg_stops_and_nvdec_select_is_optional() {
+        let mut adapter = GpuAdapter::new_added();
+        let id = identity(&mut adapter);
+        let mut ops = Ops::new(POSTED_GP107M, Err(NO_SUCH_FILE));
+        ops.bar0.config[2] = 0xbadf_0200;
+        assert_eq!(attempt_start(&id, &mut ops), NtStatus::NOT_SUPPORTED);
+        let (stop, _, _) = ops.stop.unwrap();
+        assert_eq!(stop, PreGspStop::InputsUnreadable(REG_SEC2_HWCFG_87108));
+        adapter.stop();
+
+        // 0x21644 all-ones is non-critical: the four-client image is still valid.
+        let mut adapter = GpuAdapter::new_added();
+        let id = identity(&mut adapter);
+        let mut ops = Ops::new(POSTED_GP107M, Ok(synthetic_pascal()));
+        ops.bar0.config[3] = u32::MAX;
+        assert_eq!(attempt_start(&id, &mut ops), NtStatus::NOT_SUPPORTED);
+        let (stop, _, line) = ops.stop.unwrap();
+        assert_eq!(stop, PreGspStop::HardwareBootNotWired);
+        assert!(line.starts_with(b"Pascal GP107 (chip_id 0x137) pre-GSP stopped at hardware boot"));
+        adapter.stop();
+    }
+
+    #[test]
+    fn config_first_unreadable_ignores_optional_nvdec_select() {
+        let readable = PreGspConfig {
+            debug_word: 0,
+            pmu_hwcfg: 0x400e_0100,
+            sec2_hwcfg: 0x2042_0100,
+            nvdec_select: u32::MAX,
+        };
+        assert_eq!(readable.first_unreadable(), None);
+        assert_eq!(
+            PreGspConfig {
+                debug_word: u32::MAX,
+                ..readable
+            }
+            .first_unreadable(),
+            Some(REG_FUSE_10AC08)
+        );
     }
 
     #[test]

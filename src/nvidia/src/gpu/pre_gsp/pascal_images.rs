@@ -442,4 +442,159 @@ mod tests {
             );
         }
     }
+
+    /// Full Stage C host flow on the real container behind fakes: stage the
+    /// five-client WPR regions, prepare/patch the ACR HS image and SEC2 loader,
+    /// build the SEC2 address space and PRAMIN-upload every byte into mock
+    /// framebuffer memory, then verify visibility and region release.
+    /// Skipped unless `NV_WIN_PASCAL_FIRMWARE` names the staged container.
+    #[test]
+    fn staged_container_images_pass_stage_c_pramin_upload_with_mock_memory() {
+        use crate::gpu::gp106_sec2_boot;
+        use crate::gpu::gp106_upload;
+        use crate::gpu::wpr_blob::{self, Firmware as WprFirmware, Inputs as WprInputs};
+        use crate::mmu::gp106_sec2::{Mapping, PAGES, STORAGE_BYTES};
+        use crate::mmu::pramin::Window;
+
+        let Some(path) = std::env::var_os("NV_WIN_PASCAL_FIRMWARE") else {
+            std::eprintln!("NV_WIN_PASCAL_FIRMWARE unset; skipping");
+            return;
+        };
+        let bytes = std::fs::read(path).unwrap();
+        let pack = Pack::parse(&bytes).unwrap();
+        let sizes = sizes(&pack).unwrap();
+        let mut workspace = Box::new(Workspace::new());
+        let (pmu_hwcfg, sec2_hwcfg) = (0x400e_0100u32, 0x2042_0100u32);
+        let primary = 0x0001_defe_0000u64;
+        let region_bytes = 0xe0000u64;
+        let wpr_inputs = WprInputs {
+            region_base: 0,
+            pmu_debug_word: 0,
+            nvdec_select_word: Some(1),
+            pmu_hwcfg,
+            sec2_hwcfg,
+        };
+        let scratch_size = WprFirmware::Gp102
+            .scratch_bytes(&pack, wpr_inputs.nvdec_select_word)
+            .unwrap();
+        let mut scratch = vec![0xa5u8; scratch_size + 64];
+        let mut wpr_image = vec![0xa5u8; 0x40_0000];
+        let mut composed = Composed::EMPTY;
+        let mut heap = crate::mmu::placement::InternalHeap::<4>::new(
+            primary - region_bytes,
+            primary + region_bytes,
+        )
+        .unwrap();
+        let mut regions = wpr_blob::stage_gp102(
+            &mut heap,
+            &pack,
+            &wpr_inputs,
+            &mut workspace,
+            &mut scratch,
+            &mut wpr_image,
+            &mut composed,
+        )
+        .unwrap();
+        assert_eq!(regions.primary_address(), primary);
+        assert_eq!(regions.shadow_address(), primary - region_bytes);
+        assert_eq!(u64::from(regions.allocation_bytes()), region_bytes);
+        assert_eq!(regions.attributes(), [12, 12]);
+        assert_eq!(composed.count, 5);
+        assert_eq!(composed.total_bytes, 0xc6000);
+
+        // ACR HS image patched with the granted WPR placement, and the SEC2 loader.
+        let mut acr = vec![0xa5u8; sizes.acr_bytes + 64];
+        let mut loader_buf = vec![0xa5u8; sizes.loader_bytes + 64];
+        let mut io = FuseWord { word: 0, reads: 0 };
+        let region = WprRegion {
+            primary: regions.primary_address(),
+            shadow: regions.shadow_address(),
+            bytes: regions.allocation_bytes(),
+            attributes: regions.attributes(),
+        };
+        let (acr_layout, acr_len) = {
+            let image =
+                gp106_acr::prepare(&mut io, &pack, &mut workspace, &mut acr[..sizes.acr_bytes])
+                    .unwrap()
+                    .unwrap();
+            gp106_acr::patch_wpr(image.bytes, image.layout, region).unwrap();
+            (image.layout, image.bytes.len())
+        };
+        assert_eq!(io.reads, 2);
+        let (loader_entry, loader_len) = {
+            let loader = gp106_acr::prepare_loader(
+                &pack,
+                &mut workspace,
+                &mut loader_buf[..sizes.loader_bytes],
+                0x400,
+            )
+            .unwrap()
+            .unwrap();
+            let entry = loader.entry;
+            let len = loader.code.len();
+            gp106_sec2_boot::Loader::new(&loader_buf[..len], entry, 0x400).unwrap();
+            (entry, len)
+        };
+
+        // SEC2 address space: six pages + HS image, disjoint from the WPR regions.
+        let page_base = 0x0001_8000_0000u64;
+        let mapping = Mapping::new(
+            [
+                page_base,
+                page_base + 0x1000,
+                page_base + 0x2000,
+                page_base + 0x3000,
+                page_base + 0x4000,
+                page_base + 0x5000,
+            ],
+            page_base + 0x10000,
+            acr_len as u32,
+        )
+        .unwrap();
+        let mut pages = vec![0u8; STORAGE_BYTES];
+        mapping.prepare(&mut pages).unwrap();
+        let descriptor = mapping.dma_descriptor(acr_layout).unwrap();
+        assert_eq!(crate::le::idx::u32(&descriptor, 0x20), 1);
+        assert_eq!(mapping.image(), page_base + 0x10000);
+
+        // PRAMIN-upload the composed images into the shared mock framebuffer service.
+        let mut memory = crate::gpu::gp106_upload::tests::mock::Memory::new();
+        memory.default = 0;
+        let mut window = Window::new();
+        let wpr_slice = &mut wpr_image[..region.bytes as usize];
+        gp106_upload::upload(
+            &mut memory,
+            &mut window,
+            &mapping,
+            region,
+            gp106_upload::Images {
+                hs: &acr[..acr_len],
+                wpr: wpr_slice,
+                logical_bytes: composed.total_bytes,
+                pages: &pages,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            memory.bytes(region.primary, composed.total_bytes as usize),
+            wpr_image[..composed.total_bytes as usize]
+        );
+        assert_eq!(
+            memory.bytes(region.shadow, region.bytes as usize),
+            memory.bytes(region.primary, region.bytes as usize)
+        );
+        assert_eq!(memory.bytes(mapping.image(), acr_len), acr[..acr_len]);
+        for index in 0..PAGES {
+            assert_eq!(
+                memory.bytes(mapping.address(index), 4096),
+                pages[index * 4096..(index + 1) * 4096]
+            );
+        }
+        assert_eq!(loader_len, 512);
+        assert_eq!(loader_entry, 0xfd);
+        regions.release().unwrap();
+        assert!(heap
+            .free_ranges()
+            .contains(&(primary - region_bytes, primary + region_bytes)));
+    }
 }

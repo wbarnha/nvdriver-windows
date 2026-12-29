@@ -826,6 +826,7 @@ pub struct StagedRegions<'heap, const N: usize> {
     heap: &'heap mut placement::InternalHeap<N>,
     primary: placement::Allocation,
     shadow: placement::Allocation,
+    attributes: [u32; 2],
     pending: u8,
 }
 
@@ -839,11 +840,13 @@ impl<'heap, const N: usize> StagedRegions<'heap, N> {
         heap: &'heap mut placement::InternalHeap<N>,
         primary: placement::Allocation,
         shadow: placement::Allocation,
+        attributes: [u32; 2],
     ) -> Self {
         Self {
             heap,
             primary,
             shadow,
+            attributes,
             pending: 2,
         }
     }
@@ -856,6 +859,16 @@ impl<'heap, const N: usize> StagedRegions<'heap, N> {
     /// Address of the shadow image during staging.
     pub fn shadow_address(&self) -> u64 {
         self.shadow.address
+    }
+
+    /// WPR allocation bytes granted for each region.
+    pub fn allocation_bytes(&self) -> u32 {
+        self.primary.bytes as u32
+    }
+
+    /// WPR request permission attributes (`AllocationRequest::attributes`).
+    pub fn attributes(&self) -> [u32; 2] {
+        self.attributes
     }
 
     /// Reborrow the allocating heap for PMU or FIFO allocations during staging.
@@ -900,10 +913,10 @@ fn stage_firmware<'heap, const N: usize>(
     let mut build = Build {
         inputs,
         records: firmware.records(inputs.nvdec_select_word)?,
-        region: |request: AllocationRequest| {
+        region: |allocation: AllocationRequest| {
             let request = placement::Request {
-                size: u64::from(request.allocation_bytes),
-                alignment: u64::from(request.alignment),
+                size: u64::from(allocation.allocation_bytes),
+                alignment: u64::from(allocation.alignment),
                 small_pages: false,
             };
             let primary = heap.allocate(request).map_err(Error::Placement)?;
@@ -914,22 +927,22 @@ fn stage_firmware<'heap, const N: usize>(
                     return Err(Error::Placement(error));
                 }
             };
-            regions = Some((primary, shadow));
+            regions = Some((primary, shadow, allocation.attributes));
             Ok(primary.address)
         },
     };
     if let Err(error) = compose_selected(pack, &mut build, workspace, scratch, output, composed) {
-        if let Some((primary, shadow)) = regions {
+        if let Some((primary, shadow, attributes)) = regions {
             // No other allocator can use the borrowed heap during composition.
             // Reverse the grants to restore its original free ranges.
-            StagedRegions::new(heap, primary, shadow)
+            StagedRegions::new(heap, primary, shadow, attributes)
                 .release()
                 .map_err(Error::Placement)?;
         }
         return Err(error);
     }
-    let (primary, shadow) = regions.ok_or(Error::Clients)?;
-    Ok(StagedRegions::new(heap, primary, shadow))
+    let (primary, shadow, attributes) = regions.ok_or(Error::Clients)?;
+    Ok(StagedRegions::new(heap, primary, shadow, attributes))
 }
 
 /// Reserve both regions from the internal framebuffer heap for the selected
