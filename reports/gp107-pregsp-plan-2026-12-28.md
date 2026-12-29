@@ -310,9 +310,29 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
       `PreGspChan` `[0, channel, instance_fb, h_context]`.
     - Host tests: core `pascal_wddm` channel instance vector (9 total), miniport `pascal_mmu`
       instance/bind tests (3), `stage_f` owner/slot reuse/release, contracts SetRoot bind +
-      DestroyContext release. Still open: RAMFC/GPFIFO/USERD programming + channel enable,
-      per-PDB targeted invalidation, 2 MiB pages, WPR/display exclusion, engine/FIFO/GR,
-      interrupts, BAR1 host aperture, UUID; host-mocked only.
+      DestroyContext release. Still open: per-PDB targeted invalidation, 2 MiB pages,
+      WPR/display exclusion, engine/FIFO/GR, interrupts, BAR1 host aperture, UUID;
+      host-mocked only.
+  - Eighth follow-up (RAMFC/GPFIFO/USERD setup + CCSR enable/disable, `[V]` host tests):
+    - `src/nvidia/src/fifo/pascal_channel.rs`: Pascal RAMFC encoder/validator (USERD pointer
+      `0x08`/`0x0c`, signature `0x10`, acquire `0x30`, GPFIFO base/entries `0x48`/`0x4c`,
+      PB header `0x84`, subdevice `0x94`, HCE privileged `0xe4`, channel id `0xe8`, config
+      `0xf4`, timeslices `0xf8`/`0xfc`), 512-entry GPFIFO ring (4 KiB) and 4 KiB USERD page
+      layout. `encode_ramfc` fills the zeroed 512-byte image.
+    - `RootSlot` now owns four 4 KiB pages from the persistent owner: shim, instance, GPFIFO
+      ring and USERD; slot allocation/release handles all four atomically (rolls back earlier
+      pages on allocation failure and merges all four back on release).
+    - `pascal_mmu::write_channel` zeroes instance/GPFIFO/USERD pages via PRAMIN, writes RAMFC
+      and PDB; `enable_channel` reads CCSR status, writes `ccsr_enable_mmio`, polls the enabled
+      bit with a bounded loop; `disable_channel` writes `ccsr_disable_mmio`.
+      `SetRootPageTable` enables the channel after bind and unbinds on enable failure;
+      `DestroyContext` disables then unbinds before releasing the slot.
+    - Host tests: core `pascal_channel` 2; miniport `pascal_mmu` +2 (channel RAMFC/GPFIFO/USERD
+      upload; CCSR enable/disable/timeout); `stage_f` four-page slot/release; contracts
+      SetRoot/DestroyContext RAMFC, GPFIFO/USERD zeroing and CCSR status assertions.
+    - Live caveat: GPFIFO ring is provisioned in driver VRAM and its RAMFC GPFIFO base is
+      not yet mapped into a per-context GPU VA space; no submission/doorbell path exists and
+      RAMFC/USERD/CCSR sequences are host-mocked only. Keep `Trial\PreGspPublish` disabled.
 - Gap: the six-client PMU ACR shadow, SEC2 runner/PMU start and VRAM owner are staged/wired
   offline, but live hardware readiness still needs exclusive framebuffer ownership/display
   reservation policy, kernel DMA/IOMMU + BAR2/PRAMIN ownership, and hardware verification of

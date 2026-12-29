@@ -6398,15 +6398,18 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
                 return;
             }
         };
+        let pages = crate::pascal_mmu::ChannelPages {
+            shim_fb: slot.shim_fb,
+            instance_fb: slot.instance_fb,
+            gpfifo_fb: slot.gpfifo_fb,
+            userd_fb: slot.userd_fb,
+            channel_id: slot.channel,
+            gpfifo_entries: slot.gpfifo_entries,
+            privileged: system,
+        };
         let written =
             crate::pascal_mmu::write_root_shim(&mut ctx.bar0_map, slot.shim_fb, arg.segment_offset)
-                .and_then(|()| {
-                    crate::pascal_mmu::write_instance_block(
-                        &mut ctx.bar0_map,
-                        slot.instance_fb,
-                        slot.shim_fb,
-                    )
-                });
+                .and_then(|()| crate::pascal_mmu::write_channel(&mut ctx.bar0_map, &pages));
         if let Err(error) = written {
             klog::record(
                 b"PreGspRoot",
@@ -6419,9 +6422,11 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
         }
         {
             let mut bar0 = unsafe { crate::pci::RawBar0::of(&raw const ctx.bar0_map) };
-            if let Err(error) =
+            let started =
                 crate::pascal_mmu::bind_channel(&mut bar0, slot.channel, slot.instance_fb)
-            {
+                    .and_then(|()| crate::pascal_mmu::enable_channel(&mut bar0, slot.channel));
+            if let Err(error) = started {
+                let _ = crate::pascal_mmu::unbind_channel(&mut bar0, slot.channel);
                 klog::record(
                     b"PreGspChan",
                     u64::MAX,
@@ -7271,6 +7276,19 @@ unsafe extern "system" fn dxgk_ddi_destroy_context(h_context: Pvoid) -> NtStatus
             if let Some(slot) = ctx.pre_gsp.root_for_handle(w.handle) {
                 if slot.bound {
                     let mut bar0 = unsafe { crate::pci::RawBar0::of(&raw const ctx.bar0_map) };
+                    if slot.enabled {
+                        if let Err(error) =
+                            crate::pascal_mmu::disable_channel(&mut bar0, slot.channel)
+                        {
+                            klog::record(
+                                b"PreGspChan",
+                                u64::MAX,
+                                u64::from(error.code()),
+                                u64::from(error.detail()),
+                                u64::from(w.handle),
+                            );
+                        }
+                    }
                     if let Err(error) = crate::pascal_mmu::unbind_channel(&mut bar0, slot.channel) {
                         klog::record(
                             b"PreGspChan",

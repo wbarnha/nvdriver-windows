@@ -503,26 +503,33 @@ shim page, writes the 32-byte shim through PRAMIN (`Window::write`, selector res
 records the root; failures log `PreGspRoot` and never fabricate a successful binding.
 `pre_gsp_publish` logs `PreGspVram` `[system_shim, local_bytes, fb_bytes, owner_bytes]`.
 
-**Stage F Pascal channel PDB binding + root-slot release (`[V]` host tests):** each context
-slot now owns two 4 KiB pages from the persistent driver VRAM window: the PDE3 root-shim page
-and a Pascal instance-block page; the slot index is the CCSR channel id (slot 0 preallocated
-for the null-handle system root). `SetRootPageTable` writes the shim, zeroes the instance page
-and writes its PDB/VA-limit words at `0x200`/`0x204`/`0x208` (Pascal v2 `VER2`/64K/Video
-aperture pointing at the VRAM shim, 47-bit VA limit), then binds the channel through CCSR
-(`fifo::ccsr_bind_mmio`, `0x800000 + chid * 8`) and logs `PreGspChan` `[1, channel,
-instance_fb, h_context]`; failures log `PreGspRoot`/`PreGspChan` and leave no bound channel.
-`DxgkDdiDestroyContext` for a published pre-GSP adapter unbinds the context's CCSR channel
-(`ccsr_unbind_mmio`) and releases its instance and shim pages back to the persistent owner
-(reusable slot/channel, free ranges restored), logging `PreGspChan` `[0, channel,
-instance_fb, h_context]`. `gp106_bootstrap::Heap::release_range`/`FbOwner::release_range` allow
-range release without long-lived tokens. Host tests cover Pascal channel instance PDB words,
-PRAMIN instance upload, CCSR bind/unbind registers, per-context slot reuse and DestroyContext
-release. Still open for live Stage F: RAMFC/GPFIFO/USERD channel programming and enable,
-per-PDB targeted TLB invalidation, 2 MiB Pascal big pages, WPR/display ranges excluded from
-the Windows segment, engine/FIFO/GR discovery and hardware interrupts, a Pascal BAR1
-host-aperture table owner, and a non-zero GPU UUID; `Trial\PreGspPublish` is host-tested only
-and must not be enabled on the dock until the hardware test plan's prerequisite stages are
-reviewed.
+**Stage F Pascal channel PDB binding, RAMFC/GPFIFO/USERD + root-slot release (`[V]` host
+tests):** each context slot now owns four 4 KiB pages from the persistent driver VRAM window:
+the PDE3 root-shim page, a Pascal instance-block page, a 512-entry GPFIFO ring page and a
+USERD page; the slot index is the CCSR channel id (slot 0 preallocated for the null-handle
+system root). `nv_win_core::fifo::pascal_channel` encodes the RAMFC words (`0x08`/`0x0c`
+USERD pointer, `0x10` signature `0xface`, `0x30` acquire, `0x48`/`0x4c` GPFIFO base/entries,
+`0x84` pb header, `0x94` subdevice mask, `0xe4` privileged HCE bit, `0xe8` channel id,
+`0xf8`/`0xfc` timeslices) and validates channel/GPFIFO/USERD fields.
+`SetRootPageTable` for pre-GSP writes the shim, zeroes instance/GPFIFO/USERD pages through
+PRAMIN and writes RAMFC + PDB/VA-limit words at `0x200`/`0x204`/`0x208` (Pascal v2
+`VER2`/64K/Video aperture pointing at the VRAM shim, 47-bit VA limit), binds CCSR
+(`fifo::ccsr_bind_mmio`, `0x800000 + chid * 8`), enables CCSR (`ccsr_enable_mmio`, polling
+the enabled bit with a bounded loop), records the root and logs `PreGspChan` `[1, channel,
+instance_fb, h_context]`; failures log `PreGspRoot`/`PreGspChan`, unbind on enable failure and
+leave no bound channel. `DxgkDdiDestroyContext` for a published pre-GSP adapter disables the
+CCSR channel (`ccsr_disable_mmio`), unbinds it (`ccsr_unbind_mmio`), releases all four pages
+back to the persistent owner (reusable slot/channel, free ranges restored) and logs
+`PreGspChan` `[0, channel, instance_fb, h_context]`.
+`gp106_bootstrap::Heap::release_range`/`FbOwner::release_range` allow range release without
+long-lived tokens. Host tests cover Pascal channel RAMFC/GPFIFO/USERD layout, PRAMIN channel
+upload, CCSR bind/enable/disable/unbind registers, per-context slot reuse and DestroyContext
+release. Still open for live Stage F: mapping the driver GPFIFO/userd pages into each
+context's GPU VA space and real RAMFC submission semantics, per-PDB targeted TLB invalidation,
+2 MiB Pascal big pages, WPR/display ranges excluded from the Windows segment, engine/FIFO/GR
+discovery and hardware interrupts, a Pascal BAR1 host-aperture table owner, and a non-zero GPU
+UUID; `Trial\PreGspPublish` is host-tested only and must not be enabled on the dock until the
+hardware test plan's prerequisite stages are reviewed.
 
 ## 4. Stage gates and logging
 

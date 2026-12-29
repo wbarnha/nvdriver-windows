@@ -1026,6 +1026,9 @@ fn pre_gsp_set_root_page_table_binds_channel_instances_and_destroy_releases_them
         let system_shim = system.shim_fb;
         let system_instance = system.instance_fb;
         assert_eq!(system.channel, 0);
+        // Simulate the CCSR status word already reporting enabled so the
+        // enable write keeps bit 0 set (host mock has no hardware state machine).
+        MmioAccess::write32(&mut ctx.bar0_map, 0x0080_0004, 0x1100_0001);
 
         let mut root: DxgkArgSetRootPageTable = unsafe { core::mem::zeroed() };
         root.segment_offset = 0x1234_5000;
@@ -1036,12 +1039,30 @@ fn pre_gsp_set_root_page_table_binds_channel_instances_and_destroy_releases_them
         assert_eq!(slot.entries, 512);
         assert_eq!(slot.shim_fb, system_shim);
         assert_eq!(slot.instance_fb, system_instance);
-        assert!(slot.bound);
+        assert!(slot.bound && slot.enabled);
         let pramin_shim = 0x0070_0000 + (system_shim & 0xffff) as u32;
         assert_eq!(MmioAccess::read32(&ctx.bar0_map, pramin_shim), 0x0123_4504);
         assert_eq!(MmioAccess::read32(&ctx.bar0_map, pramin_shim + 4), 0);
         let pramin_inst = 0x0070_0000 + (system_instance & 0xffff) as u32;
         assert_eq!(MmioAccess::read32(&ctx.bar0_map, pramin_inst), 0);
+        assert_eq!(
+            MmioAccess::read32(&ctx.bar0_map, pramin_inst + 0x08),
+            slot.userd_fb as u32
+        );
+        assert_eq!(
+            MmioAccess::read32(&ctx.bar0_map, pramin_inst + 0x10),
+            0xface
+        );
+        assert_eq!(
+            MmioAccess::read32(&ctx.bar0_map, pramin_inst + 0x48),
+            slot.gpfifo_fb as u32
+        );
+        assert_eq!(
+            MmioAccess::read32(&ctx.bar0_map, pramin_inst + 0x4c),
+            0x0009_0000
+        );
+        assert_eq!(MmioAccess::read32(&ctx.bar0_map, pramin_inst + 0xe4), 0x20);
+        assert_eq!(MmioAccess::read32(&ctx.bar0_map, pramin_inst + 0xe8), 0);
         assert_eq!(
             MmioAccess::read32(&ctx.bar0_map, pramin_inst + 0x200),
             (system_shim as u32 & 0xffff_f000) | 0xC30
@@ -1055,10 +1076,17 @@ fn pre_gsp_set_root_page_table_binds_channel_instances_and_destroy_releases_them
             MmioAccess::read32(&ctx.bar0_map, pramin_inst + 0x20c),
             0x7fff
         );
+        let pramin_gpfifo = 0x0070_0000 + (slot.gpfifo_fb & 0xffff) as u32;
+        let pramin_userd = 0x0070_0000 + (slot.userd_fb & 0xffff) as u32;
+        assert_eq!(MmioAccess::read32(&ctx.bar0_map, pramin_gpfifo), 0);
+        assert_eq!(MmioAccess::read32(&ctx.bar0_map, pramin_gpfifo + 0x1fc), 0);
+        assert_eq!(MmioAccess::read32(&ctx.bar0_map, pramin_userd), 0);
+        assert_eq!(MmioAccess::read32(&ctx.bar0_map, pramin_userd + 0x1fc), 0);
         assert_eq!(
             MmioAccess::read32(&ctx.bar0_map, 0x0080_0000),
             (((system_instance >> 12) as u32) & 0x0fff_ffff) | 0x8000_0000
         );
+        assert_eq!(MmioAccess::read32(&ctx.bar0_map, 0x0080_0004), 0x1100_0401);
         let before_process = ctx.pre_gsp.owner_free_ranges().to_vec();
 
         let raw = unsafe {
@@ -1073,13 +1101,14 @@ fn pre_gsp_set_root_page_table_binds_channel_instances_and_destroy_releases_them
         let mut process = context(ctx);
         process.handle = 0x55;
         unsafe { raw.write(process) };
+        MmioAccess::write32(&mut ctx.bar0_map, 0x0080_000c, 0x1100_0001);
         let mut root: DxgkArgSetRootPageTable = unsafe { core::mem::zeroed() };
         root.h_context = raw.cast();
         root.segment_offset = 0x2222_2000;
         root.num_entries = 512;
         unsafe { dxgk_ddi_set_root_page_table(from_mut(ctx).cast(), &root) };
         let process_slot = ctx.pre_gsp.root_for_handle(0x55).unwrap();
-        assert!(!process_slot.system && process_slot.bound);
+        assert!(!process_slot.system && process_slot.bound && process_slot.enabled);
         assert_eq!(process_slot.channel, 1);
         assert_eq!(process_slot.root_pa, 0x2222_2000);
         assert_eq!(process_slot.entries, 512);
@@ -1089,6 +1118,16 @@ fn pre_gsp_set_root_page_table_binds_channel_instances_and_destroy_releases_them
         assert_eq!(MmioAccess::read32(&ctx.bar0_map, pramin_shim), 0x0222_2204);
         let pramin_inst = 0x0070_0000 + (process_slot.instance_fb & 0xffff) as u32;
         assert_eq!(
+            MmioAccess::read32(&ctx.bar0_map, pramin_inst + 0x08),
+            process_slot.userd_fb as u32
+        );
+        assert_eq!(
+            MmioAccess::read32(&ctx.bar0_map, pramin_inst + 0x48),
+            process_slot.gpfifo_fb as u32
+        );
+        assert_eq!(MmioAccess::read32(&ctx.bar0_map, pramin_inst + 0xe4), 0);
+        assert_eq!(MmioAccess::read32(&ctx.bar0_map, pramin_inst + 0xe8), 1);
+        assert_eq!(
             MmioAccess::read32(&ctx.bar0_map, pramin_inst + 0x200),
             (process_slot.shim_fb as u32 & 0xffff_f000) | 0xC30
         );
@@ -1096,6 +1135,7 @@ fn pre_gsp_set_root_page_table_binds_channel_instances_and_destroy_releases_them
             MmioAccess::read32(&ctx.bar0_map, 0x0080_0008),
             (((process_slot.instance_fb >> 12) as u32) & 0x0fff_ffff) | 0x8000_0000
         );
+        assert_eq!(MmioAccess::read32(&ctx.bar0_map, 0x0080_000c), 0x1100_0401);
 
         // Misaligned or oversized WDDM roots are refused without a new shim.
         let before = ctx.pre_gsp.roots().len();
@@ -1113,6 +1153,7 @@ fn pre_gsp_set_root_page_table_binds_channel_instances_and_destroy_releases_them
         assert!(ctx.pre_gsp.root_for_handle(0x55).is_none());
         assert_eq!(ctx.pre_gsp.roots().len(), 1);
         assert_eq!(MmioAccess::read32(&ctx.bar0_map, 0x0080_0008), 0);
+        assert_eq!(MmioAccess::read32(&ctx.bar0_map, 0x0080_000c), 0x1100_0c01);
         assert_eq!(ctx.pre_gsp.owner_free_ranges(), &before_process[..]);
         unsafe { ctx.bar0_map.unmap() };
     });

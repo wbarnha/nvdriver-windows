@@ -13,6 +13,7 @@
 
 use crate::fb::{FbAllocation, FbError, FbOwner};
 use crate::pci::MappedBar0;
+use nv_win_core::fifo::pascal_channel::{GPFIFO_BYTES, GPFIFO_ENTRIES, USERD_PAGE_BYTES};
 use nv_win_core::gpu::pre_gsp::state_probe::PreGspStateProbe;
 use nv_win_core::gpu::pre_gsp::wddm_plan::{self, PublicationPlan};
 use nv_win_core::mmu::pascal_wddm::{INSTANCE_BYTES, ROOT_SHIM_BYTES};
@@ -72,12 +73,16 @@ pub(crate) struct RootSlot {
     pub used: bool,
     pub system: bool,
     pub bound: bool,
+    pub enabled: bool,
     pub channel: u16,
     pub handle: u32,
     pub entries: u32,
+    pub gpfifo_entries: u32,
     pub root_pa: u64,
     pub shim_fb: u64,
     pub instance_fb: u64,
+    pub gpfifo_fb: u64,
+    pub userd_fb: u64,
 }
 
 impl RootSlot {
@@ -85,12 +90,16 @@ impl RootSlot {
         used: false,
         system: false,
         bound: false,
+        enabled: false,
         channel: 0,
         handle: 0,
         entries: 0,
+        gpfifo_entries: 0,
         root_pa: 0,
         shim_fb: 0,
         instance_fb: 0,
+        gpfifo_fb: 0,
+        userd_fb: 0,
     };
 }
 
@@ -203,17 +212,21 @@ impl PreGspRuntime {
         self.owner = owner;
         self.root_count = 0;
         match self.allocate_channel_pages() {
-            Ok((shim_fb, instance_fb)) => {
+            Ok((shim_fb, instance_fb, gpfifo_fb, userd_fb)) => {
                 self.roots[0] = RootSlot {
                     used: true,
                     system: true,
                     bound: false,
+                    enabled: false,
                     channel: 0,
                     handle: 0,
                     entries: 0,
+                    gpfifo_entries: GPFIFO_ENTRIES,
                     root_pa: 0,
                     shim_fb,
                     instance_fb,
+                    gpfifo_fb,
+                    userd_fb,
                 };
                 self.root_count = 1;
                 Ok(())
@@ -278,17 +291,26 @@ impl PreGspRuntime {
         self.owner.release(lease).map_err(StageFError::Fb)
     }
 
-    fn allocate_channel_pages(&mut self) -> Result<(u64, u64), StageFError> {
-        let shim_fb = self
-            .allocate_vram(ROOT_SHIM_BYTES, ROOT_SHIM_BYTES)?
-            .address();
-        match self.allocate_vram(INSTANCE_BYTES, INSTANCE_BYTES) {
-            Ok(instance) => Ok((shim_fb, instance.address())),
-            Err(error) => {
-                let _ = self.owner.release_range(shim_fb, ROOT_SHIM_BYTES);
-                Err(error)
+    fn allocate_channel_pages(&mut self) -> Result<(u64, u64, u64, u64), StageFError> {
+        const SIZES: [u64; 4] = [
+            ROOT_SHIM_BYTES,
+            INSTANCE_BYTES,
+            GPFIFO_BYTES,
+            USERD_PAGE_BYTES,
+        ];
+        let mut pages = [0u64; 4];
+        for (index, &bytes) in SIZES.iter().enumerate() {
+            match self.allocate_vram(bytes, bytes) {
+                Ok(lease) => pages[index] = lease.address(),
+                Err(error) => {
+                    for (earlier, &earlier_bytes) in SIZES[..index].iter().enumerate() {
+                        let _ = self.owner.release_range(pages[earlier], earlier_bytes);
+                    }
+                    return Err(error);
+                }
             }
         }
+        Ok((pages[0], pages[1], pages[2], pages[3]))
     }
 
     fn slot_index(&self, system: bool, handle: u32) -> Option<usize> {
@@ -333,18 +355,22 @@ impl PreGspRuntime {
         let Some(index) = self.roots.iter().position(|slot| !slot.used) else {
             return Err(StageFError::Root(2));
         };
-        let (shim_fb, instance_fb) = self.allocate_channel_pages()?;
+        let (shim_fb, instance_fb, gpfifo_fb, userd_fb) = self.allocate_channel_pages()?;
         let channel = u16::try_from(index).map_err(|_| StageFError::Root(2))?;
         self.roots[index] = RootSlot {
             used: true,
             system,
             bound: false,
+            enabled: false,
             channel,
             handle,
             entries: 0,
+            gpfifo_entries: GPFIFO_ENTRIES,
             root_pa: 0,
             shim_fb,
             instance_fb,
+            gpfifo_fb,
+            userd_fb,
         };
         if index >= usize::from(self.root_count) {
             self.root_count = (index + 1) as u8;
@@ -375,6 +401,7 @@ impl PreGspRuntime {
         self.roots[index].root_pa = root_pa;
         self.roots[index].entries = entries;
         self.roots[index].bound = true;
+        self.roots[index].enabled = true;
         Ok(())
     }
 
@@ -399,11 +426,15 @@ impl PreGspRuntime {
             self.root_count -= 1;
         }
         let mut error = None;
-        if let Err(fail) = self.owner.release_range(slot.instance_fb, INSTANCE_BYTES) {
-            error = Some(fail);
-        }
-        if let Err(fail) = self.owner.release_range(slot.shim_fb, ROOT_SHIM_BYTES) {
-            error = Some(fail);
+        for (address, bytes) in [
+            (slot.userd_fb, USERD_PAGE_BYTES),
+            (slot.gpfifo_fb, GPFIFO_BYTES),
+            (slot.instance_fb, INSTANCE_BYTES),
+            (slot.shim_fb, ROOT_SHIM_BYTES),
+        ] {
+            if let Err(fail) = self.owner.release_range(address, bytes) {
+                error = Some(fail);
+            }
         }
         match error {
             Some(fail) => Err(StageFError::Fb(fail)),

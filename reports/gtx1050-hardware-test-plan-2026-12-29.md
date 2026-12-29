@@ -196,13 +196,15 @@ until a Pascal BAR1 owner exists), retains the `FbOwner` and reserves a 4 KiB
 PDE3 root-shim page in the driver VRAM window, sets identity/VRAM/
 system-memory/preemption, routes segment/paging budgets through the plan,
 skips the GSP completion poller, and programs Pascal page-table encodings on
-CPU UpdatePageTable, per-context PRAMIN root-shim + Pascal instance-block
-uploads on SetRootPageTable, CCSR channel binds/unbinds, and global MMIO TLB
-invalidates on FlushTlb. It still has no RAMFC/GPFIFO/USERD channel programming
-or enable, engine/FIFO/GR/interrupt programming, or live-verified CCSR/PRAMIN
-writes. Expected records: `PreGspIntr`, `PreGspVram`, `PreGspPub` tag 1
-`[fb_bytes, local_bytes, aperture_bytes]`, `PreGspRoot` and `PreGspChan` on
-SetRootPageTable/DestroyContext, `PreGspTlb` on an invalidate failure, and
+CPU UpdatePageTable, per-context PRAMIN root-shim/instance/RAMFC, GPFIFO ring
+and USERD page uploads on SetRootPageTable, CCSR channel bind + enable
+(polling enabled), disable + unbind on DestroyContext, and global MMIO TLB
+invalidates on FlushTlb. The GPFIFO ring base is not yet mapped into a
+per-context GPU VA space, and there is no submission/doorbell or
+engine/FIFO/GR/interrupt programming; all PRAMIN/CCSR/MMIO writes are
+host-mocked only. Expected records: `PreGspIntr`, `PreGspVram`, `PreGspPub`
+tag 1 `[fb_bytes, local_bytes, aperture_bytes]`, `PreGspRoot` and `PreGspChan`
+on SetRootPageTable/DestroyContext, `PreGspTlb` on an invalidate failure, and
 `PreGspUnpub` on stop; a failed precondition logs `PreGspPub` tag 0 and still
 returns Code 43.
 

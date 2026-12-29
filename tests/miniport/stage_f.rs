@@ -120,6 +120,14 @@ fn activate_retains_owner_and_reserves_only_the_driver_vram_window() {
     assert!(instance >= local && instance + 4096 <= 4 << 30);
     assert_eq!((shim & 0xfff, instance & 0xfff), (0, 0));
     assert_ne!(shim, instance);
+    assert_ne!(system.gpfifo_fb, 0);
+    assert_ne!(system.userd_fb, 0);
+    assert_ne!(system.gpfifo_fb, system.userd_fb);
+    assert_eq!(system.gpfifo_entries, 512);
+    for page in [system.gpfifo_fb, system.userd_fb] {
+        assert!(page >= local && page + 4096 <= 4 << 30);
+        assert_eq!(page & 0xfff, 0);
+    }
     let after_pages = runtime.owner_free_ranges().to_vec();
 
     // A second lease persists in the owner and returns cleanly on release.
@@ -139,15 +147,20 @@ fn activate_retains_owner_and_reserves_only_the_driver_vram_window() {
     assert_ne!(process.shim_fb, shim);
     assert_ne!(process.instance_fb, instance);
     assert_ne!(process.shim_fb, process.instance_fb);
+    assert_ne!(process.gpfifo_fb, process.userd_fb);
+    assert_eq!(process.gpfifo_entries, 512);
     assert_eq!(runtime.root_shim(false, 7), Some(process.shim_fb));
     runtime.record_root(false, 7, 0x1234_5000, 512).unwrap();
     assert!(runtime.roots().iter().any(|slot| {
         slot.handle == 7
             && slot.channel == 1
             && slot.bound
+            && slot.enabled
             && slot.root_pa == 0x1234_5000
             && slot.entries == 512
             && slot.instance_fb == process.instance_fb
+            && slot.gpfifo_fb == process.gpfifo_fb
+            && slot.userd_fb == process.userd_fb
     }));
     assert_eq!(
         runtime.record_root(false, 9, 0x2000_0000, 512),

@@ -17,6 +17,7 @@ pub mod kepler_ramfc;
 pub mod load;
 pub mod lpwr;
 pub mod methods;
+pub mod pascal_channel;
 pub mod preempt;
 pub mod reset;
 pub mod runlist;

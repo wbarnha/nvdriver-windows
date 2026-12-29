@@ -142,11 +142,17 @@ returns `STATUS_NOT_SUPPORTED` (Code 43). Everything below M0 is planned work.
   shim; `SetRootPageTable` writes both through PRAMIN, binds CCSR (`ccsr_bind_mmio`) under the
   slot's channel id and logs `PreGspChan`; `DestroyContext` unbinds CCSR, returns both pages to
   the persistent owner and frees the slot for reuse.
-  Remaining blockers for a real published Pascal adapter: RAMFC/GPFIFO/USERD channel
-  programming and enable, per-PDB targeted TLB invalidation, 2 MiB pages, excluding WPR/display
-  ranges from the Windows segment, engine/FIFO/GR discovery and hardware interrupts, a Pascal
-  BAR1 host-aperture table owner (currently `None`), non-zero GPU UUID, and live validation under
-  the hardware test plan. `Trial\PreGspPublish` must not be enabled on the dock yet.
+- Pascal RAMFC/GPFIFO/USERD setup landed host-tested: each slot now owns shim, instance,
+  512-entry GPFIFO ring and USERD pages; `fifo::pascal_channel` encodes the Pascal RAMFC words
+  (USERD/GPFIFO pointers, channel id, privileged bit, timeslices); `SetRootPageTable` writes
+  RAMFC/PDB and zeroes GPFIFO/USERD through PRAMIN, binds CCSR, enables the channel and polls
+  the enabled bit; `DestroyContext` disables/unbinds and returns all four pages to the owner.
+  Remaining blockers for a real published Pascal adapter: mapping the driver GPFIFO/USERD pages
+  into each context's GPU VA space and real submission/doorbell path, per-PDB targeted TLB
+  invalidation, 2 MiB pages, excluding WPR/display ranges from the Windows segment,
+  engine/FIFO/GR discovery and hardware interrupts, a Pascal BAR1 host-aperture table owner
+  (currently `None`), non-zero GPU UUID, and live validation under the hardware test plan.
+  `Trial\PreGspPublish` must not be enabled on the dock yet.
 
 ### M4 — Compute/graphics engine + user-mode interface
 - FIFO channel/runlist, GR context, compute and 3D classes, engine discovery for WDDM.

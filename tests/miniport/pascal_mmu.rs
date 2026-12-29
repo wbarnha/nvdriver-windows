@@ -82,33 +82,92 @@ fn write_root_shim_writes_pascal_pde3_entry_zero_through_pramin() {
 }
 
 #[test]
-fn write_instance_block_zeroes_the_page_and_writes_pascal_pdb_words() {
+fn write_channel_programs_ramfc_pdb_and_zeroes_gpfifo_and_userd() {
     let mut mapped = unsafe { MappedBar0::map(test_bar()) }.expect("mock MmMapIoSpace allocates");
-    MmioAccess::write32(&mut mapped, 0x0070_0200, 0xdead_beef);
-    crate::pascal_mmu::write_instance_block(&mut mapped, 0xE000_2000, 0xE000_1000).unwrap();
-    // Instance page is at window offset 0x2000.
-    assert_eq!(MmioAccess::read32(&mapped, 0x0070_2000), 0);
-    assert_eq!(MmioAccess::read32(&mapped, 0x0070_2200), 0xE000_1C30);
-    assert_eq!(MmioAccess::read32(&mapped, 0x0070_2204), 0);
-    assert_eq!(
-        u64::from(MmioAccess::read32(&mapped, 0x0070_2208))
-            | (u64::from(MmioAccess::read32(&mapped, 0x0070_220c)) << 32),
-        nv_win_core::mmu::pascal_wddm::WDDM_VA_LIMIT
-    );
-    assert_eq!(MmioAccess::read32(&mapped, 0x0070_23fc), 0);
+    // Sentinel words in the GPFIFO and USERD pages must be cleared.
+    MmioAccess::write32(&mut mapped, 0x0070_3000, 0xdead_beef);
+    MmioAccess::write32(&mut mapped, 0x0070_4000, 0xfeed_face);
+    let pages = crate::pascal_mmu::ChannelPages {
+        shim_fb: 0xE000_1000,
+        instance_fb: 0xE000_2000,
+        gpfifo_fb: 0xE000_3000,
+        userd_fb: 0xE000_4000,
+        channel_id: 5,
+        gpfifo_entries: 512,
+        privileged: true,
+    };
+    crate::pascal_mmu::write_channel(&mut mapped, &pages).unwrap();
+    let at = |offset: u32| MmioAccess::read32(&mapped, 0x0070_2000 + offset);
+    assert_eq!(at(0x08), 0xE000_4000);
+    assert_eq!(at(0x0c), 0);
+    assert_eq!(at(0x10), 0xface);
+    assert_eq!(at(0x30), 0x7fff_f902);
+    assert_eq!(at(0x48), 0xE000_3000);
+    assert_eq!(at(0x4c), 0x0009_0000);
+    assert_eq!(at(0x84), 0x2040_0000);
+    assert_eq!(at(0x94), 0x3000_0001);
+    assert_eq!(at(0xe4), 0x20);
+    assert_eq!(at(0xe8), 5);
+    assert_eq!(at(0xf8), 0x1000_3080);
+    assert_eq!(at(0x200), 0xE000_1C30);
+    assert_eq!(at(0x204), 0);
+    assert_eq!(at(0x208), 0xffff_ffff);
+    assert_eq!(at(0x20c), 0x7fff);
+    assert_eq!(MmioAccess::read32(&mapped, 0x0070_3000), 0);
+    assert_eq!(MmioAccess::read32(&mapped, 0x0070_4000), 0);
+    assert_eq!(MmioAccess::read32(&mapped, 0x0070_2ffc), 0);
     assert_eq!(MmioAccess::read32(&mapped, 0x0000_1700), 0);
+    let bad = crate::pascal_mmu::ChannelPages {
+        gpfifo_fb: 0xE000_3001,
+        ..pages
+    };
     assert_eq!(
-        crate::pascal_mmu::write_instance_block(&mut mapped, 0xE000_2001, 0xE000_1000),
-        Err(StageFError::Root(1))
-    );
-    assert_eq!(
-        crate::pascal_mmu::write_instance_block(&mut mapped, 0xE000_2000, 0xE000_1001),
+        crate::pascal_mmu::write_channel(&mut mapped, &bad),
         Err(StageFError::Root(1))
     );
     let mut unmapped = MappedBar0::unmapped();
     assert_eq!(
-        crate::pascal_mmu::write_instance_block(&mut unmapped, 0xE000_2000, 0xE000_1000),
+        crate::pascal_mmu::write_channel(&mut unmapped, &pages),
         Err(StageFError::Root(4))
+    );
+    unsafe { mapped.unmap() };
+}
+
+#[test]
+fn enable_and_disable_channel_use_pascal_ccsr_status_sequence() {
+    let mut mapped = unsafe { MappedBar0::map(test_bar()) }.expect("mock MmMapIoSpace allocates");
+    let status_reg = 0x0080_0004 + 2 * 8;
+    MmioAccess::write32(&mut mapped, status_reg, 0x1100_0001);
+    crate::pascal_mmu::enable_channel(&mut mapped, 2).unwrap();
+    assert_eq!(MmioAccess::read32(&mapped, status_reg), 0x1100_0401);
+    crate::pascal_mmu::disable_channel(&mut mapped, 2).unwrap();
+    assert_eq!(MmioAccess::read32(&mapped, status_reg), 0x1100_0c01);
+
+    // Status never reports enabled: bounded poll fails closed.
+    let timeout_reg = 0x0080_0004 + 3 * 8;
+    MmioAccess::write32(&mut mapped, timeout_reg, 0x1100_0000);
+    assert_eq!(
+        crate::pascal_mmu::enable_channel(&mut mapped, 3),
+        Err(StageFError::Root(6))
+    );
+    // Unreadable status word (all ones) is refused before any write.
+    let bad_reg = 0x0080_0004 + 4 * 8;
+    MmioAccess::write32(&mut mapped, bad_reg, 0xffff_ffff);
+    assert_eq!(
+        crate::pascal_mmu::enable_channel(&mut mapped, 4),
+        Err(StageFError::Root(6))
+    );
+    assert_eq!(
+        crate::pascal_mmu::disable_channel(&mut mapped, 4),
+        Err(StageFError::Root(6))
+    );
+    assert_eq!(
+        crate::pascal_mmu::enable_channel(&mut mapped, 0x1000),
+        Err(StageFError::Root(1))
+    );
+    assert_eq!(
+        crate::pascal_mmu::disable_channel(&mut mapped, 0x1000),
+        Err(StageFError::Root(1))
     );
     unsafe { mapped.unmap() };
 }
