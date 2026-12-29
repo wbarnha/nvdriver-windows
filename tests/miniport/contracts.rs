@@ -827,38 +827,17 @@ fn segment_provider_exports_the_coherent_aperture_before_bar1() {
 
 #[test]
 fn pre_gsp_published_segments_use_segment_plan_without_gsp_identity() {
-    use nv_win_core::gpu::pre_gsp::state_probe::PreGspStateProbe;
     use nv_win_core::gpu::pre_gsp::wddm_plan;
     use nv_win_core::segments::HostAperture;
 
     with_adapter(|ctx| {
         // The zeroed fixture has no GSP identity and no R620 system aperture:
         // the old segment path cannot export a coherent aperture here.
-        let probe = PreGspStateProbe {
-            boot0: 0x1370_00a1,
-            devinit_status: 2,
-            pmc_enable: 0,
-            local_memory_range: 0x2b,
-            wpr_info: 0,
-            vpr_info: 0,
-            strap: 0,
-            fb_10ebb0: 0,
-            pmu_cpuctl: 0,
-            sec2_cpuctl: 0,
-        };
         let host = Some(HostAperture {
             physical: 0x2000_0000,
             pages: 0x0200,
         });
-        let plan = crate::stage_f::PreGspRuntime::plan_from_probe(
-            &probe,
-            256 << 20,
-            16 << 30,
-            host,
-            wddm_plan::GP107_RESERVED_BYTES,
-        )
-        .unwrap();
-        ctx.pre_gsp.activate(plan);
+        publish_pre_gsp_for_test(ctx, host, 16 << 30);
 
         let mut header = [0u8; 0x28];
         let mut table = [0x55u8; 0x58 * 2];
@@ -922,6 +901,207 @@ fn pre_gsp_published_segments_use_segment_plan_without_gsp_identity() {
                 3840 << 20
             );
         }
+    });
+}
+
+fn publish_pre_gsp_for_test(
+    ctx: &mut WddmAdapterContext,
+    host: Option<nv_win_core::segments::HostAperture>,
+    system_memory_bytes: u64,
+) {
+    let bar = nv_win_abi::wddm::PciResourceBar {
+        bar_index: 0,
+        flags: 0,
+        physical_address: 0x2000_0000,
+        size: 0x0080_0000,
+    };
+    let mut regs = unsafe { MappedBar0::map(bar) }.expect("mock register BAR");
+    nv_win_core::gpu::MmioAccess::write32(&mut regs, 0x0002_240c, 2);
+    nv_win_core::gpu::MmioAccess::write32(&mut regs, 0x0010_0ce0, 0x2b);
+    nv_win_core::gpu::MmioAccess::write32(&mut regs, 0x0012_006c, 2);
+    nv_win_core::gpu::MmioAccess::write32(&mut regs, 0x0010_0cd0, 7);
+    nv_win_core::gpu::MmioAccess::write32(&mut regs, 0x0010_0cd4, 5);
+    let (plan, owner) = crate::stage_f::PreGspRuntime::prepare_owned(
+        &mut regs,
+        256 << 20,
+        system_memory_bytes,
+        host,
+        nv_win_core::gpu::pre_gsp::wddm_plan::GP107_RESERVED_BYTES,
+    )
+    .expect("posted 4 GiB card plans publication");
+    unsafe { regs.unmap() };
+    ctx.pre_gsp.activate(plan, owner).unwrap();
+}
+
+#[test]
+fn pre_gsp_cpu_page_table_updates_encode_pascal_v2_entries() {
+    with_adapter(|ctx| {
+        publish_pre_gsp_for_test(ctx, None, 16 << 30);
+        ctx.access.bind();
+        const UNTOUCHED: u64 = 0xaaaa_aaaa_aaaa_aaaa;
+        for (level, id, flags, expected) in [
+            (0u32, 2u64, 0x41u64, [0x82081u64, UNTOUCHED]),
+            (0, 1, 0x21, [0x8208f, UNTOUCHED]),
+            (0, 1, 0x25, [0x8208d, UNTOUCHED]),
+            (1, 2, 0x41, [0, 0x82002]),
+            (2, 2, 0x41, [0x82002, UNTOUCHED]),
+            (3, 2, 0x41, [0x82002, UNTOUCHED]),
+            (2, 1, 0x21, [0x82004, UNTOUCHED]),
+        ] {
+            let entries = [DxgkPte {
+                flags: 1 | (id << 5) | (flags & 4),
+                page_address: 0x820,
+            }];
+            let mut out = [0xaaaa_aaaa_aaaa_aaaau64; 4];
+            let mut arg: DxgkArgBuildPagingBuffer = unsafe { core::mem::zeroed() };
+            arg.operation = 11;
+            let mut system = context(ctx);
+            system.node_ordinal = nv_win_core::wddm_state::PAGING_NODE;
+            arg.h_system_context = from_mut(&mut system).cast();
+            let u = unsafe {
+                &mut *arg
+                    .payload
+                    .as_mut_ptr()
+                    .cast::<DxgkBuildPagingUpdatePageTable>()
+            };
+            u.page_table_level = level;
+            u.page_table_address_lo = out.as_mut_ptr() as u64;
+            u.p_page_table_entries = entries.as_ptr();
+            u.num_page_table_entries = 1;
+            assert_eq!(
+                unsafe {
+                    dxgk_ddi_build_paging_buffer(from_mut(ctx).cast(), from_mut(&mut arg).cast())
+                },
+                0,
+                "level {level} segment {id}"
+            );
+            assert_eq!(arg.multipass_offset, 1);
+            assert_eq!(&out[..2], &expected, "level {level} segment {id}");
+        }
+
+        // GPU-physical page-table updates are not enabled on the CPU path.
+        let entries = [DxgkPte {
+            flags: 0x41,
+            page_address: 0x820,
+        }];
+        let mut arg: DxgkArgBuildPagingBuffer = unsafe { core::mem::zeroed() };
+        arg.operation = 11;
+        let mut system = context(ctx);
+        system.node_ordinal = nv_win_core::wddm_state::PAGING_NODE;
+        arg.h_system_context = from_mut(&mut system).cast();
+        let u = unsafe {
+            &mut *arg
+                .payload
+                .as_mut_ptr()
+                .cast::<DxgkBuildPagingUpdatePageTable>()
+        };
+        u.page_table_level = 2;
+        u.update_mode = 2;
+        u.page_table_address_lo = u64::from(nv_win_core::segments::LOCAL);
+        u.p_page_table_entries = entries.as_ptr();
+        u.num_page_table_entries = 1;
+        assert_eq!(
+            unsafe {
+                dxgk_ddi_build_paging_buffer(from_mut(ctx).cast(), from_mut(&mut arg).cast())
+            },
+            NtStatus::NOT_SUPPORTED.raw()
+        );
+        assert_eq!(arg.multipass_offset, 0);
+    });
+}
+
+#[test]
+fn pre_gsp_set_root_page_table_reserves_and_writes_per_context_shims() {
+    use nv_win_core::gpu::MmioAccess;
+    with_adapter(|ctx| {
+        publish_pre_gsp_for_test(ctx, None, 16 << 30);
+        let bar = nv_win_abi::wddm::PciResourceBar {
+            bar_index: 0,
+            flags: 0,
+            physical_address: 0x3000_0000,
+            size: 0x0080_0000,
+        };
+        ctx.bar0_map = unsafe { MappedBar0::map(bar) }.expect("mock BAR0");
+        let system_shim = ctx.pre_gsp.root_shim(true, 0).unwrap();
+
+        let mut root: DxgkArgSetRootPageTable = unsafe { core::mem::zeroed() };
+        root.segment_offset = 0x1234_5000;
+        root.num_entries = 512;
+        unsafe { dxgk_ddi_set_root_page_table(from_mut(ctx).cast(), &root) };
+        let slot = ctx
+            .pre_gsp
+            .roots()
+            .iter()
+            .find(|slot| slot.system)
+            .copied()
+            .unwrap();
+        assert_eq!(slot.root_pa, 0x1234_5000);
+        assert_eq!(slot.entries, 512);
+        assert_eq!(slot.shim_fb, system_shim);
+        let pramin = 0x0070_0000 + (system_shim & 0xffff) as u32;
+        assert_eq!(MmioAccess::read32(&ctx.bar0_map, pramin), 0x0123_4504);
+        assert_eq!(MmioAccess::read32(&ctx.bar0_map, pramin + 4), 0);
+        for offset in [8u32, 12, 16, 20, 24, 28] {
+            assert_eq!(MmioAccess::read32(&ctx.bar0_map, pramin + offset), 0);
+        }
+
+        let mut process = context(ctx);
+        process.handle = 0x55;
+        let mut root: DxgkArgSetRootPageTable = unsafe { core::mem::zeroed() };
+        root.h_context = from_mut(&mut process).cast();
+        root.segment_offset = 0x2222_2000;
+        root.num_entries = 512;
+        unsafe { dxgk_ddi_set_root_page_table(from_mut(ctx).cast(), &root) };
+        let process_shim = ctx.pre_gsp.root_shim(false, 0x55).unwrap();
+        assert_ne!(process_shim, system_shim);
+        let pramin = 0x0070_0000 + (process_shim & 0xffff) as u32;
+        assert_eq!(MmioAccess::read32(&ctx.bar0_map, pramin), 0x0222_2204);
+        assert!(ctx.pre_gsp.roots().iter().any(|slot| {
+            !slot.system
+                && slot.handle == 0x55
+                && slot.root_pa == 0x2222_2000
+                && slot.entries == 512
+        }));
+
+        // Misaligned or oversized WDDM roots are refused without a new shim.
+        let before = ctx.pre_gsp.roots().len();
+        let mut bad: DxgkArgSetRootPageTable = unsafe { core::mem::zeroed() };
+        bad.segment_offset = 0x1234_5001;
+        bad.num_entries = 512;
+        unsafe { dxgk_ddi_set_root_page_table(from_mut(ctx).cast(), &bad) };
+        bad.segment_offset = 0x1234_5000;
+        bad.num_entries = 513;
+        unsafe { dxgk_ddi_set_root_page_table(from_mut(ctx).cast(), &bad) };
+        assert_eq!(ctx.pre_gsp.roots().len(), before);
+        unsafe { ctx.bar0_map.unmap() };
+    });
+}
+
+#[test]
+fn pre_gsp_flush_tlb_uses_pascal_mmio_invalidate() {
+    use nv_win_core::gpu::MmioAccess;
+    with_adapter(|ctx| {
+        publish_pre_gsp_for_test(ctx, None, 16 << 30);
+        ctx.access.bind();
+        let bar = nv_win_abi::wddm::PciResourceBar {
+            bar_index: 0,
+            flags: 0,
+            physical_address: 0x4000_0000,
+            size: 0x0080_0000,
+        };
+        ctx.bar0_map = unsafe { MappedBar0::map(bar) }.expect("mock BAR0");
+        MmioAccess::write32(&mut ctx.bar0_map, 0x0010_0c80, 0x0020_8001);
+        let mut page = PagingBytes([0; 1024]);
+        let mut data = [0u8; paging::PRIVATE_SIZE];
+        let mut system = context(ctx);
+        system.policy.class = 0;
+        system.node_ordinal = nv_win_core::wddm_state::PAGING_NODE;
+        let mut q = build_args(&mut page, &mut data, &mut system, 12);
+        assert_eq!(build_paging_callback(ctx, &mut q), 0);
+        assert_eq!(MmioAccess::read32(&ctx.bar0_map, 0x0010_0cb8), 0);
+        assert_eq!(MmioAccess::read32(&ctx.bar0_map, 0x0010_0cec), 0);
+        assert_eq!(MmioAccess::read32(&ctx.bar0_map, 0x0010_0cbc), 0x8000_0003);
+        unsafe { ctx.bar0_map.unmap() };
     });
 }
 

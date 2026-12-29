@@ -3480,12 +3480,22 @@ pub fn fill_umdriver_private_with_inventory(
 /// Uses 4-level 47-bit (`9+9+8+9+12`) CPU-virtual page tables matching native Blackwell (`GB202`)
 /// `GMMU_FMT_VERSION_3` (`PD2 -> PD1 -> dual PD0 (256x16B) -> PT_4K (512x8B)`), wrapped under
 /// static per-process `PD4[0] -> PD3[0] -> WDDM PD2`.
-pub fn fill_gpu_mmu_caps(
-    _identity: Option<ProbedIdentity>,
-    out: &mut [u8],
-) -> Result<(), NvStatus> {
+pub fn fill_gpu_mmu_caps(identity: Option<ProbedIdentity>, out: &mut [u8]) -> Result<(), NvStatus> {
     if out.len() < QueryGpuMmuCaps::SIZE {
         return Err(NvStatus::INVALID_ARGUMENT);
+    }
+    if identity.is_some_and(|id| id.arch_family == crate::gpu::chip_arch::ArchFamily::Pascal) {
+        let mmu = QueryGpuMmuCaps {
+            flags: crate::mmu::pascal_wddm::CAPS_FLAGS,
+            page_table_update_mode: 0, // DXGK_PAGETABLEUPDATE_CPU_VIRTUAL
+            va_bit_count: 47,
+            leaf_page_table_size_64k: crate::mmu::pascal_wddm::LEAF_PAGE_TABLE_SIZE_64K,
+            page_table_level_count: 4,
+            legacy_behaviors: 0,
+        };
+        return mmu
+            .encode(&mut out[..QueryGpuMmuCaps::SIZE])
+            .map_err(|_| NvStatus::INVALID_ARGUMENT);
     }
     let mmu = QueryGpuMmuCaps {
         // 621.47 14195f810..14195f8aa: bits 0, 2, 3, 4 and 7 set, bit 5
@@ -6611,6 +6621,29 @@ pub(crate) mod tests {
             (mmu_gb.va_bit_count, mmu_gb.page_table_level_count),
             (47, 4)
         );
+
+        let gp107_boot42 = (0x137 << 20) | (0xa << 16) | (0x1 << 12);
+        let gp107 = ProbedIdentity {
+            boot0: 0x1370_00a1,
+            boot42: gp107_boot42,
+            boot_id: BootId::decode(0x1370_00a1, gp107_boot42),
+            arch_family: ArchFamily::Pascal,
+            gsp_abi: GspAbiVersion::R580,
+            gsp_firmware: None,
+            pci_device_id: 0x1c8d,
+            pci_subsys_id: 0,
+        };
+        let mut pascal_raw = [0u8; QueryGpuMmuCaps::SIZE];
+        fill_gpu_mmu_caps(Some(gp107), &mut pascal_raw).unwrap();
+        let pascal = QueryGpuMmuCaps::decode(&pascal_raw).unwrap();
+        assert_eq!(pascal.flags, 0x9d);
+        assert_eq!(pascal.page_table_update_mode, 0);
+        assert_eq!(
+            (pascal.va_bit_count, pascal.page_table_level_count),
+            (47, 4)
+        );
+        assert_eq!(pascal.leaf_page_table_size_64k, 0x100);
+        assert_eq!(pascal.legacy_behaviors, 0);
 
         let mut pt_raw = [0u8; 0x14];
         fill_page_table_level_desc(0, &mut pt_raw).unwrap();

@@ -1,40 +1,54 @@
-//! Stage F pre-GSP WDDM publication state and plan builder.
+//! Stage F pre-GSP WDDM publication state, persistent VRAM owner and Pascal
+//! root-shim bookkeeping.
 //!
 //! `PreGspRuntime` is stored in `WddmAdapterContext` (all-zero is the
 //! unpublished default) and is activated only by the explicit
-//! `Trial\PreGspPublish` gate after `prepare` succeeds: read-only probe,
-//! reversible VRAM/WPR owner discovery, and `wddm_plan::publication` over
-//! the BAR1 size, system memory and optional host aperture. Nothing in this
-//! module writes an engine register or publishes an adapter by itself, and
-//! the temporary owner created by `prepare` is dropped (no VRAM lease is
-//! retained) so later boot stages still allocate from the full heap.
+//! `Trial\PreGspPublish` gate after `prepare_owned` succeeds: read-only probe,
+//! reversible VRAM/WPR owner discovery, and `wddm_plan::publication` over the
+//! BAR1 size, system memory and optional host aperture. Activation retains the
+//! `FbOwner` and reserves one 4 KiB Pascal PDE3 root-shim page from the
+//! driver's reserved VRAM window (`local_bytes..fb_bytes`); SetRootPageTable
+//! later allocates further shim pages from the same persistent owner. Nothing
+//! in this module writes an engine register or publishes an adapter by itself.
 
-use crate::fb::{FbError, FbOwner};
+use crate::fb::{FbAllocation, FbError, FbOwner};
 use crate::pci::MappedBar0;
 use nv_win_core::gpu::pre_gsp::state_probe::PreGspStateProbe;
 use nv_win_core::gpu::pre_gsp::wddm_plan::{self, PublicationPlan};
+use nv_win_core::mmu::pascal_wddm::ROOT_SHIM_BYTES;
 use nv_win_core::segments::HostAperture;
+
+const MAX_ROOTS: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StageFError {
     NotPosted,
     Fb(FbError),
     Plan(wddm_plan::Error),
+    NotPublished,
+    Reserve,
+    /// Pascal root-shim failure detail: 1 invalid root, 2 slot exhaustion,
+    /// 3 shim encoding, 4 PRAMIN write.
+    Root(u32),
 }
 
 impl StageFError {
-    /// Stable `PreGspPub` failure code: 1 not POSTed, 2 FB owner, 3 plan.
+    /// Stable `PreGspPub` / `PreGspRoot` failure code: 1 not POSTed, 2 FB
+    /// owner, 3 plan, 4 not published, 5 driver VRAM reserve, 6 root shim.
     pub(crate) const fn code(self) -> u32 {
         match self {
             Self::NotPosted => 1,
             Self::Fb(_) => 2,
             Self::Plan(_) => 3,
+            Self::NotPublished => 4,
+            Self::Reserve => 5,
+            Self::Root(_) => 6,
         }
     }
 
     pub(crate) const fn detail(self) -> u32 {
         match self {
-            Self::NotPosted => 0,
+            Self::NotPosted | Self::NotPublished | Self::Reserve => 0,
             Self::Fb(error) => match error {
                 FbError::Probe(_) => 1,
                 FbError::Recovery(_) => 2,
@@ -45,24 +59,67 @@ impl StageFError {
                 wddm_plan::Error::Bar1Missing => 2,
                 wddm_plan::Error::VramTooSmall => 3,
             },
+            Self::Root(detail) => detail,
         }
     }
 }
 
-/// All-zero-valid unpublished Stage F state; zeroed pool memory is `EMPTY`.
+/// One WDDM context's Pascal PDE3 root-shim page. All-zero is unused.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RootSlot {
+    pub used: bool,
+    pub system: bool,
+    pub handle: u32,
+    pub entries: u32,
+    pub root_pa: u64,
+    pub shim_fb: u64,
+}
+
+impl RootSlot {
+    const EMPTY: Self = Self {
+        used: false,
+        system: false,
+        handle: 0,
+        entries: 0,
+        root_pa: 0,
+        shim_fb: 0,
+    };
+}
+
+/// All-zero-valid unpublished Stage F state; zeroed pool memory is `EMPTY`.
 pub(crate) struct PreGspRuntime {
     pub published: bool,
     pub plan: PublicationPlan,
+    owner: FbOwner,
+    roots: [RootSlot; MAX_ROOTS],
+    root_count: u8,
+}
+
+impl Default for PreGspRuntime {
+    fn default() -> Self {
+        Self::EMPTY
+    }
 }
 
 impl PreGspRuntime {
     pub(crate) const EMPTY: Self = Self {
         published: false,
         plan: PublicationPlan::EMPTY,
+        owner: FbOwner::empty(),
+        roots: [RootSlot::EMPTY; MAX_ROOTS],
+        root_count: 0,
     };
 
+    #[allow(dead_code)]
+    pub(crate) fn is_empty(&self) -> bool {
+        !self.published
+            && self.plan == PublicationPlan::EMPTY
+            && self.owner.is_empty()
+            && self.root_count == 0
+    }
+
     /// Pure plan builder: requires a POSTed card and a valid VRAM/BAR1 budget.
+    #[allow(dead_code)]
     pub(crate) fn plan_from_probe(
         probe: &PreGspStateProbe,
         bar1_bytes: u64,
@@ -78,8 +135,33 @@ impl PreGspRuntime {
     }
 
     /// Read-only probe + reversible `FbOwner::discover` (restores selectors)
-    /// followed by the publication plan. The temporary heap is dropped; the
-    /// returned plan accounts for `reserved_bytes` as driver reserve.
+    /// followed by the publication plan, returning the live VRAM owner so
+    /// publication can retain it.
+    pub(crate) fn prepare_owned(
+        bar0: &mut MappedBar0,
+        bar1_bytes: u64,
+        system_memory_bytes: u64,
+        host: Option<HostAperture>,
+        reserved_bytes: u64,
+    ) -> Result<(PublicationPlan, FbOwner), StageFError> {
+        let probe = PreGspStateProbe::read(&*bar0);
+        if probe.posted() != Some(true) {
+            return Err(StageFError::NotPosted);
+        }
+        let owner = FbOwner::discover(&mut *bar0).map_err(StageFError::Fb)?;
+        let plan = wddm_plan::publication(
+            &probe,
+            bar1_bytes,
+            system_memory_bytes,
+            host,
+            reserved_bytes,
+        )
+        .map_err(StageFError::Plan)?;
+        Ok((plan, owner))
+    }
+
+    /// Plan-only helper used by diagnostics/tests; the owner is dropped.
+    #[allow(dead_code)]
     pub(crate) fn prepare(
         bar0: &mut MappedBar0,
         bar1_bytes: u64,
@@ -87,32 +169,169 @@ impl PreGspRuntime {
         host: Option<HostAperture>,
         reserved_bytes: u64,
     ) -> Result<PublicationPlan, StageFError> {
-        let probe = PreGspStateProbe::read(&*bar0);
-        if probe.posted() != Some(true) {
-            return Err(StageFError::NotPosted);
-        }
-        // Proves the VRAM/WPR owner is constructible on this card and restores
-        // the selector registers. No allocation is retained after return.
+        let (plan, _owner) =
+            Self::prepare_owned(bar0, bar1_bytes, system_memory_bytes, host, reserved_bytes)?;
+        Ok(plan)
+    }
+
+    /// Activates a publication plan with its persistent VRAM owner. Reserves
+    /// the system-context Pascal root-shim page from the driver VRAM window;
+    /// any failure leaves the runtime unpublished.
+    #[inline(never)]
+    pub(crate) fn activate(
+        &mut self,
+        plan: PublicationPlan,
+        owner: FbOwner,
+    ) -> Result<(), StageFError> {
+        if self.published
+            || owner.is_empty()
+            || plan.memory.fb_bytes == 0
+            || plan.segments.local_bytes == 0
         {
-            let _owner = FbOwner::discover(&mut *bar0).map_err(StageFError::Fb)?;
+            return Err(StageFError::NotPublished);
         }
-        wddm_plan::publication(
-            &probe,
-            bar1_bytes,
-            system_memory_bytes,
-            host,
-            reserved_bytes,
-        )
-        .map_err(StageFError::Plan)
-    }
-
-    pub(crate) fn activate(&mut self, plan: PublicationPlan) {
-        self.plan = plan;
         self.published = true;
+        self.plan = plan;
+        self.owner = owner;
+        self.root_count = 0;
+        match self.allocate_vram(ROOT_SHIM_BYTES, ROOT_SHIM_BYTES) {
+            Ok(shim) => {
+                self.roots[0] = RootSlot {
+                    used: true,
+                    system: true,
+                    handle: 0,
+                    entries: 0,
+                    root_pa: 0,
+                    shim_fb: shim.address(),
+                };
+                self.root_count = 1;
+                Ok(())
+            }
+            Err(error) => {
+                self.unpublish();
+                Err(error)
+            }
+        }
     }
 
+    /// Removes publication state and drops the persistent VRAM owner. Active
+    /// root-shim reservations live in that owner and disappear with it.
     pub(crate) fn unpublish(&mut self) {
-        *self = Self::EMPTY;
+        self.published = false;
+        self.plan = PublicationPlan::EMPTY;
+        self.owner = FbOwner::empty();
+        self.root_count = 0;
+    }
+
+    /// Persistent driver VRAM owner, valid only while published.
+    pub(crate) fn owner_bytes(&self) -> u64 {
+        self.owner.bytes()
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn owner_free_ranges(&self) -> &[(u64, u64)] {
+        self.owner.free_ranges()
+    }
+
+    /// Allocates from the persistent VRAM owner, refusing any lease outside
+    /// the driver-reserved window `[local_bytes, fb_bytes)` (the top 256 MiB
+    /// on the 4 GiB GP107 plan). A refused lease is released before return.
+    pub(crate) fn allocate_vram(
+        &mut self,
+        bytes: u64,
+        alignment: u64,
+    ) -> Result<FbAllocation, StageFError> {
+        if !self.published || self.owner.is_empty() {
+            return Err(StageFError::NotPublished);
+        }
+        let mut lease = self
+            .owner
+            .allocate(bytes, alignment)
+            .map_err(StageFError::Fb)?;
+        let start = lease.address();
+        let end = start.checked_add(lease.bytes());
+        if end.is_none_or(|end| {
+            start < self.plan.segments.local_bytes || end > self.plan.memory.fb_bytes
+        }) {
+            let _ = self.owner.release(&mut lease);
+            return Err(StageFError::Reserve);
+        }
+        Ok(lease)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn release_vram(&mut self, lease: &mut FbAllocation) -> Result<(), StageFError> {
+        if !self.published || self.owner.is_empty() {
+            return Err(StageFError::NotPublished);
+        }
+        self.owner.release(lease).map_err(StageFError::Fb)
+    }
+
+    fn slot_index(&self, system: bool, handle: u32) -> Option<usize> {
+        self.roots[..usize::from(self.root_count)]
+            .iter()
+            .position(|slot| slot.used && slot.system == system && slot.handle == handle)
+    }
+
+    pub(crate) fn root_shim(&self, system: bool, handle: u32) -> Option<u64> {
+        let index = self.slot_index(system, handle)?;
+        let slot = self.roots[index];
+        slot.used.then_some(slot.shim_fb)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn roots(&self) -> &[RootSlot] {
+        &self.roots[..usize::from(self.root_count)]
+    }
+
+    /// Returns the context's Pascal root-shim page, reserving a new page from
+    /// the persistent driver window on first use.
+    #[inline(never)]
+    pub(crate) fn ensure_root_shim(
+        &mut self,
+        system: bool,
+        handle: u32,
+    ) -> Result<u64, StageFError> {
+        if !self.published || self.owner.is_empty() {
+            return Err(StageFError::NotPublished);
+        }
+        if let Some(index) = self.slot_index(system, handle) {
+            return Ok(self.roots[index].shim_fb);
+        }
+        let count = usize::from(self.root_count);
+        if count >= MAX_ROOTS {
+            return Err(StageFError::Root(2));
+        }
+        let shim_fb = self
+            .allocate_vram(ROOT_SHIM_BYTES, ROOT_SHIM_BYTES)?
+            .address();
+        self.roots[count] = RootSlot {
+            used: true,
+            system,
+            handle,
+            entries: 0,
+            root_pa: 0,
+            shim_fb,
+        };
+        self.root_count += 1;
+        Ok(shim_fb)
+    }
+
+    /// Records the WDDM root table now installed in a previously reserved
+    /// shim page.
+    pub(crate) fn record_root(
+        &mut self,
+        system: bool,
+        handle: u32,
+        root_pa: u64,
+        entries: u32,
+    ) -> Result<(), StageFError> {
+        let Some(index) = self.slot_index(system, handle) else {
+            return Err(StageFError::Root(2));
+        };
+        self.roots[index].root_pa = root_pa;
+        self.roots[index].entries = entries;
+        Ok(())
     }
 }
 

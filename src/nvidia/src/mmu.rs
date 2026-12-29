@@ -45,6 +45,7 @@ pub mod kepler_tlb;
 pub mod mmu_recovery;
 pub mod nbsi_prefix;
 pub mod page_table;
+pub mod pascal_wddm;
 pub mod placement;
 pub mod pramin;
 pub mod process;

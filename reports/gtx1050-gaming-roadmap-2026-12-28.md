@@ -130,10 +130,19 @@ returns `STATUS_NOT_SUPPORTED` (Code 43). Everything below M0 is planned work.
   Windows local segment, sets identity/VRAM/system-memory/preemption, routes query types
   2/5/11 and allocation/page-table budgets through the plan, skips the GSP completion poller
   for pre-GSP publication, and unpublishes on stop/remove; default path still returns Code 43.
-  Remaining blockers for a real published Pascal adapter: persistent VRAM/PTE/MMU backing for
-  VidMm allocations, engine/FIFO/GR discovery and hardware interrupts, a Pascal BAR1
-  host-aperture table owner (currently `None`), non-zero GPU UUID, and live validation under
-  the hardware test plan. `Trial\PreGspPublish` must not be enabled on the dock yet.
+- Persistent VRAM owner + Pascal MMU/PTE backing landed host-tested behind the same gate:
+  `PreGspRuntime` retains the discovered `FbOwner` and reserves a 4 KiB Pascal PDE3 root-shim
+  page from the driver VRAM window (plus per-context shims on `SetRootPageTable`); new
+  `mmu::pascal_wddm` encodes Pascal GMMU v2 leaf/dual-PDE0/upper-PDE/root-shim entries;
+  GpuMmuCaps reports Pascal 4-level 47-bit CPU-virtual flags `0x9d`/64K leaf `0x100`;
+  `UpdatePageTable` routes through the Pascal encoder, `SetRootPageTable` uploads the shim via
+  PRAMIN, and `FlushTlb` issues the Pascal all-PDB/all-VA MMIO invalidation.
+  Remaining blockers for a real published Pascal adapter: binding shim PDBs into Pascal
+  instance blocks/channels, releasing root slots on context destroy, 2 MiB pages, excluding
+  WPR/display ranges from the Windows segment, engine/FIFO/GR discovery and hardware interrupts,
+  a Pascal BAR1 host-aperture table owner (currently `None`), non-zero GPU UUID, and live
+  validation under the hardware test plan. `Trial\PreGspPublish` must not be enabled on the
+  dock yet.
 
 ### M4 — Compute/graphics engine + user-mode interface
 - FIFO channel/runlist, GR context, compute and 3D classes, engine discovery for WDDM.

@@ -63,13 +63,107 @@ fn plan_from_probe_builds_gp107_publication_and_rejects_bad_inputs() {
     );
 
     let mut runtime = PreGspRuntime::default();
-    assert_eq!(runtime, PreGspRuntime::EMPTY);
+    assert!(runtime.is_empty());
     assert!(!runtime.published);
-    runtime.activate(plan);
-    assert!(runtime.published);
-    assert_eq!(runtime.plan, plan);
+    assert_eq!(
+        runtime.ensure_root_shim(true, 0),
+        Err(StageFError::NotPublished)
+    );
+    assert!(matches!(
+        runtime.allocate_vram(4096, 4096),
+        Err(StageFError::NotPublished)
+    ));
+    assert_eq!(
+        runtime.activate(plan, FbOwner::empty()),
+        Err(StageFError::NotPublished)
+    );
+    assert!(runtime.is_empty());
     runtime.unpublish();
-    assert_eq!(runtime, PreGspRuntime::EMPTY);
+    assert!(runtime.is_empty());
+}
+
+#[test]
+fn activate_retains_owner_and_reserves_only_the_driver_vram_window() {
+    let bar = PciResourceBar {
+        bar_index: 0,
+        flags: 0,
+        physical_address: 0x2000_0000,
+        size: 0x0080_0000,
+    };
+    let mut mapped = unsafe { MappedBar0::map(bar) }.expect("mock MmMapIoSpace allocates");
+    mapped.write32(0x0002_240c, 2).unwrap();
+    mapped.write32(0x0010_0ce0, 0x2b).unwrap();
+    mapped.write32(0x0012_006c, 2).unwrap();
+    mapped.write32(0x0010_0cd0, 7).unwrap();
+    mapped.write32(0x0010_0cd4, 5).unwrap();
+    let (plan, owner) = PreGspRuntime::prepare_owned(
+        &mut mapped,
+        256 << 20,
+        16 << 30,
+        None,
+        wddm_plan::GP107_RESERVED_BYTES,
+    )
+    .expect("posted 4 GiB card owns a VRAM heap");
+    let local = plan.segments.local_bytes;
+    assert_eq!(local, 3840 << 20);
+    let mut runtime = PreGspRuntime::default();
+    runtime.activate(plan, owner).unwrap();
+    assert!(runtime.published);
+    assert_eq!(runtime.owner_bytes(), 4 << 30);
+    let shim = runtime.root_shim(true, 0).expect("system root shim");
+    assert!(shim >= local && shim + 4096 <= 4 << 30);
+    assert_eq!(shim & 0xfff, 0);
+    let after_shim = runtime.owner_free_ranges().to_vec();
+
+    // A second lease persists in the owner and returns cleanly on release.
+    let mut lease = runtime.allocate_vram(4096, 4096).unwrap();
+    assert!(lease.address() >= local && lease.address() + 4096 <= 4 << 30);
+    assert_ne!(lease.address(), shim);
+    let after_lease = runtime.owner_free_ranges().to_vec();
+    assert_ne!(after_lease, after_shim);
+    runtime.release_vram(&mut lease).unwrap();
+    assert_eq!(runtime.owner_free_ranges(), &after_shim[..]);
+
+    // A process context gets its own shim and records the WDDM root PA.
+    let process_shim = runtime.ensure_root_shim(false, 7).unwrap();
+    assert_ne!(process_shim, shim);
+    assert_eq!(runtime.root_shim(false, 7), Some(process_shim));
+    runtime.record_root(false, 7, 0x1234_5000, 512).unwrap();
+    assert!(runtime
+        .roots()
+        .iter()
+        .any(|slot| slot.handle == 7 && slot.root_pa == 0x1234_5000 && slot.entries == 512));
+    assert_eq!(
+        runtime.record_root(false, 9, 0x2000_0000, 512),
+        Err(StageFError::Root(2))
+    );
+
+    // A lease larger than the 256 MiB driver window would start below
+    // local_bytes; it must be refused and returned to the heap.
+    let before_fail = runtime.owner_free_ranges().to_vec();
+    assert!(matches!(
+        runtime.allocate_vram(256 << 20, 0x1000),
+        Err(StageFError::Reserve)
+    ));
+    assert_eq!(runtime.owner_free_ranges(), &before_fail[..]);
+
+    runtime.unpublish();
+    assert!(runtime.is_empty());
+    assert!(runtime.root_shim(true, 0).is_none());
+    assert_eq!(runtime.owner_bytes(), 0);
+
+    // Without a reserved window every driver lease is outside the driver
+    // region, so activation fails closed and leaves the runtime empty.
+    let (no_reserve, owner) =
+        PreGspRuntime::prepare_owned(&mut mapped, 256 << 20, 16 << 30, None, 0).unwrap();
+    assert_eq!(no_reserve.segments.local_bytes, 4 << 30);
+    let mut rejected = PreGspRuntime::default();
+    assert_eq!(
+        rejected.activate(no_reserve, owner),
+        Err(StageFError::Reserve)
+    );
+    assert!(rejected.is_empty());
+    unsafe { mapped.unmap() };
 }
 
 #[test]

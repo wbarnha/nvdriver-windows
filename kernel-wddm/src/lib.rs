@@ -15,6 +15,7 @@ pub mod hw_exec;
 mod intrinsics;
 pub mod klog;
 pub mod nt;
+pub mod pascal_mmu;
 pub mod pci;
 pub mod pmu;
 pub mod pregsp;

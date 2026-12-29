@@ -11,19 +11,19 @@ pub struct Entry {
     pub page_address: u64,
 }
 impl Entry {
-    fn segment(self) -> u32 {
+    pub(crate) fn segment(self) -> u32 {
         (self.flags as u32 >> 5) & 31
     }
-    fn valid(self) -> bool {
+    pub(crate) fn valid(self) -> bool {
         self.flags & 1 != 0
     }
-    fn zero(self) -> bool {
+    pub(crate) fn zero(self) -> bool {
         self.flags & 2 != 0
     }
-    fn large(self) -> bool {
+    pub(crate) fn large(self) -> bool {
         self.flags & 0x400 != 0
     }
-    fn read_only(self) -> bool {
+    pub(crate) fn read_only(self) -> bool {
         self.flags & 8 != 0
     }
 }
@@ -47,7 +47,7 @@ impl Segment {
             leaf_local: directory_local || selected,
         }
     }
-    fn frame(self, entry: Entry) -> u64 {
+    pub(crate) fn frame(self, entry: Entry) -> u64 {
         entry
             .page_address
             .wrapping_add(((self.base as i64) >> 12) as u64)

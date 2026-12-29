@@ -9,6 +9,7 @@ struct CpuTable<'a> {
     input: Input<'a>,
     dst: *mut u64,
     ctx: &'a WddmAdapterContext,
+    private_root: bool,
 }
 
 struct Input<'a>(&'a DxgkBuildPagingUpdatePageTable);
@@ -62,7 +63,10 @@ impl Tables for CpuTable<'_> {
     fn store(&mut self, word: usize, value: u64) {
         // Keep the private mapping and its lock scope while this adapter
         // still uses a single hardware page as its level-three root.
-        if self.input.0.page_table_level == 3 && word == crate::hw_exec::KMD_PD2_INDEX {
+        if self.private_root
+            && self.input.0.page_table_level == 3
+            && word == crate::hw_exec::KMD_PD2_INDEX
+        {
             // SAFETY: this CPU table must be resident throughout the DDI.
             let root = unsafe { MmGetPhysicalAddress(self.dst.cast()) };
             let _guard = unsafe { self.ctx.state_lock.lock_raise_to_dpc() };
@@ -103,6 +107,10 @@ pub(super) unsafe fn apply(
         2 | 3 => Level::Upper,
         _ => return Err(NtStatus::INVALID_PARAMETER),
     };
+    let pre_gsp = ctx.pre_gsp.published;
+    if pre_gsp && u.update_mode != 0 {
+        return Err(NtStatus::NOT_SUPPORTED);
+    }
     let physical = match u.update_mode {
         0 => false,
         // 1419a32eb diagnoses physical levels above two. The CPU
@@ -231,20 +239,36 @@ pub(super) unsafe fn apply(
         input: Input(&u),
         dst,
         ctx,
+        private_root: !pre_gsp,
     };
     // fill_page_table_level_desc currently publishes 4096 bytes for every
     // level. The 44-bit OS root spans multiple hardware pages on stock.
-    let result = request
-        .write(
+    let result = if pre_gsp {
+        nv_win_core::mmu::pascal_wddm::write(
+            request,
             &mut tables,
             4096 / size_of::<u64>(),
             policy,
             alloc_placement,
         )
-        .map_err(|e| match e {
-            Error::Bounds => NtStatus::INVALID_PARAMETER,
-            Error::MissingAllocation => NtStatus::NOT_SUPPORTED,
-        })?;
+        .map_err(|error| match error {
+            nv_win_core::mmu::pascal_wddm::Error::Bounds => NtStatus::INVALID_PARAMETER,
+            nv_win_core::mmu::pascal_wddm::Error::MissingAllocation
+            | nv_win_core::mmu::pascal_wddm::Error::Unsupported => NtStatus::NOT_SUPPORTED,
+        })?
+    } else {
+        request
+            .write(
+                &mut tables,
+                4096 / size_of::<u64>(),
+                policy,
+                alloc_placement,
+            )
+            .map_err(|e| match e {
+                Error::Bounds => NtStatus::INVALID_PARAMETER,
+                Error::MissingAllocation => NtStatus::NOT_SUPPORTED,
+            })?
+    };
     core::sync::atomic::fence(Ordering::SeqCst);
     crate::hw_exec::mark_pt_dirty();
     arg.multipass_offset = result.progress;
@@ -269,7 +293,8 @@ pub(super) unsafe fn flush(
     // architecture, so every Blackwell2 chip passes. Older architectures need
     // their own verified producer. Never turn a missing channel into a BAR0
     // flush. dxgmms2 bugchecks 0x10E (0xB) on any failure returned here.
-    if !ctx.preemption_caps.architecture_1b0 || !ctx.preemption_caps.wide_signal {
+    let pre_gsp = ctx.pre_gsp.published;
+    if !pre_gsp && (!ctx.preemption_caps.architecture_1b0 || !ctx.preemption_caps.wide_signal) {
         return Err(NtStatus::NOT_SUPPORTED.raw());
     }
     let Some(system) = (unsafe { arg.h_system_context.cast::<WddmContextWrapper>().as_ref() })
@@ -279,6 +304,21 @@ pub(super) unsafe fn flush(
     let handle = system.handle;
     if system.policy.class != 0 || system.node_ordinal != nv_win_core::wddm_state::PAGING_NODE {
         return Err(NtStatus::INVALID_PARAMETER.raw());
+    }
+    if pre_gsp {
+        let mut bar0 = unsafe { crate::pci::RawBar0::of(&raw const ctx.bar0_map) };
+        let _guard = super::GspLockGuard::acquire(&ctx.gsp_lock);
+        if let Err(status) = crate::pascal_mmu::flush_all(&mut bar0) {
+            klog::record(
+                b"PreGspTlb",
+                u64::from(status.0 as u32),
+                u64::from(handle),
+                request.start_virtual_address,
+                request.end_virtual_address,
+            );
+            return Err(NtStatus::UNSUCCESSFUL.raw());
+        }
+        return Ok(());
     }
     unsafe {
         build_dma_with(ctx, arg, |ctx, id, packet, dma, private| {

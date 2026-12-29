@@ -274,6 +274,29 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
       interrupt programming, persistent VRAM reservations, a Pascal BAR1 host-aperture table
       owner (host aperture stays `None`), or a real GPU UUID; must not be enabled on the dock
       until the hardware test plan prerequisites are reviewed.
+  - Sixth follow-up (persistent VRAM owner + Pascal MMU/PTE backing, `[V]` host tests):
+    - `stage_f::PreGspRuntime` now retains the discovered `FbOwner` (`prepare_owned`,
+      `activate(plan, owner)`), preallocates one 4 KiB PDE3 root-shim page from the driver VRAM
+      window `[local_bytes, fb_bytes)` (refusing out-of-window leases with `Reserve` after
+      releasing them), tracks up to 8 per-context root slots (`ensure_root_shim`/`record_root`/
+      `root_shim`), and drops all reservations on `unpublish`.
+    - `src/nvidia/src/mmu/pascal_wddm.rs`: Pascal GMMU v2 encoder for the 47-bit 4-level
+      CPU-virtual WDDM tree (leaf 4K/64K PTEs, dual PDE0 big/small halves, single upper PDEs,
+      PDE3 root shim); validates every entry before writing; flags `0x9d` (no 2 MiB big
+      pages), 64K leaf table 0x100 bytes. `fill_gpu_mmu_caps` branches on Pascal identity.
+    - `kernel-wddm/src/pascal_mmu.rs`: PRAMIN 32-byte root-shim upload (`Window::write` with
+      recovery) and global Pascal TLB invalidation (`0x100cb8`, `0x100cec`, `0x100cbc`, poll
+      `0x100c80` space/empty). `page_table::apply` routes pre-GSP CPU updates to the Pascal
+      encoder and rejects GPU-physical mode; `page_table::flush` uses the Pascal MMIO
+      invalidate under `gsp_lock`; `SetRootPageTable` validates system-memory roots, reserves
+      and writes a per-context shim, records it, and logs `PreGspRoot`/`PreGspTlb`.
+    - Host tests: core `pascal_wddm` 8 tests; miniport `pascal_mmu` 2; `stage_f` owner/window
+      test; `contracts` Pascal UpdatePageTable, SetRootPageTable shim, FlushTlb tests (467
+      miniport tests total).
+    - Live caveat: still no channel/instance-block binding of the shim PDB, no per-context
+      root-slot release on DestroyContext, no 2 MiB pages, no WPR/display exclusion from the
+      Windows segment, and PRAMIN/MMIO root/TLB writes are host-mocked only. Keep
+      `Trial\PreGspPublish` disabled on the dock.
 - Gap: the six-client PMU ACR shadow, SEC2 runner/PMU start and VRAM owner are staged/wired
   offline, but live hardware readiness still needs exclusive framebuffer ownership/display
   reservation policy, kernel DMA/IOMMU + BAR2/PRAMIN ownership, and hardware verification of
@@ -374,6 +397,16 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
   `40901a946307be89b07d0e4e6d0d577d844020310be570efa0ac5d42b854048b`, PE gate `passed: true`,
   largest stack 888 B, 0 SIMD, 0 errors). `Trial\PreGspPublish` remains host-tested only and is
   not enabled on the dock.
+- Validation after persistent VRAM owner + Pascal MMU/PTE backing (`[V]`,
+  `target\validate-after-pascal-mmu.log`): `tools\validate_all.ps1` with LLVM on `PATH`
+  **ALL 6/6 GATES PASSED** (fmt, clippy `-D warnings`, workspace tests incl. `mmu::pascal_wddm`
+  8 tests and Pascal `fill_gpu_mmu_caps`, miniport 467 tests incl. `pascal_mmu` 2, `stage_f`
+  owner/reserve test, Pascal UpdatePageTable/SetRootPageTable/FlushTlb contracts, Python gate
+  tests, release `.sys` 744,960 bytes SHA-256
+  `44e0b492e88130a6eac6b4a25340d6c462fb4e77412a018a0ca4f2dacdfb30c8`, PE gate `passed: true`,
+  largest stack 888 B, 0 SIMD, 0 errors; kernel build has only the pre-existing LNK4216
+  linker-info warning). `Trial\PreGspPublish` remains host-tested only and is not enabled on
+  the dock.
 
 ## Work plan
 

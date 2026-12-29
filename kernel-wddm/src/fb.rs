@@ -45,6 +45,13 @@ pub(crate) struct FbAllocation {
 
 #[allow(dead_code)]
 impl FbAllocation {
+    pub(crate) const fn empty() -> Self {
+        Self {
+            inner: None,
+            address: 0,
+            bytes: 0,
+        }
+    }
     pub(crate) const fn address(&self) -> u64 {
         self.address
     }
@@ -62,6 +69,18 @@ pub(crate) struct FbOwner {
 }
 
 impl FbOwner {
+    /// All-zero-valid empty owner, used before Stage F publication and after
+    /// teardown. It accepts no allocations.
+    pub(crate) const fn empty() -> Self {
+        Self {
+            heap: Heap::empty(),
+        }
+    }
+
+    pub(crate) const fn is_empty(&self) -> bool {
+        self.heap.bytes() == 0
+    }
+
     /// Reversible selector probe + heap creation. On a probe failure the
     /// original selectors are restored before returning; a failed restore is
     /// reported distinctly.

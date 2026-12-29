@@ -457,7 +457,7 @@ system_memory_bytes }`; `GP107_RESERVED_BYTES = 256 MiB` leaves a 4 GiB GP107 bo
 3840 MiB Windows local segment. `stage_f::PreGspRuntime` (`published`, `plan`; all-zero is the
 unpublished default) is stored in `WddmAdapterContext::pre_gsp`. With `Trial\PreGspPublish`
 present, `pre_gsp_publish` requires a POSTed card (read-only `PreGspStateProbe`), runs the
-reversible `FbOwner::discover` selector probe (no VRAM lease is retained), builds the plan from
+reversible `FbOwner::discover` selector probe (the owner is retained on activation), builds the plan from
 `ctx.bar1_size`, `rm_server.system_memory_bytes` and `ctx.bar1.host_aperture()` (currently
 `None` until a Pascal BAR1 table owner exists, so no host aperture is published), runs the
 read-only VBIOS probes, sets `ctx.adapter.identity`, `rm_server.set_vram_total(fb_bytes)`,
@@ -480,8 +480,33 @@ start begins unpublished. The `UMDRIVERPRIVATE` wide-memory fallback uses the po
 `vram_total`/`system_memory_bytes`; `chip_specs` now has a GP107M row (GTX 1050, 5 SMs,
 128-bit, 4 GiB, clocks/power unreported pending a stock capture). Host tests cover the
 publication plan, posted/VRAM/BAR1 failure codes, reversible selector restore, published
-segment descriptors with no R620 identity, and GP107 specs. Still open for live Stage F:
-persistent VRAM reservations and Pascal MMU/PTE backing for VidMm allocations, engine/FIFO/GR
+segment descriptors with no R620 identity, and GP107 specs.
+
+**Stage F persistent VRAM owner + Pascal MMU/PTE backing landed (`[V]` host tests, still behind
+`Trial\PreGspPublish`):** `PreGspRuntime::prepare_owned` returns the live `FbOwner`;
+`activate(plan, owner)` retains it and reserves one 4 KiB Pascal PDE3 root-shim page from the
+driver VRAM window `[local_bytes, fb_bytes)` (top 256 MiB on the 4 GiB board). `allocate_vram`/
+`release_vram` refuse or leak-free any lease outside that window; up to 8 per-context shim
+pages (system slot preallocated at activation) are tracked with `ensure_root_shim`/
+`record_root`, and `unpublish` drops the owner and reservations on stop/remove. New
+`nv_win_core::mmu::pascal_wddm` encodes Pascal GMMU v2 page tables for the 47-bit four-level
+CPU-virtual WDDM layout: leaf PTEs (4 KiB/64 KiB, video/system-coherent/system-noncoherent),
+dual PDE0 big/small halves, single upper PDEs, and the PDE3 root-shim entry pointing entry 0 at
+the WDDM root table (PDE2). `fill_gpu_mmu_caps` reports Pascal flags `0x9d` (no 2 MiB large
+pages), `leaf_page_table_size_64k = 0x100` (32 PTEs), 47-bit/4-level CPU_VIRTUAL;
+`page_table::apply` routes pre-GSP CPU updates through the Pascal writer (rejects GPU-physical
+mode, validates every entry before writing), and `page_table::flush` performs a global
+all-PDB/all-VA Pascal MMIO invalidation (`0x100cb8`, `0x100cec`, `0x100cbc`, bounded wait on
+`0x100c80` FIFO space/empty) under `gsp_lock`. `SetRootPageTable` for pre-GSP validates a
+4 KiB-aligned system-memory root (`segment_id == 0`, 1..=512 entries), reserves the context's
+shim page, writes the 32-byte shim through PRAMIN (`Window::write`, selector restored), and
+records the root; failures log `PreGspRoot` and never fabricate a successful binding.
+`pre_gsp_publish` logs `PreGspVram` `[system_shim, local_bytes, fb_bytes, owner_bytes]`.
+Host tests cover the publication plan/owner window/root-slot flow, Pascal leaf/dual/upper
+encodings, root shim, PRAMIN upload, CPU UpdatePageTable routing, per-context root shims and
+FlushTlb MMIO. Still open for live Stage F: binding each context shim/PDB into a real Pascal
+instance block/channel plus TLB invalidation per PDB, releasing root slots on context destroy,
+2 MiB Pascal big pages, WPR/display ranges excluded from the Windows segment, engine/FIFO/GR
 discovery and hardware interrupts, a Pascal BAR1 host-aperture table owner, and a non-zero GPU
 UUID; `Trial\PreGspPublish` is host-tested only and must not be enabled on the dock until the
 hardware test plan's prerequisite stages are reviewed.
@@ -514,8 +539,12 @@ plan `[1, fb_bytes, reference_local_span, reference_division_own]` or `[0, code,
 0]`), and `PreGspSeg` (Stage F provisional segment preview `[1, local_bytes,
 aperture_bytes, flags]` or `[0, code, detail, 0]`). With `Trial\PreGspPublish` also present:
 `PreGspIntr` `[intr_trial_on, bar1_bound, host_present, 16]`, `PreGspPub` (publication result
-`[1, fb_bytes, local_bytes, aperture_bytes]` or `[0, code, detail, 0]`) and, on stop/remove,
-`PreGspUnpub` `[fb_bytes, local_bytes, 0, 0]`. `PreGspStageC` tag 4 records a pool
+`[1, fb_bytes, local_bytes, aperture_bytes]` or `[0, code, detail, 0]` with code 4 not
+published / 5 VRAM reserve / 6 root shim), `PreGspVram` `[system_shim_fb, local_bytes,
+fb_bytes, owner_bytes]`, `PreGspRoot` (per-context root shim result `[1, h_context, root_pa,
+shim_fb]` or `[0, code, detail, 0]`), `PreGspTlb` `[nv_status, h_context, start_va, end_va]`
+on a failed Pascal TLB invalidate, and, on stop/remove, `PreGspUnpub` `[fb_bytes, local_bytes,
+0, 0]`. `PreGspStageC` tag 4 records a pool
 allocation failure for the Stage C prepared set; tag 3 records preparation errors. Absent the
 explicit `Trial\PreGspPublish` gate none of these changes the Code 43 result; with that gate
 present and its preconditions met the adapter is published, otherwise it remains fail-closed to

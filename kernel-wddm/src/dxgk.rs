@@ -2241,7 +2241,7 @@ unsafe extern "system" fn dxgk_ddi_add_device(
         c.bar1_pa = 0;
         c.bar1_size = 0;
         c.fb_bytes = 0;
-        c.pre_gsp = PreGspRuntime::EMPTY;
+        // `pre_gsp` is zero-valid (`PreGspRuntime::EMPTY`) and was cleared above.
         // Queue and per-engine records are zero-valid in the cleared pool.
         c.d3d_q_head = AtomicU32::new(0);
         c.d3d_q_tail = AtomicU32::new(0);
@@ -4098,14 +4098,14 @@ unsafe fn pre_gsp_publish(
     }
     let reserved = nv_win_core::gpu::pre_gsp::wddm_plan::GP107_RESERVED_BYTES;
     let host = ctx.bar1.host_aperture();
-    let plan = match crate::stage_f::PreGspRuntime::prepare(
+    let (plan, owner) = match crate::stage_f::PreGspRuntime::prepare_owned(
         &mut ctx.bar0_map,
         ctx.bar1_size,
         ctx.rm_server.system_memory_bytes,
         host,
         reserved,
     ) {
-        Ok(plan) => plan,
+        Ok(value) => value,
         Err(error) => {
             klog::record(
                 b"PreGspPub",
@@ -4154,7 +4154,25 @@ unsafe fn pre_gsp_publish(
         u64::from(host.is_some()),
         u64::from(masks.len() as u32),
     );
-    ctx.pre_gsp.activate(plan);
+    if let Err(error) = ctx.pre_gsp.activate(plan, owner) {
+        klog::record(
+            b"PreGspPub",
+            0,
+            u64::from(error.code()),
+            u64::from(error.detail()),
+            0,
+        );
+        return NtStatus::NOT_SUPPORTED.raw();
+    }
+    if let Some(shim) = ctx.pre_gsp.root_shim(true, 0) {
+        klog::record(
+            b"PreGspVram",
+            shim,
+            plan.segments.local_bytes,
+            plan.memory.fb_bytes,
+            ctx.pre_gsp.owner_bytes(),
+        );
+    }
     klog::record(
         b"PreGspPub",
         1,
@@ -6350,6 +6368,63 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
         arg.segment_offset,
         u64::from(arg.num_entries),
     );
+    if ctx.pre_gsp.published {
+        let system = arg.h_context.is_null();
+        if arg.segment_id != 0
+            || arg.segment_offset == 0
+            || arg.segment_offset & 0xfff != 0
+            || arg.num_entries == 0
+            || arg.num_entries > 512
+        {
+            klog::record(
+                b"PreGspRoot",
+                0,
+                1,
+                u64::from(arg.segment_id),
+                arg.segment_offset,
+            );
+            return;
+        }
+        let shim = match ctx.pre_gsp.ensure_root_shim(system, ctx_h) {
+            Ok(shim) => shim,
+            Err(error) => {
+                klog::record(
+                    b"PreGspRoot",
+                    0,
+                    u64::from(error.code()),
+                    u64::from(error.detail()),
+                    0,
+                );
+                return;
+            }
+        };
+        match crate::pascal_mmu::write_root_shim(&mut ctx.bar0_map, shim, arg.segment_offset) {
+            Ok(()) => {
+                if let Err(error) =
+                    ctx.pre_gsp
+                        .record_root(system, ctx_h, arg.segment_offset, arg.num_entries)
+                {
+                    klog::record(
+                        b"PreGspRoot",
+                        0,
+                        u64::from(error.code()),
+                        u64::from(error.detail()),
+                        0,
+                    );
+                    return;
+                }
+                klog::record(b"PreGspRoot", 1, u64::from(ctx_h), arg.segment_offset, shim);
+            }
+            Err(error) => klog::record(
+                b"PreGspRoot",
+                0,
+                u64::from(error.code()),
+                u64::from(error.detail()),
+                0,
+            ),
+        }
+        return;
+    }
     if ctx.hw_exec.is_null()
         || ctx.gsp_session.is_null()
         || arg.segment_offset == 0
