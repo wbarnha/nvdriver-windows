@@ -316,6 +316,8 @@ fn channel_root_tables_share_per_root_and_bar1_userd_drives_submission() {
     let mut runtime = PreGspRuntime::default();
     runtime.activate(plan, owner).unwrap();
     mapped.write32(0x0010_0c80, 0x0020_8001).unwrap();
+    assert_ne!(runtime.runlist_fb(), 0);
+    let pr = |address: u64| 0x0070_0000u32 + (address & 0xffff) as u32;
 
     // System slot: install its per-root table set and channel image.
     let tables0 = runtime
@@ -347,6 +349,21 @@ fn channel_root_tables_share_per_root_and_bar1_userd_drives_submission() {
     crate::pascal_mmu::write_root_shim(&mut mapped, system.shim_fb, 0x1234_5000).unwrap();
     crate::pascal_mmu::write_channel(&mut mapped, &pages0).unwrap();
     runtime.record_root(true, 0, 0x1234_5000, 512).unwrap();
+
+    // The bound channel joins runlist 0 as a single-channel TSG.
+    runtime.publish_runlist(&mut mapped).unwrap();
+    assert_eq!(runtime.runlist_entries(), 2);
+    let runlist_fb = runtime.runlist_fb();
+    let descriptor =
+        pascal_channel::runlist_descriptor(0, system.instance_fb, system.userd_fb).unwrap();
+    for (index, &word) in descriptor.iter().enumerate() {
+        assert_eq!(
+            nv_win_core::gpu::MmioAccess::read32(&mapped, pr(runlist_fb) + 4 * index as u32),
+            word
+        );
+    }
+    assert_eq!(mapped.read32(0x2270).unwrap(), (runlist_fb >> 12) as u32);
+    assert_eq!(mapped.read32(0x2274).unwrap() & 0xfffff, 2);
 
     // The channel's PTEs map GPFIFO then USERD at entries 0/1 of the PTE page.
     let pte0 = |mapped: &MappedBar0, tables: u64, offset: u64| {
@@ -417,6 +434,72 @@ fn channel_root_tables_share_per_root_and_bar1_userd_drives_submission() {
         Err(StageFError::Submit(3))
     );
 
+    // Fence tracking: consume the two raw entries (GP_GET = 2), then a tracked
+    // submission at slot 2 stays pending until GP_GET advances past it.
+    nv_win_core::gpu::MmioAccess::write32(&mut mapped, pr(system.userd_fb + 0x88), 2);
+    let tracked = runtime
+        .submit_command(&mut mapped, 0, 0x4000, 16, 21, 1, 0)
+        .unwrap()
+        .unwrap();
+    assert_eq!(tracked.gpfifo_offset, 16);
+    assert_eq!(tracked.put, 3);
+    assert_eq!(tracked.entry, [0x4000, 0x1100]);
+    assert_eq!(runtime.pending_count(), 1);
+    let mut batch = [CompletedFence::EMPTY; 4];
+    assert_eq!(
+        runtime.poll_completions(&mut mapped, &mut batch).unwrap(),
+        0
+    );
+    nv_win_core::gpu::MmioAccess::write32(&mut mapped, pr(system.userd_fb + 0x88), 3);
+    assert_eq!(
+        runtime.poll_completions(&mut mapped, &mut batch).unwrap(),
+        1
+    );
+    assert_eq!(batch[0].fence, 21);
+    assert_eq!((batch[0].node, batch[0].engine), (1, 0));
+    assert!(!batch[0].faulted && batch[0].channel == 0);
+    let seq = [batch[0].seq];
+    runtime.ack_completions(&seq);
+    assert_eq!(runtime.pending_count(), 0);
+    assert_eq!(
+        runtime.poll_completions(&mut mapped, &mut batch).unwrap(),
+        0
+    );
+
+    // Zero-length submission completes immediately without a GPFIFO entry.
+    assert_eq!(
+        runtime
+            .submit_command(&mut mapped, 0, 0, 0, 22, 2, 0)
+            .unwrap(),
+        None
+    );
+    assert_eq!(runtime.pending_count(), 1);
+    assert_eq!(
+        runtime.poll_completions(&mut mapped, &mut batch).unwrap(),
+        1
+    );
+    assert_eq!(batch[0].fence, 22);
+    assert_eq!((batch[0].node, batch[0].engine), (2, 0));
+    assert!(!batch[0].faulted);
+    let seq = [batch[0].seq];
+    runtime.ack_completions(&seq);
+    assert_eq!(runtime.pending_count(), 0);
+
+    // Failed submissions complete as faulted fences.
+    assert!(runtime.queue_failed_submission(23, 3, 0));
+    assert_eq!(
+        runtime.poll_completions(&mut mapped, &mut batch).unwrap(),
+        1
+    );
+    assert_eq!(batch[0].fence, 23);
+    assert!(batch[0].faulted);
+    let seq = [batch[0].seq];
+    runtime.ack_completions(&seq);
+    assert_eq!(
+        runtime.submit_command(&mut mapped, 0x99, 0x5000, 16, 24, 0, 0),
+        Err(StageFError::Submit(1))
+    );
+
     // A second context on the same WDDM root shares the table set; a third
     // context on another root gets its own table set.
     let after_system = runtime.owner_free_ranges().to_vec();
@@ -431,6 +514,8 @@ fn channel_root_tables_share_per_root_and_bar1_userd_drives_submission() {
     crate::pascal_mmu::write_root_shim(&mut mapped, slot1.shim_fb, 0x2222_2000).unwrap();
     crate::pascal_mmu::write_channel(&mut mapped, &pages1).unwrap();
     runtime.record_root(false, 0x55, 0x2222_2000, 512).unwrap();
+    runtime.publish_runlist(&mut mapped).unwrap();
+    assert_eq!(runtime.runlist_entries(), 4);
     let slot2 = runtime.ensure_channel(false, 0x66).unwrap();
     assert_eq!(slot2.channel, 2);
     assert_eq!(
@@ -446,6 +531,12 @@ fn channel_root_tables_share_per_root_and_bar1_userd_drives_submission() {
     crate::pascal_mmu::write_root_shim(&mut mapped, slot2.shim_fb, 0x2222_2000).unwrap();
     crate::pascal_mmu::write_channel(&mut mapped, &pages2).unwrap();
     runtime.record_root(false, 0x66, 0x2222_2000, 512).unwrap();
+    runtime.publish_runlist(&mut mapped).unwrap();
+    assert_eq!(runtime.runlist_entries(), 6);
+    assert_eq!(
+        nv_win_core::gpu::MmioAccess::read32(&mapped, pr(runlist_fb) + 4 * 10),
+        pascal_channel::runlist_descriptor(2, slot2.instance_fb, slot2.userd_fb).unwrap()[2]
+    );
     let table_p = runtime
         .root_tables()
         .iter()
@@ -462,8 +553,12 @@ fn channel_root_tables_share_per_root_and_bar1_userd_drives_submission() {
     assert_ne!(pte0(&mapped, tables_p, 32), 0);
     assert_ne!(pte0(&mapped, tables_p, 40), 0);
 
-    // Destroying the first context clears only its PTEs; the shared root
-    // table set stays for the second context.
+    // Destroying the first context removes it from the runlist and clears only
+    // its PTEs; the shared root table set stays for the second context.
+    runtime
+        .remove_channel_from_runlist(&mut mapped, 0x66)
+        .unwrap();
+    assert_eq!(runtime.runlist_entries(), 4);
     let released2 = runtime.release_root(&mut mapped, 0x66).unwrap().unwrap();
     assert_eq!(released2.channel, 2);
     let table_p = runtime
@@ -481,6 +576,10 @@ fn channel_root_tables_share_per_root_and_bar1_userd_drives_submission() {
 
     // Destroying the last context clears the root PDE2 entry and releases the
     // table set and all per-slot pages back to the persistent owner.
+    runtime
+        .remove_channel_from_runlist(&mut mapped, 0x55)
+        .unwrap();
+    assert_eq!(runtime.runlist_entries(), 2);
     let released1 = runtime.release_root(&mut mapped, 0x55).unwrap().unwrap();
     assert_eq!(released1.channel, 1);
     assert!(runtime.root_entry_for_pa(0x2222_2000).is_none());
@@ -490,7 +589,10 @@ fn channel_root_tables_share_per_root_and_bar1_userd_drives_submission() {
         .all(|table| !(table.used && table.root_pa == 0x2222_2000)));
     assert_eq!(runtime.owner_free_ranges(), &after_system[..]);
 
-    // Releasing the system slot clears the last root table.
+    // Releasing the system slot clears the runlist and the last root table.
+    runtime.remove_channel_from_runlist(&mut mapped, 0).unwrap();
+    assert_eq!(runtime.runlist_entries(), 0);
+    assert_eq!(mapped.read32(0x2274).unwrap() & 0xfffff, 0);
     let released0 = runtime.release_root(&mut mapped, 0).unwrap().unwrap();
     assert_eq!(released0.channel, 0);
     assert!(runtime.root_entry_for_pa(0x1234_5000).is_none());

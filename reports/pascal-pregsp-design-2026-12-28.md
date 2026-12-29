@@ -531,17 +531,33 @@ to the owner and logs `PreGspChan`. `PreGspPublish` also binds the Pascal BAR1 U
 (`BAR1_BLOCK` `0x1704`, 5-page VRAM page table + instance block, per-PDB HUB_ONLY TLB
 invalidate, `BAR1_USERD_BASE` `0x2254` = 2 MiB, BAR1 window mapped at 2 MiB) and logs
 `PreGspBar1`; stop/unpublish restores the previous `0x1704`/`0x2254` registers and unmaps
-the window. The submission helper (`PreGspRuntime::submit_gpfifo`, host-tested but not yet
-called by `DxgkDdiSubmitCommand`) reads `GP_GET` through PRAMIN, encodes and writes the
-GPFIFO entry, flushes posted writes and rings the Pascal doorbell by writing `GP_PUT`
-through the BAR1 USERD window. `gp106_bootstrap::Heap::release_range` /
-`FbOwner::release_range` allow range release without long-lived tokens. Still open for live
-Stage F: wiring pre-GSP WDDM submission/fences/runlist to the submission helper, per-PDB
-targeted TLB invalidation for the WDDM channels, 2 MiB Pascal big pages, WPR/display ranges
-excluded from the Windows segment, engine/FIFO/GR discovery and hardware interrupts, a
-Pascal BAR1 host-aperture table owner for the WDDM local segment (currently `None`), and a
-non-zero GPU UUID; `Trial\PreGspPublish` is host-tested only and must not be enabled on the
-dock until the hardware test plan's prerequisite stages are reviewed.
+the window. `PreGspRuntime::submit_command` / `DxgkDdiSubmitCommand` for a published
+pre-GSP adapter reads `GP_GET` through PRAMIN, encodes the `NVC06F_GP_ENTRY`, writes it into
+the GPFIFO ring through PRAMIN, flushes posted writes, rings the Pascal doorbell by writing
+`GP_PUT` through the BAR1 USERD window and queues the WDDM fence; a zero-length submission
+queues an immediate fence. A dedicated `pre_gsp_completion_poller` thread reads each
+channel's `GP_GET` (per-channel FIFO order, 256-entry pending queue), delivers
+`DXGK_INTERRUPT_DMA_COMPLETED` packets through `DxgkCbSynchronizeExecution` +
+`DxgkCbQueueDpc`, advances the node's `QueryCurrentFence` counter and acknowledges the queue
+only after successful delivery; failed submissions complete with the faulted packet
+(type 9). `SetRootPageTable` attaches the channel to the per-root shared table set and
+publishes a runlist-0 image of single-channel TSGs (`runlist_descriptor`: Pascal 8-byte TSG
+header + channel descriptor from the instance/USERD VRAM addresses,
+`NV_PFIFO_RUNLIST_BASE`/`NV_PFIFO_RUNLIST`, bounded `0x2284` pending-bit poll);
+`DestroyContext` removes the channel from runlist 0 before unbinding, converting any pending
+fences to faulted. A PRAMIN spinlock serializes the shared `0x1700` window across PASSIVE
+setup, DISPATCH submissions and poller reads; `PreGspRuntime` uses a state spinlock plus a
+mapped `RootPage` handle so `MmMapIoSpace*` is never called under a spinlock. Submission
+pushbuffers must live below the Pascal 40-bit GP-entry VA limit (a higher VA fails closed as
+a faulted fence); engine/FIFO/GR bring-up is still required before hardware executes the
+runlist. `gp106_bootstrap::Heap::release_range` / `FbOwner::release_range` allow range
+release without long-lived tokens. Still open for live Stage F: engine/FIFO/GR discovery and
+hardware interrupts (the channel is published on runlist 0 and completes from `GP_GET`
+polling only), per-PDB targeted TLB invalidation for the WDDM channels, 2 MiB Pascal big
+pages, WPR/display ranges excluded from the Windows segment, a Pascal BAR1 host-aperture
+table owner for the WDDM local segment (currently `None`), and a non-zero GPU UUID;
+`Trial\PreGspPublish` is host-tested only and must not be enabled on the dock until the
+hardware test plan's prerequisite stages are reviewed.
 
 ## 4. Stage gates and logging
 
@@ -572,15 +588,18 @@ plan `[1, fb_bytes, reference_local_span, reference_division_own]` or `[0, code,
 aperture_bytes, flags]` or `[0, code, detail, 0]`). With `Trial\PreGspPublish` also present:
 `PreGspIntr` `[intr_trial_on, bar1_bound, host_present, 16]`, `PreGspPub` (publication result
 `[1, fb_bytes, local_bytes, aperture_bytes]` or `[0, code, detail, 0]` with code 4 not
-published / 5 VRAM reserve / 6 root shim / 7 BAR1 USERD binding / 8 channel submission),
-`PreGspVram` `[system_shim_fb, local_bytes, fb_bytes, owner_bytes]`, `PreGspBar1` (binding
-`[1, userd_pool_fb, 0x200000, bar1_table_fb]`, restore failure `[0, previous_block,
-previous_userd, 0]`, or failure `[0, code, detail, bar1_pa]`), `PreGspRoot` (per-context root
-shim result `[1, h_context, root_pa, shim_fb]` or `[0, code, detail, 0]`), `PreGspChan`
-(channel bind `[1, channel, instance_fb, h_context]`, unbind/release `[0, channel,
-instance_fb, h_context]`, or `[u64::MAX, code, detail, h_context]` on failure), `PreGspTlb`
-`[nv_status, h_context, start_va, end_va]` on a failed Pascal TLB invalidate, and, on
-stop/remove, `PreGspUnpub` `[fb_bytes, local_bytes, 0, 0]`. `PreGspStageC` tag 4 records a pool
+published / 5 VRAM reserve / 6 root shim / 7 BAR1 USERD binding / 8 channel submission / 9
+runlist submission), `PreGspVram` `[system_shim_fb, local_bytes, fb_bytes, owner_bytes]`,
+`PreGspBar1` (binding `[1, userd_pool_fb, 0x200000, bar1_table_fb]`, restore failure
+`[0, previous_block, previous_userd, 0]`, or failure `[0, code, detail, bar1_pa]`),
+`PreGspRoot` (per-context root shim result `[1, h_context, root_pa, shim_fb]` or
+`[0, code, detail, 0]`), `PreGspRunlist` (success `[1, entries, runlist_fb, 0]`, failure
+`[0, code<<32 | detail, 0, 0]`), `PreGspSub` (success `[1, fence<<32 | channel, put, va]`,
+zero-length `[2, fence<<32 | channel, 0, 0]`, failure `[0, code<<32 | detail, fence, va]`),
+`PreGspChan` (channel bind `[1, channel, instance_fb, h_context]`, unbind/release `[0,
+channel, instance_fb, h_context]`, or `[u64::MAX, code, detail, h_context]` on failure),
+`PreGspTlb` `[nv_status, h_context, start_va, end_va]` on a failed Pascal TLB invalidate,
+and, on stop/remove, `PreGspUnpub` `[fb_bytes, local_bytes, 0, 0]`. `PreGspStageC` tag 4 records a pool
 allocation failure for the Stage C prepared set; tag 3 records preparation errors. Absent the
 explicit `Trial\PreGspPublish` gate none of these changes the Code 43 result; with that gate
 present and its preconditions met the adapter is published, otherwise it remains fail-closed to

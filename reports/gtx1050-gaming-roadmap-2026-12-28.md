@@ -157,9 +157,19 @@ returns `STATUS_NOT_SUPPORTED` (Code 43). Everything below M0 is planned work.
   window mapped) and `submit_gpfifo` writes a GPFIFO entry through PRAMIN, flushes posted
   writes and rings the doorbell by writing `GP_PUT` through the BAR1 USERD window (not yet
   called by `DxgkDdiSubmitCommand`).
-  Remaining blockers for a real published Pascal adapter: pre-GSP WDDM submission
-  fences/runlist wiring, per-PDB targeted TLB invalidation, 2 MiB pages, excluding WPR/display
-  ranges from the Windows segment, engine/FIFO/GR discovery and hardware interrupts, a Pascal
+- Pre-GSP `DxgkDdiSubmitCommand` + fence/runlist plumbing landed host-tested: published
+  channels are added to runlist 0 as single-channel Pascal TSGs (`0x2270`/`0x2274`,
+  `0x2284` pending poll); `SubmitCommand` writes the GPFIFO entry, rings the BAR1 USERD
+  `GP_PUT` doorbell and queues the fence; a pre-GSP completion poller reads `GP_GET` through
+  PRAMIN and delivers `DMA_COMPLETED`/faulted packets via `DxgkCbSynchronizeExecution` +
+  `DxgkCbQueueDpc`, advancing `QueryCurrentFence`; zero-length submissions complete
+  immediately and failed submissions (including pushbuffer VAs above the 40-bit GP-entry
+  limit) complete faulted. PRAMIN/state/runlist spinlocks serialize PASSIVE setup with
+  DISPATCH submissions.
+  Remaining blockers for a real published Pascal adapter: engine/FIFO/GR bring-up and
+  hardware interrupts (channels sit on runlist 0 and complete only from `GP_GET` polling;
+  submitted work is not expected to execute on silicon yet), per-PDB targeted TLB
+  invalidation, 2 MiB pages, excluding WPR/display ranges from the Windows segment, a Pascal
   BAR1 host-aperture table owner for the WDDM local segment (currently `None`), non-zero GPU
   UUID, and live validation under the hardware test plan. `Trial\PreGspPublish` must not be
   enabled on the dock yet.

@@ -44,6 +44,7 @@ extern "system" fn DriverEntry(
     driver_object: *mut DriverObject,
     registry_path: *const UnicodeString,
 ) -> NtStatusRaw {
+    crate::pascal_mmu::init_pramin_lock();
     unsafe { initialize_miniport_driver(driver_object, registry_path) }.raw()
 }
 

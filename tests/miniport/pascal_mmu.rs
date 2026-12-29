@@ -232,6 +232,66 @@ fn write_root_tables_and_channel_program_ramfc_ptes_gpfifo_and_userd_slot() {
 }
 
 #[test]
+fn submit_runlist_writes_entries_and_polls_pending_clear() {
+    let mut mapped = unsafe { MappedBar0::map(test_bar()) }.expect("mock MmMapIoSpace allocates");
+    const RUNLIST: u64 = 0xE000_8000;
+    let words = [
+        0x0600_e001u32,
+        0,
+        1,
+        0x000e_0002,
+        0x0600_e002,
+        0,
+        2,
+        0x000e_0042,
+    ];
+    crate::pascal_mmu::submit_runlist(&mut mapped, RUNLIST, &words).unwrap();
+    for (index, &word) in words.iter().enumerate() {
+        assert_eq!(
+            MmioAccess::read32(&mapped, pramin(RUNLIST) + 4 * index as u32),
+            word
+        );
+    }
+    assert_eq!(
+        MmioAccess::read32(&mapped, fifo::NV_PFIFO_RUNLIST_BASE),
+        ((RUNLIST >> 12) as u32) & 0x0fff_ffff
+    );
+    // Eight dwords are four 8-byte runlist entries.
+    assert_eq!(MmioAccess::read32(&mapped, fifo::NV_PFIFO_RUNLIST), 4);
+    // An empty list clears the runlist (zero entries).
+    crate::pascal_mmu::submit_runlist(&mut mapped, RUNLIST, &[]).unwrap();
+    assert_eq!(MmioAccess::read32(&mapped, fifo::NV_PFIFO_RUNLIST), 0);
+    // Pending never clears: bounded poll times out.
+    MmioAccess::write32(
+        &mut mapped,
+        fifo::NV_PFIFO_ENG_RUNLIST_STATUS_BASE,
+        fifo::NV_PFIFO_ENG_RUNLIST_PENDING_BIT,
+    );
+    assert_eq!(
+        crate::pascal_mmu::submit_runlist(&mut mapped, RUNLIST, &words),
+        Err(StageFError::Runlist(3))
+    );
+    assert_eq!(
+        crate::pascal_mmu::submit_runlist(&mut mapped, RUNLIST + 1, &words),
+        Err(StageFError::Runlist(1))
+    );
+    assert_eq!(
+        crate::pascal_mmu::submit_runlist(&mut mapped, RUNLIST, &words[..3]),
+        Err(StageFError::Runlist(1))
+    );
+    assert_eq!(
+        crate::pascal_mmu::submit_runlist(&mut mapped, RUNLIST, &[0u32; 1028]),
+        Err(StageFError::Runlist(1))
+    );
+    let mut unmapped = MappedBar0::unmapped();
+    assert_eq!(
+        crate::pascal_mmu::submit_runlist(&mut unmapped, RUNLIST, &words),
+        Err(StageFError::Runlist(2))
+    );
+    unsafe { mapped.unmap() };
+}
+
+#[test]
 fn install_and_clear_channel_root_validate_the_wddm_root_address() {
     assert_eq!(
         crate::pascal_mmu::install_channel_root(0x1234_5000, 0xE000_5000),

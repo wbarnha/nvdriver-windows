@@ -9,7 +9,12 @@
 #![forbid(unsafe_code)]
 
 use crate::channels::{GpEntry, HostFormat};
-use crate::gpu::legacy_hal::fifo::{build_ramfc_init, encode_ramfc_userd_ptr, USERD_GP_PUT_OFFSET};
+use crate::fifo::{single_channel_runlist, RunlistChannel};
+use crate::gpu::legacy_hal::fifo::{
+    build_ramfc_init, encode_pascal_runlist_channel, encode_pascal_runlist_tsg,
+    encode_ramfc_userd_ptr, USERD_GP_PUT_OFFSET,
+};
+use crate::mmu::Aperture;
 
 pub const RAMFC_BYTES: u64 = 0x200;
 pub const INSTANCE_BYTES: u64 = 0x1000;
@@ -199,6 +204,36 @@ pub const fn userd_put_offset(channel: u16) -> Option<u32> {
     }
 }
 
+/// One single-channel Pascal runlist TSG: the 8-byte TSG header followed by
+/// the 8-byte Pascal channel descriptor (`[tsg_w0, tsg_w1, ch_w0, ch_w1]`).
+/// The channel's VRAM instance and USERD slot both use the video aperture and
+/// TSG id = channel id, runqueue 0, default timeslice scale 3 / timeout 0x80.
+pub fn runlist_descriptor(channel: u16, instance_fb: u64, userd_fb: u64) -> Option<[u32; 4]> {
+    if channel >= 4096 {
+        return None;
+    }
+    let words = single_channel_runlist(RunlistChannel {
+        tsg: channel,
+        channel,
+        runqueue: 0,
+        instance_address: instance_fb,
+        instance_aperture: Aperture::Video,
+        userd_address: userd_fb,
+        userd_aperture: Aperture::Video,
+        timeslice_scale: 3,
+        timeslice_timeout: 0x80,
+    })
+    .ok()?;
+    let tsg = encode_pascal_runlist_tsg(
+        words[2] & 0xfff,
+        (words[1] & 0xff) as u8,
+        ((words[0] >> 16) & 0xf) as u8,
+        ((words[0] >> 24) & 0xff) as u8,
+    )?;
+    let entry = encode_pascal_runlist_channel([words[4], words[5], words[6], words[7]])?;
+    Some([tsg[0], tsg[1], entry[0], entry[1]])
+}
+
 /// Builds the zeroed 512-byte RAMFC image for `channel` into `out`.
 pub fn encode_ramfc(out: &mut [u8], channel: &Channel) -> Option<Ramfc> {
     if out.len() < RAMFC_BYTES as usize {
@@ -332,5 +367,17 @@ mod tests {
         assert_eq!(userd_put_offset(0), Some(0x8c));
         assert_eq!(userd_put_offset(7), Some(7 * 512 + 0x8c));
         assert_eq!(userd_put_offset(8), None);
+    }
+
+    #[test]
+    fn runlist_descriptor_encodes_pascal_tsg_header_and_channel_entry() {
+        let entry = runlist_descriptor(1, 0xE000_2000, 0xE000_0400).unwrap();
+        assert_eq!(entry, [0x0600_e001, 0, 1, 0x000e_0002]);
+        let entry0 = runlist_descriptor(0, 0xE000_2000, 0xE000_0000).unwrap();
+        assert_eq!(entry0, [0x0600_e000, 0, 0, 0x000e_0002]);
+        assert!(runlist_descriptor(4096, 0xE000_2000, 0xE000_0400).is_none());
+        assert!(runlist_descriptor(1, 0xE000_2001, 0xE000_0400).is_none());
+        assert!(runlist_descriptor(1, 0xE000_2000, 0xE000_0401).is_none());
+        assert!(runlist_descriptor(1, 1u64 << 40, 0xE000_0400).is_none());
     }
 }

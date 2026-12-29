@@ -9,6 +9,8 @@
 
 use crate::pci::MappedBar0;
 use crate::stage_f::StageFError;
+use crate::sync::SpinLock;
+use core::sync::atomic::{fence, Ordering};
 use nv_win_abi::NvStatus;
 use nv_win_core::fifo::load::BAR1_USERD_BASE;
 use nv_win_core::fifo::pascal_channel::{self, Channel as PascalChannel};
@@ -35,6 +37,16 @@ pub(crate) const BAR1_USERD_BIND_BYTES: u64 = Bar1VramSpan::TABLE_BYTES + Bar1Vr
 /// GPU BAR1 virtual address of the USERD pool programmed at `0x2254`.
 pub(crate) const USERD_BAR1_VA: u64 = Bar1VramSpan::VA;
 
+/// Serializes the shared BAR0 PRAMIN window between PASSIVE-level channel
+/// setup and DISPATCH-level submissions/completion polling.
+static PRAMIN_LOCK: SpinLock = SpinLock::uninit();
+
+/// Initializes the PRAMIN serialization lock once at driver load.
+#[allow(dead_code)]
+pub(crate) fn init_pramin_lock() {
+    unsafe { PRAMIN_LOCK.init() };
+}
+
 struct PraminBar<'a>(&'a mut MappedBar0);
 
 impl pramin::Registers for PraminBar<'_> {
@@ -55,6 +67,7 @@ fn zero_page(bar0: &mut MappedBar0, address: u64, bytes: u64) -> Result<(), ()> 
     if bytes == 0 || bytes & 3 != 0 {
         return Err(());
     }
+    let _guard = unsafe { PRAMIN_LOCK.lock_raise_to_dpc() };
     let mut window = Window::new();
     let mut bus = PraminBar(bar0);
     let zero = [0u8; ZERO_CHUNK];
@@ -75,6 +88,7 @@ fn zero_page(bar0: &mut MappedBar0, address: u64, bytes: u64) -> Result<(), ()> 
 
 #[inline(never)]
 fn write_bytes(bar0: &mut MappedBar0, address: u64, bytes: &[u8]) -> Result<(), ()> {
+    let _guard = unsafe { PRAMIN_LOCK.lock_raise_to_dpc() };
     let mut window = Window::new();
     let mut bus = PraminBar(bar0);
     if window.write(&mut bus, address, bytes).is_err() {
@@ -97,6 +111,7 @@ pub(crate) fn read_u32(bar0: &mut MappedBar0, address: u64) -> Result<u32, Stage
     if address & 3 != 0 {
         return Err(StageFError::Root(1));
     }
+    let _guard = unsafe { PRAMIN_LOCK.lock_raise_to_dpc() };
     let mut window = Window::new();
     let mut bus = PraminBar(bar0);
     let mut bytes = [0u8; 4];
@@ -128,40 +143,72 @@ pub(crate) fn write_root_shim(
     write_bytes(bar0, shim_fb, &bytes).map_err(|_| StageFError::Root(4))
 }
 
-/// Writes the PDE2 entry at [`pascal_wddm::CHANNEL_PD2_INDEX`] of the WDDM
-/// root page `root_pa` through a temporary system-memory mapping. `pde == 0`
-/// clears the entry. The write is read back before the mapping is removed.
-#[inline(never)]
-fn write_root_entry(root_pa: u64, pde: u64) -> Result<(), StageFError> {
-    if root_pa == 0 || root_pa & 0xfff != 0 {
-        return Err(StageFError::Root(1));
+/// Temporary CPU mapping of one WDDM root page table page (`0x1000` bytes).
+/// Mapping and unmapping happen at PASSIVE_LEVEL; only the volatile entry
+/// write/readback runs while the pre-GSP spinlock is held.
+pub(crate) struct RootPage {
+    ptr: *mut u64,
+}
+
+impl RootPage {
+    /// # Safety
+    /// `root_pa` must be the physical address of a live 4 KiB WDDM root page
+    /// that stays resident until [`Self::unmap`].
+    pub(crate) unsafe fn map(root_pa: u64) -> Result<Self, StageFError> {
+        if root_pa == 0 || root_pa & 0xfff != 0 {
+            return Err(StageFError::Root(1));
+        }
+        let ptr = unsafe { crate::nt::MmMapIoSpaceEx(root_pa, 0x1000, crate::nt::PAGE_READWRITE) };
+        if ptr.is_null() {
+            return Err(StageFError::Root(5));
+        }
+        Ok(Self { ptr: ptr.cast() })
     }
-    let ptr = unsafe { crate::nt::MmMapIoSpaceEx(root_pa, 0x1000, crate::nt::PAGE_READWRITE) };
-    if ptr.is_null() {
-        return Err(StageFError::Root(5));
+
+    /// Writes the private Pascal PDE2 entry at
+    /// [`pascal_wddm::CHANNEL_PD2_INDEX`] and reads it back (`pde == 0`
+    /// clears the entry).
+    pub(crate) fn write_channel_entry(&mut self, pde: u64) -> Result<(), StageFError> {
+        if self.ptr.is_null() {
+            return Err(StageFError::Root(5));
+        }
+        let index = pascal_wddm::CHANNEL_PD2_INDEX as usize;
+        unsafe { core::ptr::write_volatile(self.ptr.add(index), pde) };
+        fence(Ordering::SeqCst);
+        let observed = unsafe { core::ptr::read_volatile(self.ptr.add(index)) };
+        if observed != pde {
+            return Err(StageFError::Root(5));
+        }
+        Ok(())
     }
-    let words = ptr.cast::<u64>();
-    let index = pascal_wddm::CHANNEL_PD2_INDEX as usize;
-    unsafe { core::ptr::write_volatile(words.add(index), pde) };
-    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-    let observed = unsafe { core::ptr::read_volatile(words.add(index)) };
-    unsafe { crate::nt::MmUnmapIoSpace(ptr, 0x1000) };
-    if observed != pde {
-        return Err(StageFError::Root(5));
+
+    /// # Safety
+    /// The mapping must come from [`Self::map`] and not be used afterwards.
+    pub(crate) unsafe fn unmap(self) {
+        if !self.ptr.is_null() {
+            unsafe { crate::nt::MmUnmapIoSpace(self.ptr.cast(), 0x1000) };
+        }
     }
-    Ok(())
 }
 
 /// Installs the driver PDE1 page `tables_fb` into the WDDM root `root_pa` at
 /// [`pascal_wddm::CHANNEL_PD2_INDEX`].
+#[allow(dead_code)]
 pub(crate) fn install_channel_root(root_pa: u64, tables_fb: u64) -> Result<(), StageFError> {
     let pde = pascal_wddm::channel_root_entry(tables_fb).map_err(|_| StageFError::Root(3))?;
-    write_root_entry(root_pa, pde)
+    let mut page = unsafe { RootPage::map(root_pa)? };
+    let result = page.write_channel_entry(pde);
+    unsafe { page.unmap() };
+    result
 }
 
 /// Clears the private channel PDE2 entry from the WDDM root `root_pa`.
+#[allow(dead_code)]
 pub(crate) fn clear_channel_root(root_pa: u64) -> Result<(), StageFError> {
-    write_root_entry(root_pa, 0)
+    let mut page = unsafe { RootPage::map(root_pa)? };
+    let result = page.write_channel_entry(0);
+    unsafe { page.unmap() };
+    result
 }
 
 /// Zeroes one 12 KiB per-root channel table set and writes its fixed PDE words
@@ -210,6 +257,61 @@ pub(crate) fn write_gpfifo_entry(
     bytes[..4].copy_from_slice(&entry[0].to_le_bytes());
     bytes[4..].copy_from_slice(&entry[1].to_le_bytes());
     write_bytes(bar0, address, &bytes).map_err(|_| StageFError::Root(4))
+}
+
+/// Pascal runlist that pre-GSP WDDM channels join until engine discovery maps
+/// nodes to runlists.
+pub(crate) const RUNLIST_ID: u32 = 0;
+const RUNLIST_POLL_LIMIT: u32 = 10_000;
+
+/// Writes `words` (Pascal 8-byte runlist entries, two dwords per entry) into
+/// the 4 KiB VRAM runlist page `runlist_fb` through PRAMIN, flushes posted
+/// writes, publishes the buffer through `NV_PFIFO_RUNLIST_BASE` (`0x2270`) and
+/// `NV_PFIFO_RUNLIST` (`0x2274` = runlist id and entry count), and polls the
+/// engine runlist pending bit clear with a bounded loop.
+#[inline(never)]
+pub(crate) fn submit_runlist(
+    bar0: &mut MappedBar0,
+    runlist_fb: u64,
+    words: &[u32],
+) -> Result<(), StageFError> {
+    if runlist_fb & 0xfff != 0
+        || words.len() & 3 != 0
+        || words.len() > 1024
+        || runlist_fb >> 37 != 0
+    {
+        return Err(StageFError::Runlist(1));
+    }
+    if !words.is_empty() {
+        for (index, &word) in words.iter().enumerate() {
+            write_u32(bar0, runlist_fb + (index as u64) * 4, word)
+                .map_err(|_| StageFError::Runlist(2))?;
+        }
+        if !flush_posted_writes(bar0) {
+            return Err(StageFError::Runlist(2));
+        }
+    }
+    let entries = (words.len() / 2) as u32;
+    bar0.write32(
+        fifo::NV_PFIFO_RUNLIST_BASE,
+        ((runlist_fb >> 12) as u32) & 0x0fff_ffff,
+    );
+    bar0.write32(
+        fifo::NV_PFIFO_RUNLIST,
+        (RUNLIST_ID << 20) | (entries & 0xfffff),
+    );
+    let pending_reg = fifo::NV_PFIFO_ENG_RUNLIST_STATUS_BASE + RUNLIST_ID * 8;
+    for _ in 0..RUNLIST_POLL_LIMIT {
+        let status = bar0.read32(pending_reg);
+        if !readable(status) {
+            return Err(StageFError::Runlist(3));
+        }
+        if status & fifo::NV_PFIFO_ENG_RUNLIST_PENDING_BIT == 0 {
+            return Ok(());
+        }
+        core::hint::spin_loop();
+    }
+    Err(StageFError::Runlist(3))
 }
 
 /// Zeroes channel `channel`'s two PTEs in the per-root PTE page before the

@@ -1307,6 +1307,161 @@ fn pre_gsp_level3_updates_preserve_the_private_channel_pde2_entry() {
 }
 
 #[test]
+fn pre_gsp_submit_command_rings_doorbell_publishes_runlist_and_completes_fences() {
+    use nv_win_core::fifo::pascal_channel;
+    use nv_win_core::gpu::MmioAccess;
+    with_adapter(|ctx| {
+        publish_pre_gsp_for_test(ctx, None, 16 << 30);
+        ctx.access.bind();
+        let bar = nv_win_abi::wddm::PciResourceBar {
+            bar_index: 0,
+            flags: 0,
+            physical_address: 0x3000_0000,
+            size: 0x0100_0000,
+        };
+        ctx.bar0_map = unsafe { MappedBar0::map(bar) }.expect("mock BAR0");
+        MmioAccess::write32(&mut ctx.bar0_map, 0x0010_0c80, 0x0020_8001);
+        ctx.pre_gsp
+            .bind_userd_bar1(&mut ctx.bar0_map, 0x5000_0000, 256 << 20)
+            .unwrap();
+        let mut trace = InterruptTrace::default();
+        set_trace(ctx, &mut trace);
+
+        // System context root.
+        MmioAccess::write32(&mut ctx.bar0_map, 0x0080_0004, 0x1100_0001);
+        let mut root: DxgkArgSetRootPageTable = unsafe { core::mem::zeroed() };
+        root.segment_offset = 0x1234_5000;
+        root.num_entries = 512;
+        unsafe { dxgk_ddi_set_root_page_table(from_mut(ctx).cast(), &root) };
+
+        // Process context on node 3.
+        let raw = unsafe {
+            ExAllocatePool2(
+                POOL_FLAG_NON_PAGED,
+                size_of::<WddmContextWrapper>(),
+                NVWIN_POOL_TAG,
+            )
+        }
+        .cast::<WddmContextWrapper>();
+        assert!(!raw.is_null());
+        let mut process = context(ctx);
+        process.handle = 0x55;
+        process.node_ordinal = 3;
+        unsafe { raw.write(process) };
+        MmioAccess::write32(&mut ctx.bar0_map, 0x0080_000c, 0x1100_0001);
+        let mut root: DxgkArgSetRootPageTable = unsafe { core::mem::zeroed() };
+        root.h_context = raw.cast();
+        root.segment_offset = 0x2222_2000;
+        root.num_entries = 512;
+        unsafe { dxgk_ddi_set_root_page_table(from_mut(ctx).cast(), &root) };
+
+        let system_slot = ctx.pre_gsp.root_for_handle(0).unwrap();
+        let process_slot = ctx.pre_gsp.root_for_handle(0x55).unwrap();
+        assert!(system_slot.bound && process_slot.bound);
+        assert_eq!(ctx.pre_gsp.runlist_entries(), 4);
+        let pr = |address: u64| 0x0070_0000u32 + (address & 0xffff) as u32;
+        let runlist_fb = ctx.pre_gsp.runlist_fb();
+        let descriptor =
+            pascal_channel::runlist_descriptor(1, process_slot.instance_fb, process_slot.userd_fb)
+                .unwrap();
+        // Channel 0 (system) occupies entries 0/1, channel 1 entries 2/3.
+        for (index, &word) in descriptor.iter().enumerate() {
+            assert_eq!(
+                MmioAccess::read32(&ctx.bar0_map, pr(runlist_fb + 16 + 4 * index as u64)),
+                word
+            );
+        }
+        assert_eq!(MmioAccess::read32(&ctx.bar0_map, 0x2274) & 0xfffff, 4);
+
+        // Nonzero-length submission on the process context (fence 11, node 3).
+        let mut args: DxgkArgSubmitCommand = unsafe { core::mem::zeroed() };
+        args.h_context = raw.cast();
+        args.dma_buffer_virtual_address = 0x20000;
+        args.dma_buffer_submission_end_offset = 16;
+        args.submission_fence_id = 11;
+        args.node_ordinal = 3;
+        assert_eq!(
+            unsafe { dxgk_ddi_submit_command(from_mut(ctx).cast(), &args) },
+            0
+        );
+        assert_eq!(
+            MmioAccess::read32(&ctx.bar0_map, pr(process_slot.gpfifo_fb)),
+            0x20000
+        );
+        assert_eq!(
+            MmioAccess::read32(&ctx.bar0_map, pr(process_slot.gpfifo_fb) + 4),
+            0x1000
+        );
+        assert_eq!(
+            ctx.pre_gsp
+                .bar1_window_word(pascal_channel::userd_put_offset(process_slot.channel).unwrap()),
+            Some(1)
+        );
+        assert_eq!(ctx.pre_gsp.pending_count(), 1);
+        // GP_GET is still 0: the fence is not complete yet.
+        assert!(unsafe { service_pre_gsp_completions(ctx) });
+        assert!(trace.packets.is_empty());
+        // GPU consumes entry 0; GP_GET advances to 1.
+        MmioAccess::write32(&mut ctx.bar0_map, pr(process_slot.userd_fb + 0x88), 1);
+        assert!(!unsafe { service_pre_gsp_completions(ctx) });
+        assert_eq!(trace.packets, [[1, 11, 3, 0, 0, 0]]);
+        assert_eq!(trace.dpcs, 1);
+        assert_eq!(ctx.pre_gsp.pending_count(), 0);
+        let mut query = QueryCurrentFence {
+            node_ordinal: 3,
+            engine_ordinal: 0,
+            current_fence: 0,
+        };
+        assert_eq!(
+            unsafe {
+                dxgk_ddi_query_current_fence(from_mut(ctx).cast(), from_mut(&mut query).cast())
+            },
+            0
+        );
+        assert_eq!(query.current_fence, 11);
+
+        // Zero-length submission completes immediately without a GP FIFO entry.
+        args.dma_buffer_submission_end_offset = 0;
+        args.submission_fence_id = 12;
+        assert_eq!(
+            unsafe { dxgk_ddi_submit_command(from_mut(ctx).cast(), &args) },
+            0
+        );
+        assert_eq!(ctx.pre_gsp.pending_count(), 1);
+        assert!(!unsafe { service_pre_gsp_completions(ctx) });
+        assert_eq!(trace.packets.last(), Some(&[1, 12, 3, 0, 0, 0]));
+        assert_eq!(ctx.pre_gsp.pending_count(), 0);
+
+        // A pushbuffer VA above the 40-bit GP entry limit fails closed with a
+        // faulted completion packet instead of touching the ring/doorbell.
+        args.dma_buffer_virtual_address = 1u64 << 40;
+        args.dma_buffer_submission_end_offset = 16;
+        args.submission_fence_id = 13;
+        assert_eq!(
+            unsafe { dxgk_ddi_submit_command(from_mut(ctx).cast(), &args) },
+            0
+        );
+        assert_eq!(ctx.pre_gsp.pending_count(), 1);
+        assert!(!unsafe { service_pre_gsp_completions(ctx) });
+        let packet = trace.packets.last().unwrap();
+        assert_eq!((packet[0], packet[1]), (9, 13));
+        assert_eq!(trace.tails.last().unwrap()[3], 3);
+        assert_eq!(
+            ctx.pre_gsp
+                .bar1_window_word(pascal_channel::userd_put_offset(process_slot.channel).unwrap()),
+            Some(1)
+        );
+        assert_eq!(ctx.pre_gsp.pending_count(), 0);
+
+        // Destroying the process context removes it from the runlist.
+        assert_eq!(unsafe { dxgk_ddi_destroy_context(raw.cast()) }, 0);
+        assert_eq!(ctx.pre_gsp.runlist_entries(), 2);
+        assert_eq!(MmioAccess::read32(&ctx.bar0_map, 0x2274) & 0xfffff, 2);
+        unsafe { ctx.bar0_map.unmap() };
+    });
+}
+
+#[test]
 fn pre_gsp_flush_tlb_uses_pascal_mmio_invalidate() {
     use nv_win_core::gpu::MmioAccess;
     with_adapter(|ctx| {

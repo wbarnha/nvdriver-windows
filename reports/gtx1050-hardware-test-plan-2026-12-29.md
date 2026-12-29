@@ -195,23 +195,32 @@ board -> 3840 MiB local after the 256 MiB GP107 reserve; no BAR1 host aperture
 until a Pascal BAR1 owner exists), retains the `FbOwner` and reserves a 4 KiB
 PDE3 root-shim page in the driver VRAM window, sets identity/VRAM/
 system-memory/preemption, routes segment/paging budgets through the plan,
-skips the GSP completion poller, and programs Pascal page-table encodings on
-CPU UpdatePageTable, per-root Pascal PDE1/PDE0/PTE table sets installed at
-WDDM root PDE2 index 3 (`CHANNEL_VA_BASE = 0xFF_E000_0000`), per-context
-PRAMIN root-shim/instance/RAMFC, GPFIFO ring, PTE and USERD-slot uploads on
+starts a pre-GSP fence-completion poller instead of the GSP poller, and
+programs Pascal page-table encodings on CPU UpdatePageTable, per-root Pascal
+PDE1/PDE0/PTE table sets installed at WDDM root PDE2 index 3
+(`CHANNEL_VA_BASE = 0xFF_E000_0000`), per-context PRAMIN
+root-shim/instance/RAMFC, GPFIFO ring, PTE and USERD-slot uploads on
 SetRootPageTable, CCSR channel bind + enable (polling enabled), disable +
 unbind on DestroyContext (with shared-root PTE clearing or root PDE2/PDE
 release), and global MMIO TLB invalidates on FlushTlb. Publication also binds
 the Pascal BAR1 USERD region (`BAR1_BLOCK` 0x1704, 5-page VRAM table +
 instance, HUB_ONLY PDB invalidate, `BAR1_USERD_BASE` 0x2254 = 2 MiB, BAR1
-window mapped at 2 MiB) and stop restores the previous registers. The
-submission helper (GPFIFO entry + posted-write flush + BAR1 USERD `GP_PUT`
-doorbell) exists and is host-tested but is not yet called by
-`DxgkDdiSubmitCommand`; there is no pre-GSP runlist/fence or engine/FIFO/GR/
-interrupt programming; all PRAMIN/CCSR/MMIO/root-page/BAR1 writes are
-host-mocked only. Expected records: `PreGspIntr`, `PreGspVram`, `PreGspPub`
-tag 1 `[fb_bytes, local_bytes, aperture_bytes]`, `PreGspBar1` (`[1, userd_pool_fb,
-0x200000, table_fb]` or failure), `PreGspRoot` and
+window mapped at 2 MiB) and stop restores the previous registers.
+SetRootPageTable publishes bound channels on runlist 0 as single-channel
+Pascal TSGs (`0x2270`/`0x2274`, `0x2284` pending poll) and DestroyContext
+removes them before unbinding. `DxgkDdiSubmitCommand` for a published pre-GSP
+adapter writes the GPFIFO entry, rings the BAR1 USERD `GP_PUT` doorbell and
+queues the fence; the pre-GSP poller reads `GP_GET` via PRAMIN and delivers
+`DMA_COMPLETED`/faulted packets through `DxgkCbSynchronizeExecution` +
+`DxgkCbQueueDpc`, advancing `QueryCurrentFence`. Engine/FIFO/GR bring-up and
+hardware interrupts are still not programmed, so submitted work is not
+expected to execute on silicon yet; pushbuffer VAs must be below 1 TiB (higher
+VAs fail closed as faulted fences); all PRAMIN/CCSR/MMIO/runlist/root-page/BAR1
+writes are host-mocked only. Expected records: `PreGspIntr`, `PreGspVram`,
+`PreGspPub` tag 1 `[fb_bytes, local_bytes, aperture_bytes]`, `PreGspBar1`
+(`[1, userd_pool_fb, 0x200000, table_fb]` or failure), `PreGspRoot`,
+`PreGspRunlist` (tag 1 `[entries, runlist_fb, 0, 0]` or failure), `PreGspSub`
+(tag 1 `[fence<<32|channel, put, va]`, tag 2 zero-length, tag 0 failure), and
 `PreGspChan` on SetRootPageTable/DestroyContext, `PreGspTlb` on an invalidate
 failure, and `PreGspUnpub` on stop; a failed precondition logs `PreGspPub`
 tag 0 and still returns Code 43.

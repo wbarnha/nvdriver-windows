@@ -365,6 +365,40 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
       only; `submit_gpfifo` is not yet called by `DxgkDdiSubmitCommand` (no pre-GSP submission
       fence/runlist path yet), and BAR1 host aperture for the WDDM local segment is still
       `None`. Keep `Trial\PreGspPublish` disabled on the dock.
+  - Tenth follow-up (pre-GSP `DxgkDdiSubmitCommand` + fence completion + runlist 0, `[V]`
+    host tests):
+    - `pascal_channel::runlist_descriptor`: single-channel Pascal TSG (8-byte TSG header +
+      8-byte channel descriptor) composed from `single_channel_runlist` with the Pascal
+      `encode_pascal_runlist_tsg`/`encode_pascal_runlist_channel` encoders.
+    - `pascal_mmu`: `RootPage` temporary WDDM root mapping with `write_channel_entry`
+      (readback), `submit_runlist` (writes 8-byte entries via PRAMIN, flushes, programs
+      `0x2270`/`0x2274`, polls `0x2284` bit 20; empty list clears), and a global PRAMIN
+      spinlock around the shared `0x1700` window (initialized once from `DriverEntry`).
+    - `stage_f`: activation reserves a 4 KiB runlist page; `PreGspRuntime` has a state
+      spinlock + runlist spinlock, `publish_runlist`/`remove_channel_from_runlist`,
+      `submit_command` (GPFIFO entry + doorbell + pending fence), zero-length immediate
+      fences, `queue_failed_submission` (faulted packet), `poll_completions`/`ack_completions`
+      (per-channel FIFO order from `GP_GET` via PRAMIN, 256 entries), and `RootPage`-based
+      attach/release so no `MmMapIoSpace*` runs under a spinlock.
+    - `dxgk`: `DxgkDdiSubmitCommand` routes published pre-GSP adapters to
+      `pre_gsp_submit_command` (logs `PreGspSub`, queues faulted fences on any error, still
+      returns SUCCESS); `finish_start` starts `pre_gsp_completion_poller`; the poller calls
+      `service_pre_gsp_completions` (8-entry batches -> `DxgkCbSynchronizeExecution` ->
+      `DXGK_INTERRUPT_DMA_COMPLETED`/faulted packets + `DxgkCbQueueDpc`, advances
+      `ctx.lanes[node*8].completed` for `QueryCurrentFence`, acks after delivery);
+      `SetRootPageTable` publishes runlist 0 and rolls back disable/unbind on failure;
+      `DestroyContext` removes the channel from runlist 0 before unbind/release.
+    - Host tests: core `pascal_channel` now 5; `pascal_mmu` 9 (submit_runlist); `stage_f`
+      covers runlist descriptors/registers, `submit_command`, zero-length/failed fences,
+      `poll_completions`/`ack_completions`; contracts cover full SetRoot -> runlist ->
+      `DxgkDdiSubmitCommand` -> GP_GET completion -> notify/DPC -> `QueryCurrentFence` ->
+      faulted 40-bit+ VA fence -> DestroyContext runlist removal.
+    - Live caveat: the pre-GSP channel is placed on runlist 0 and fences complete from
+      `GP_GET` polling; engine/FIFO/GR bring-up and hardware interrupts are still open, so
+      submitted work is not expected to execute on real hardware yet. Pushbuffer VAs must be
+      below 1 TiB (Pascal 40-bit GP entry field); higher VAs fail closed with a faulted
+      fence. All PRAMIN/MMIO/runlist/root writes remain host-mocked only; keep
+      `Trial\PreGspPublish` disabled on the dock.
 - Gap: the six-client PMU ACR shadow, SEC2 runner/PMU start and VRAM owner are staged/wired
   offline, but live hardware readiness still needs exclusive framebuffer ownership/display
   reservation policy, kernel DMA/IOMMU + BAR2/PRAMIN ownership, and hardware verification of
@@ -503,6 +537,18 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
   entry/doorbell submission and level-3 PDE2 preservation, Python gate tests, release `.sys`
   757,248 bytes SHA-256
   `67ee8da5a1e579f7285243e2e1780b382c79e53ab21ef5e891d2d3124053fc9e`, PE gate `passed: true`,
+  largest stack 888 B, 0 SIMD, 0 errors; kernel build has only the pre-existing LNK4216
+  linker-info warning). `Trial\PreGspPublish` remains host-tested only and is not enabled on
+  the dock.
+- Validation after pre-GSP SubmitCommand + fence completion + runlist 0 (`[V]`,
+  `target\validate-after-pascal-submit.log`): `tools\validate_all.ps1` with LLVM on `PATH`
+  **ALL 6/6 GATES PASSED** (fmt, clippy `-D warnings`, workspace lib 6117 passed / 164
+  ignored incl. 5 `fifo::pascal_channel` and 11 `mmu::pascal_wddm` tests, miniport 478 tests
+  incl. `submit_runlist`, runlist descriptor/register flow, `submit_command`/zero-length/
+  faulted fences, `poll_completions`/`ack_completions`, `DxgkDdiSubmitCommand` -> notify/DPC
+  -> `QueryCurrentFence` -> DestroyContext runlist removal, Python gate tests, release `.sys`
+  770,048 bytes SHA-256
+  `9c2d03abe30cd4a30eaaedfdb08addc2392f144e67b7a47f993351140d12bb89`, PE gate `passed: true`,
   largest stack 888 B, 0 SIMD, 0 errors; kernel build has only the pre-existing LNK4216
   linker-info warning). `Trial\PreGspPublish` remains host-tested only and is not enabled on
   the dock.

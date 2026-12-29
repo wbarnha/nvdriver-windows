@@ -2667,10 +2667,9 @@ unsafe fn finish_start(
     let status = if initialized < 0 {
         initialized
     } else if unsafe { (*ptr).pre_gsp.published } {
-        // Pre-GSP publication owns no GSP session, channel manager or
-        // hardware-completion interrupt source yet: do not start the GSP
-        // completion poller (it has no initialized hardware to service).
-        initialized
+        // Pre-GSP publication polls GP_GET through PRAMIN and delivers fence
+        // completions through the synchronized notify path.
+        unsafe { start_pre_gsp_completion_poller(&mut *ptr) }
     } else {
         let worker = unsafe { start_hw_completion_poller(&mut *ptr) };
         if worker < 0 && unsafe { (*ptr).marked_objects.load(Ordering::Acquire) } != 0 {
@@ -6329,6 +6328,151 @@ unsafe fn start_hw_completion_poller(ctx: &mut WddmAdapterContext) -> NtStatusRa
     unsafe { (*ptr).poller.start(ptr.cast(), hw_completion_poller) }
 }
 
+const PRE_GSP_NOTIFY_BATCH: usize = 8;
+
+struct PreGspNotify {
+    interface: *const DxgkInterface,
+    dpc: *const scheduler::dpc::Delivery,
+    records: [crate::stage_f::CompletedFence; PRE_GSP_NOTIFY_BATCH],
+    count: usize,
+}
+
+/// Runs at the synchronized DIRQL position: publishes one DMA_COMPLETED (or
+/// faulted) packet per completed fence and queues the driver DPC once.
+unsafe extern "system" fn sync_pre_gsp_notify(data: Pvoid) -> u8 {
+    let Some(s) = (unsafe { data.cast::<PreGspNotify>().as_mut() }) else {
+        return 0;
+    };
+    let iface = unsafe { &*s.interface };
+    let dpc = unsafe { &*s.dpc };
+    let (Some(notify), Some(queue)) = (iface.dxgk_cb_notify_interrupt, iface.dxgk_cb_queue_dpc)
+    else {
+        return 0;
+    };
+    if s.count == 0 {
+        return 0;
+    }
+    for index in 0..s.count {
+        let record = s.records[index];
+        let mut packet = if record.faulted {
+            faulted_packet(record.fence, record.node, record.engine)
+        } else {
+            DxgkArgCbNotifyInterruptData {
+                interrupt_type: 1,
+                _pad0: 0,
+                submission_fence_id: record.fence,
+                node_ordinal: record.node,
+                engine_ordinal: record.engine,
+                _pad1: 0,
+                payload_tail: [0; 6],
+                flags: 0,
+                _pad2: 0,
+            }
+        };
+        unsafe { notify(iface.device_handle, &mut packet) };
+        dpc.published();
+    }
+    unsafe { queue(iface.device_handle) };
+    1
+}
+
+unsafe fn deliver_pre_gsp_completions(
+    ctx: &WddmAdapterContext,
+    records: &[crate::stage_f::CompletedFence],
+) -> bool {
+    let Some(sync) = ctx.dxgk_interface.dxgk_cb_synchronize_execution else {
+        return false;
+    };
+    if records.is_empty() || records.len() > PRE_GSP_NOTIFY_BATCH {
+        return false;
+    }
+    let mut payload = PreGspNotify {
+        interface: &ctx.dxgk_interface,
+        dpc: &ctx.dpc,
+        records: [crate::stage_f::CompletedFence::EMPTY; PRE_GSP_NOTIFY_BATCH],
+        count: records.len(),
+    };
+    for (index, &record) in records.iter().enumerate() {
+        payload.records[index] = record;
+    }
+    let mut returned = 0u8;
+    let status = unsafe {
+        sync(
+            ctx.dxgk_interface.device_handle,
+            sync_pre_gsp_notify,
+            core::ptr::from_mut(&mut payload).cast(),
+            0,
+            &mut returned,
+        )
+    };
+    status >= 0 && returned != 0
+}
+
+/// Polls completed pre-GSP fences and delivers them through the synchronized
+/// notify callback. Returns `true` while any submission fence is still
+/// pending so the poller can poll again promptly.
+#[inline(never)]
+unsafe fn service_pre_gsp_completions(ctx: &mut WddmAdapterContext) -> bool {
+    let mut batch = [crate::stage_f::CompletedFence::EMPTY; PRE_GSP_NOTIFY_BATCH];
+    loop {
+        let count = match ctx.pre_gsp.poll_completions(&mut ctx.bar0_map, &mut batch) {
+            Ok(0) => break,
+            Ok(count) => count,
+            Err(_) => break,
+        };
+        if !unsafe { deliver_pre_gsp_completions(ctx, &batch[..count]) } {
+            break;
+        }
+        let mut seqs = [0u32; PRE_GSP_NOTIFY_BATCH];
+        for (index, record) in batch[..count].iter().enumerate() {
+            seqs[index] = record.seq;
+            if let Some(node) = scheduler_node(record.node, record.engine) {
+                let _ = ctx.lanes[node * 8]
+                    .completed
+                    .fetch_max(record.fence, Ordering::AcqRel);
+            }
+        }
+        ctx.pre_gsp.ack_completions(&seqs[..count]);
+        if count < batch.len() {
+            break;
+        }
+    }
+    ctx.pre_gsp.has_pending()
+}
+
+/// Pre-GSP completion worker: at PASSIVE_LEVEL, polls `GP_GET` through PRAMIN
+/// while the adapter is published and delivers completed fences.
+unsafe extern "system" fn pre_gsp_completion_poller(start_ctx: Pvoid) {
+    if start_ctx.is_null() {
+        unsafe { PsTerminateSystemThread(0) };
+        return;
+    }
+    let ptr = start_ctx.cast::<WddmAdapterContext>();
+    let initialized = unsafe { (*ptr).pre_gsp.published };
+    unsafe { (*ptr).poller.arrive(initialized) };
+    if !initialized {
+        unsafe { PsTerminateSystemThread(NtStatus::INSUFFICIENT_RESOURCES.raw()) };
+        return;
+    }
+    while !unsafe { (*ptr).poller.stopping() } {
+        let mut pending = false;
+        if unsafe { (*ptr).access.bound() } {
+            let ctx = unsafe { &mut *ptr };
+            pending = unsafe { service_pre_gsp_completions(ctx) };
+        }
+        // 100ns units, negative = relative: 100 us while fences are pending,
+        // 1 ms when the queue is empty.
+        let interval = if pending { -1_000i64 } else { -10_000i64 };
+        unsafe { KeDelayExecutionThread(0, 0, &interval) };
+    }
+    unsafe { PsTerminateSystemThread(0) };
+}
+
+unsafe fn start_pre_gsp_completion_poller(ctx: &mut WddmAdapterContext) -> NtStatusRaw {
+    let ptr = core::ptr::from_mut(ctx);
+    unsafe { (*ptr).poller.start(ptr.cast(), pre_gsp_completion_poller) }
+}
+
 /// Publish and install under the same short lock used by CPU paging.
 #[inline(never)]
 unsafe fn install_private_root(
@@ -6492,6 +6636,34 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
             );
             return;
         }
+        if let Err(error) = ctx.pre_gsp.publish_runlist(&mut ctx.bar0_map) {
+            klog::record(
+                b"PreGspRunlist",
+                0,
+                (u64::from(error.code()) << 32) | u64::from(error.detail()),
+                0,
+                0,
+            );
+            ctx.pre_gsp.mark_unbound(ctx_h);
+            let mut bar0 = unsafe { crate::pci::RawBar0::of(&raw const ctx.bar0_map) };
+            let _ = crate::pascal_mmu::disable_channel(&mut bar0, slot.channel);
+            let _ = crate::pascal_mmu::unbind_channel(&mut bar0, slot.channel);
+            klog::record(
+                b"PreGspRoot",
+                0,
+                u64::from(error.code()),
+                u64::from(error.detail()),
+                0,
+            );
+            return;
+        }
+        klog::record(
+            b"PreGspRunlist",
+            1,
+            u64::from(ctx.pre_gsp.runlist_entries()),
+            ctx.pre_gsp.runlist_fb(),
+            0,
+        );
         klog::record(
             b"PreGspRoot",
             1,
@@ -7331,6 +7503,25 @@ unsafe extern "system" fn dxgk_ddi_destroy_context(h_context: Pvoid) -> NtStatus
                             );
                         }
                     }
+                    if let Err(error) = ctx
+                        .pre_gsp
+                        .remove_channel_from_runlist(&mut ctx.bar0_map, w.handle)
+                    {
+                        klog::record(
+                            b"PreGspRunlist",
+                            0,
+                            (u64::from(error.code()) << 32) | u64::from(error.detail()),
+                            0,
+                            0,
+                        );
+                    }
+                    klog::record(
+                        b"PreGspRunlist",
+                        1,
+                        u64::from(ctx.pre_gsp.runlist_entries()),
+                        ctx.pre_gsp.runlist_fb(),
+                        0,
+                    );
                     if let Err(error) = crate::pascal_mmu::unbind_channel(&mut bar0, slot.channel) {
                         klog::record(
                             b"PreGspChan",
@@ -7792,6 +7983,75 @@ fn wake_at_exit(miniport_device_context: Pvoid) -> intr::WakeAtExit {
     })
 }
 
+/// Pre-GSP `DxgkDdiSubmitCommand` path: issues the Pascal GPFIFO entry/doorbell
+/// through `PreGspRuntime::submit_command` and queues the submission fence for
+/// the completion poller. Every failure is logged and completes as a faulted
+/// fence; the return status stays SUCCESS as in the GSP path.
+#[inline(never)]
+unsafe fn pre_gsp_submit_command(
+    ctx: &mut WddmAdapterContext,
+    ch: u32,
+    node_ord: u32,
+    arg: &DxgkArgSubmitCommand,
+    sub_len: u32,
+) -> NtStatusRaw {
+    let fence = arg.submission_fence_id;
+    let engine_ord = arg.engine_ordinal;
+    let va = if sub_len == 0 {
+        0
+    } else {
+        match arg
+            .dma_buffer_virtual_address
+            .checked_add(u64::from(arg.dma_buffer_submission_start_offset))
+        {
+            Some(va) => va,
+            None => {
+                klog::record(
+                    b"PreGspSub",
+                    0,
+                    (8u64 << 32) | 3,
+                    u64::from(fence),
+                    u64::from(ch),
+                );
+                let _ = ctx
+                    .pre_gsp
+                    .queue_failed_submission(fence, node_ord, engine_ord);
+                return NtStatus::SUCCESS.raw();
+            }
+        }
+    };
+    let packed = (u64::from(fence) << 32) | u64::from(ch);
+    match ctx.pre_gsp.submit_command(
+        &mut ctx.bar0_map,
+        ch,
+        va,
+        sub_len,
+        fence,
+        node_ord,
+        engine_ord,
+    ) {
+        Ok(Some(submission)) => {
+            klog::record(b"PreGspSub", 1, packed, u64::from(submission.put), va);
+        }
+        Ok(None) => {
+            klog::record(b"PreGspSub", 2, packed, 0, 0);
+        }
+        Err(error) => {
+            klog::record(
+                b"PreGspSub",
+                0,
+                (u64::from(error.code()) << 32) | u64::from(error.detail()),
+                u64::from(fence),
+                va,
+            );
+            let _ = ctx
+                .pre_gsp
+                .queue_failed_submission(fence, node_ord, engine_ord);
+        }
+    }
+    NtStatus::SUCCESS.raw()
+}
+
 unsafe extern "system" fn dxgk_ddi_submit_command(
     miniport_device_context: Pvoid,
     args: *const DxgkArgSubmitCommand,
@@ -7828,6 +8088,9 @@ unsafe extern "system" fn dxgk_ddi_submit_command(
     let Some(sub_len) = end.checked_sub(start) else {
         return NtStatus::SUCCESS.raw();
     };
+    if ctx.pre_gsp.published {
+        return unsafe { pre_gsp_submit_command(ctx, ch, node_ord, arg, sub_len) };
+    }
     let (Some(lane), Some(i)) = (gp_lane(node_ord, physical), gp_lane(node_ord, eng_ord)) else {
         return NtStatus::SUCCESS.raw();
     };
