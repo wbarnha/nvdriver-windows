@@ -10,7 +10,7 @@
 //! reaches through `_nv016931rm`, with the boot descriptor of `_nv028607rm`
 //! and the image copy of `_nv028571rm`. Header fields, placement and the boot
 //! descriptor are in `lsf_entry`; this module orders the clients, writes the
-//! caller's buffer and selects the GV100, GP104 or GP100 firmware records.
+//! caller's buffer and selects the GV100, GP104, GP102 (staged GP10x) or GP100 firmware records.
 //!
 //! Compared with the original instructions over client subsets, owner and
 //! lazy-bootstrap settings, signature states, region addresses, DMEM sizes,
@@ -412,6 +412,8 @@ pub type Gv100Inputs = Inputs;
 pub enum Firmware {
     Gv100,
     Gp104,
+    /// GP102 / GP10x records carried by the staged `pascal_gp10x.bin` container.
+    Gp102,
 }
 
 struct FalconRecords {
@@ -501,6 +503,42 @@ const GP104_ALTERNATE: Records = Records {
     ..GP104_RECORDS
 };
 
+// GP102 (and the shared GP10x descriptors used by GP102..GP108 in the staged
+// `pascal_gp10x.bin` container): `gp102-gr.fw` supplies the netlist and the
+// FECS/GPCCS bootloaders, metadata and signatures; `gp10x.fw` / `gp107-pmu.fw`
+// supply NVDEC, PMU and SEC2. The staging tool resolves exactly these records
+// from the user's 582.78 driver (43 roles). The alternate NVDEC selection
+// (`0x21644` bit 0 clear) is not in the container and is reported as
+// `Unsupported::NvdecAlternateRecords`.
+const GP102_RECORDS: Records = Records {
+    netlist: 0x11482d0,
+    fecs: FalconRecords {
+        image: 0x11492f0,
+        layout: 0x11493f8,
+        signature: 0x1148ae0,
+    },
+    gpccs: FalconRecords {
+        image: 0x114a478,
+        layout: 0x114a568,
+        signature: 0x1149c98,
+    },
+    nvdec: Some(FalconRecords {
+        image: 0x11471c0,
+        layout: 0x1147190,
+        signature: 0x11475f8,
+    }),
+    pmu: FalconRecords {
+        image: 0x114f698,
+        layout: 0x114f680,
+        signature: 0x114b120,
+    },
+    sec2: Some(FalconRecords {
+        image: 0x1153af0,
+        layout: 0x1153b08,
+        signature: 0x1153b20,
+    }),
+};
+
 /// The netlist of a GP100, with the register lists that PGRAPH and the golden context need.
 pub const GP100_NETLIST: u32 = 0x114_7e20;
 // GP100: the addresses of `GP100_WPR_DIRECT` in the P100 diagnostic patch of PR #382
@@ -564,6 +602,14 @@ impl Firmware {
             }),
             (Self::Gp104, Some(true)) => Ok(&GP104_RECORDS),
             (Self::Gp104, Some(false)) => Ok(&GP104_ALTERNATE),
+            (Self::Gp102, None) => Ok(&Records {
+                nvdec: None,
+                ..GP102_RECORDS
+            }),
+            (Self::Gp102, Some(true)) => Ok(&GP102_RECORDS),
+            (Self::Gp102, Some(false)) => {
+                Err(Error::Unsupported(Unsupported::NvdecAlternateRecords))
+            }
             (Self::Gv100, Some(true)) => Ok(&GV100_RECORDS),
             (Self::Gv100, Some(false)) => {
                 Err(Error::Unsupported(Unsupported::NvdecAlternateRecords))

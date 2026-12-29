@@ -113,12 +113,24 @@ Measured on the real 582.78 container (`NV_WIN_PASCAL_FIRMWARE=target\pascal-fw\
 debug word `0` and `1<<20`, `hwcfg` `0x400e0100`/`0x20420100`): ACR image 17,152 bytes,
 layout `[0, 256, 11008, 4096, 1, 256, 10752, 256, 0]`; SEC2 loader 512 bytes, entry
 `0xfd`; WPR request logical `0x82000`, allocation `0xa0000`, alignment `0x20000`,
-attributes `[12, 12]`, total `0x82000`, clients PMU (`0`) and SEC2 (`7`). The two-client
-set is the subset `gp106_wpr` supports; the full GP107 client set
-(FECS/GPCCS from the netlist, DPU, NVDEC) still needs a GP102/GP10x record table through
-`wpr_blob::compose` and is the next offline piece. Hardware `hwcfg` values must be read
-from `0x10a108`/`0x87108` on the live card; the composed image contents do not depend on
-the WPR1/protected-range reads that remain Stage A/B work.
+attributes `[12, 12]`, total `0x82000`, clients PMU (`0`) and SEC2 (`7`).
+
+`wpr_blob::Firmware::Gp102` adds the GP102/GP10x record table for the staged container
+(`gp102-gr` netlist/FECS/GPCCS records plus the shared GP10x NVDEC/PMU/SEC2 records), so
+`wpr_blob::compose` now builds the full five-client WPR shadow from `pascal_gp10x.bin`:
+NVDEC (`0x11471c0`/`0x1147190`/`0x11475f8`), GPCCS (`0x114a478`/`0x114a568`/`0x1149c98`),
+FECS (`0x11492f0`/`0x11493f8`/`0x1148ae0`), PMU (`0x114f698`/`0x114f680`/`0x114b120`) and
+SEC2 (`0x1153af0`/`0x1153b08`/`0x1153b20`). Measured with the real container for debug
+word `0` and `1<<20`, `hwcfg` `0x400e0100`/`0x20420100`, region base `0x17fe00000`:
+five clients → `0xc6000` logical bytes, `0xe0000` allocation, `0x20000` alignment; without
+NVDEC → four clients (`GPCCS`, `FECS`, `PMU`, `SEC2`), `0x8d000` / `0xa0000`. The alternate
+NVDEC record selection (`0x21644` bit 0 clear) is refused as
+`Unsupported::NvdecAlternateRecords` because the container does not carry those records.
+DPU is not part of this image set: `wpr_blob` has no DPU client path, and on Linux the DPU
+is an auxiliary client of the PMU ACR task (`gp107_wpr::compose_pmu_clients`), so it needs
+its own REA-informed port. Hardware `hwcfg` values must be read from `0x10a108`/`0x87108`
+on the live card; the composed image contents do not depend on the WPR1/protected-range
+reads that remain Stage A/B work.
 
 ### Stage C - SEC2/ACR (signed HS ucode)
 1. Compose the WPR shadow image in host memory from the role records (existing offline

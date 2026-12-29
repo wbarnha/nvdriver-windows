@@ -69,15 +69,31 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
   WPR request `0x82000` logical / `0xa0000` allocation / `0x20000` alignment / attributes
   `[12, 12]`, composed total `0x82000`, clients PMU (`0`) then SEC2 (`7`), all trailing
   sentinels untouched.
-- Gap: only PMU + SEC2 clients; FECS/GPCCS from the netlist, DPU and NVDEC still need a
-  GP102/GP10x record table through `wpr_blob::compose` (Stage B next piece), then kernel
-  DMA/IOMMU + BAR2/PRAMIN services and WPR bounds reads.
+- Full-client WPR (`wpr_blob.rs`): new `Firmware::Gp102` record table for the staged
+  container (`GP102_RECORDS`: netlist `0x11482d0`, FECS `0x11492f0/0x11493f8/0x1148ae0`,
+  GPCCS `0x114a478/0x114a568/0x1149c98`, NVDEC `0x11471c0/0x1147190/0x11475f8`, PMU
+  `0x114f698/0x114f680/0x114b120`, SEC2 `0x1153af0/0x1153b08/0x1153b20`). `Firmware::Gp102.compose_into`
+  builds the 5-client WPR shadow (NVDEC, GPCCS, FECS, PMU, SEC2) or the 4-client compute
+  image (`nvdec_select_word: None`); `Some(false)` (alternate NVDEC records) returns
+  `Unsupported::NvdecAlternateRecords`. Test `wpr_blob::tests::gp102_full_client_image_composes_from_staged_container`
+  (env-gated on `NV_WIN_PASCAL_FIRMWARE`) passed on the real container for debug `0` and
+  `1<<20` with `hwcfg` `0x400e0100`/`0x20420100`: 5 clients total/logical `0xc6000`,
+  allocation `0xe0000`, alignment `0x20000`; 4 clients `0x8d000` / `0xa0000`.
+- Gap: DPU is not in `wpr_blob` (Linux GP107 loads it as a PMU ACR auxiliary client via
+  `gp107_wpr::compose_pmu_clients`; needs its own REA-informed port); kernel DMA/IOMMU +
+  BAR2/PRAMIN services and WPR bounds reads remain too.
 - Validation after Stage B (`[V]`, `target\validate-after-stageb-final.log`):
   `tools\validate_all.ps1` with LLVM on `PATH` **ALL 6/6 GATES PASSED** (fmt, clippy
   `-D warnings`, workspace + miniport 443 tests + Python gate tests, release `.sys`
   644,096 bytes, PE gate `passed: true`, largest stack 888 B, 0 SIMD);
   `gpu::pre_gsp::pascal_images` 3/3 passed with `NV_WIN_PASCAL_FIRMWARE` pointing at the
   staged container (and the two synthetic tests pass without it).
+- Validation after full-client WPR (`[V]`, `target\validate-after-gp102wpr-final.log`):
+  `tools\validate_all.ps1` with LLVM on `PATH` **ALL 6/6 GATES PASSED** (fmt, clippy
+  `-D warnings`, workspace + miniport 443 tests + Python gate tests, release `.sys`
+  644,096 bytes, PE gate `passed: true`, largest stack 888 B, 0 SIMD);
+  `wpr_blob::tests::gp102_full_client_image_composes_from_staged_container` passed with
+  `NV_WIN_PASCAL_FIRMWARE=target\pascal-fw\pascal_gp10x.bin`.
 
 ## Work plan
 

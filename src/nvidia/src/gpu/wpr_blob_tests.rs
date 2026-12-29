@@ -691,6 +691,124 @@ fn gp104_images_match_the_original_with_and_without_nvdec() {
     }
 }
 
+/// Composes all five signed GP10x clients (NVDEC, GPCCS, FECS, PMU, SEC2) from
+/// the 43-role `pascal_gp10x.bin` container staged by `stage_pascal_firmware.py`.
+/// Skipped unless `NV_WIN_PASCAL_FIRMWARE` names the file.
+#[test]
+fn gp102_full_client_image_composes_from_staged_container() {
+    let Some(path) = std::env::var_os("NV_WIN_PASCAL_FIRMWARE") else {
+        std::eprintln!("NV_WIN_PASCAL_FIRMWARE unset; skipping");
+        return;
+    };
+    let bytes = std::fs::read(path).unwrap();
+    let pack = Pack::parse(&bytes).unwrap();
+    let firmware = super::Firmware::Gp102;
+    let mut workspace = Box::new(Workspace::new());
+    for debug in [0u32, 1 << 20] {
+        let inputs = Inputs {
+            region_base: 0x0001_7fe0_0000,
+            pmu_debug_word: debug,
+            nvdec_select_word: Some(1),
+            pmu_hwcfg: 0x400e_0100,
+            sec2_hwcfg: 0x2042_0100,
+        };
+        let scratch_size = firmware
+            .scratch_bytes(&pack, inputs.nvdec_select_word)
+            .unwrap();
+        let mut scratch = vec![0xa5u8; scratch_size + 64];
+        let mut image = vec![0xa5u8; 0x40_0000];
+        let mut composed = Composed::EMPTY;
+        firmware
+            .compose_into(
+                &pack,
+                &inputs,
+                &mut workspace,
+                &mut scratch,
+                &mut image,
+                &mut composed,
+            )
+            .unwrap();
+        assert_eq!(composed.count, 5);
+        assert_eq!(composed.total_bytes, composed.request.logical_bytes);
+        assert_eq!(composed.request.alignment, 0x2_0000);
+        for (index, expected) in [
+            FALCON_NVDEC,
+            FALCON_GPCCS,
+            FALCON_FECS,
+            FALCON_PMU,
+            FALCON_SEC2,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let placed = composed.clients[index].unwrap();
+            assert_eq!(placed.falcon_id, expected);
+            assert_eq!(word(&image, index * WPR_HEADER_BYTES), expected);
+        }
+        assert_eq!(word(&image, composed.count * WPR_HEADER_BYTES), u32::MAX);
+        assert!(image[composed.total_bytes as usize..]
+            .iter()
+            .all(|&byte| byte == 0xa5));
+        assert!(scratch[scratch_size..].iter().all(|&byte| byte == 0xa5));
+        std::eprintln!(
+            "gp102 full WPR: debug={:#x} clients={} total={:#x} logical={:#x} alloc={:#x} align={:#x}",
+            debug,
+            composed.count,
+            composed.total_bytes,
+            composed.request.logical_bytes,
+            composed.request.allocation_bytes,
+            composed.request.alignment,
+        );
+
+        // Without a registered NVDEC the image holds the four compute clients.
+        let no_video = Inputs {
+            nvdec_select_word: None,
+            ..inputs
+        };
+        let scratch_size = firmware.scratch_bytes(&pack, None).unwrap();
+        let mut scratch = vec![0xa5u8; scratch_size + 64];
+        let mut image = vec![0xa5u8; 0x40_0000];
+        let mut composed = Composed::EMPTY;
+        firmware
+            .compose_into(
+                &pack,
+                &no_video,
+                &mut workspace,
+                &mut scratch,
+                &mut image,
+                &mut composed,
+            )
+            .unwrap();
+        assert_eq!(composed.count, 4);
+        for (index, expected) in [FALCON_GPCCS, FALCON_FECS, FALCON_PMU, FALCON_SEC2]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(
+                composed.clients[index].unwrap().falcon_id,
+                expected,
+                "client {index}"
+            );
+        }
+        assert!(image[composed.total_bytes as usize..]
+            .iter()
+            .all(|&byte| byte == 0xa5));
+        assert!(scratch[scratch_size..].iter().all(|&byte| byte == 0xa5));
+        std::eprintln!(
+            "gp102 compute WPR: debug={:#x} clients={} total={:#x} logical={:#x} alloc={:#x}",
+            debug,
+            composed.count,
+            composed.total_bytes,
+            composed.request.logical_bytes,
+            composed.request.allocation_bytes,
+        );
+    }
+    assert_eq!(
+        firmware.scratch_bytes(&pack, Some(0)),
+        Err(Error::Unsupported(Unsupported::NvdecAlternateRecords))
+    );
+}
+
 /// The image built from the real container for the traced V100: equal to the
 /// image the original instructions compose, and equal to the trace of the
 /// original driver in every offset, length and recorded payload.
