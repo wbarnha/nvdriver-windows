@@ -453,6 +453,16 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
   largest stack 888 B, 0 SIMD, 0 errors; kernel build has only the pre-existing LNK4216
   linker-info warning). `Trial\PreGspPublish` remains host-tested only and is not enabled on
   the dock.
+- Validation after Pascal RAMFC/GPFIFO/USERD + CCSR enable/disable (`[V]`,
+  `target\validate-after-pascal-ramfc.log`): `tools\validate_all.ps1` with LLVM on `PATH`
+  **ALL 6/6 GATES PASSED** (fmt, clippy `-D warnings`, workspace tests incl. 2
+  `fifo::pascal_channel` tests, miniport 470 tests incl. RAMFC/GPFIFO/USERD upload, CCSR
+  enable/disable/timeout and four-page slot release, Python gate tests, release `.sys`
+  751,616 bytes SHA-256
+  `7d1e9d498eefefea2d44f2c24a80ee40f39fad09386a9430b0034bfad5f2409e`, PE gate `passed: true`,
+  largest stack 888 B, 0 SIMD, 0 errors; kernel build has only the pre-existing LNK4216
+  linker-info warning). `Trial\PreGspPublish` remains host-tested only and is not enabled on
+  the dock.
 
 ## Work plan
 
