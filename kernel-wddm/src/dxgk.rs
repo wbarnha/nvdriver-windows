@@ -6385,8 +6385,8 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
             );
             return;
         }
-        let shim = match ctx.pre_gsp.ensure_root_shim(system, ctx_h) {
-            Ok(shim) => shim,
+        let slot = match ctx.pre_gsp.ensure_channel(system, ctx_h) {
+            Ok(slot) => slot,
             Err(error) => {
                 klog::record(
                     b"PreGspRoot",
@@ -6398,31 +6398,67 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
                 return;
             }
         };
-        match crate::pascal_mmu::write_root_shim(&mut ctx.bar0_map, shim, arg.segment_offset) {
-            Ok(()) => {
-                if let Err(error) =
-                    ctx.pre_gsp
-                        .record_root(system, ctx_h, arg.segment_offset, arg.num_entries)
-                {
-                    klog::record(
-                        b"PreGspRoot",
-                        0,
-                        u64::from(error.code()),
-                        u64::from(error.detail()),
-                        0,
-                    );
-                    return;
-                }
-                klog::record(b"PreGspRoot", 1, u64::from(ctx_h), arg.segment_offset, shim);
-            }
-            Err(error) => klog::record(
+        let written =
+            crate::pascal_mmu::write_root_shim(&mut ctx.bar0_map, slot.shim_fb, arg.segment_offset)
+                .and_then(|()| {
+                    crate::pascal_mmu::write_instance_block(
+                        &mut ctx.bar0_map,
+                        slot.instance_fb,
+                        slot.shim_fb,
+                    )
+                });
+        if let Err(error) = written {
+            klog::record(
                 b"PreGspRoot",
                 0,
                 u64::from(error.code()),
                 u64::from(error.detail()),
                 0,
-            ),
+            );
+            return;
         }
+        {
+            let mut bar0 = unsafe { crate::pci::RawBar0::of(&raw const ctx.bar0_map) };
+            if let Err(error) =
+                crate::pascal_mmu::bind_channel(&mut bar0, slot.channel, slot.instance_fb)
+            {
+                klog::record(
+                    b"PreGspChan",
+                    u64::MAX,
+                    u64::from(error.code()),
+                    u64::from(error.detail()),
+                    u64::from(ctx_h),
+                );
+                return;
+            }
+        }
+        if let Err(error) =
+            ctx.pre_gsp
+                .record_root(system, ctx_h, arg.segment_offset, arg.num_entries)
+        {
+            klog::record(
+                b"PreGspRoot",
+                0,
+                u64::from(error.code()),
+                u64::from(error.detail()),
+                0,
+            );
+            return;
+        }
+        klog::record(
+            b"PreGspRoot",
+            1,
+            u64::from(ctx_h),
+            arg.segment_offset,
+            slot.shim_fb,
+        );
+        klog::record(
+            b"PreGspChan",
+            1,
+            u64::from(slot.channel),
+            slot.instance_fb,
+            u64::from(ctx_h),
+        );
         return;
     }
     if ctx.hw_exec.is_null()
@@ -7230,6 +7266,39 @@ unsafe extern "system" fn dxgk_ddi_destroy_context(h_context: Pvoid) -> NtStatus
                 u64::from(ctx.lanes[lane].submitted.load(Ordering::Acquire)),
                 u64::from(ctx.lanes[lane].completed.load(Ordering::Acquire)),
             );
+        }
+        if ctx.pre_gsp.published {
+            if let Some(slot) = ctx.pre_gsp.root_for_handle(w.handle) {
+                if slot.bound {
+                    let mut bar0 = unsafe { crate::pci::RawBar0::of(&raw const ctx.bar0_map) };
+                    if let Err(error) = crate::pascal_mmu::unbind_channel(&mut bar0, slot.channel) {
+                        klog::record(
+                            b"PreGspChan",
+                            u64::MAX,
+                            u64::from(error.code()),
+                            u64::from(error.detail()),
+                            u64::from(w.handle),
+                        );
+                    }
+                }
+            }
+            match ctx.pre_gsp.release_root(w.handle) {
+                Ok(Some(slot)) => klog::record(
+                    b"PreGspChan",
+                    0,
+                    u64::from(slot.channel),
+                    slot.instance_fb,
+                    u64::from(w.handle),
+                ),
+                Ok(None) => {}
+                Err(error) => klog::record(
+                    b"PreGspChan",
+                    u64::MAX,
+                    u64::from(error.code()),
+                    u64::from(error.detail()),
+                    u64::from(w.handle),
+                ),
+            }
         }
         if !ctx.hw_exec.is_null() {
             let _gsp_guard = GspLockGuard::acquire(&ctx.gsp_lock);

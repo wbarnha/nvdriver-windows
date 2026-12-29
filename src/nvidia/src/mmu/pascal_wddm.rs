@@ -23,6 +23,10 @@ pub const LEAF_PAGE_TABLE_SIZE_64K: u32 = 0x100;
 pub const ROOT_SHIM_ENTRIES: usize = 4;
 /// One 4 KiB page holds the PDE3 root shim table.
 pub const ROOT_SHIM_BYTES: u64 = 4096;
+/// The pre-GSP Pascal instance block page written for a WDDM channel.
+pub const INSTANCE_BYTES: u64 = 4096;
+/// Highest WDDM virtual address in the 47-bit four-level layout.
+pub const WDDM_VA_LIMIT: u64 = (1u64 << 47) - 1;
 const PAGE_BYTES: u64 = 4096;
 const SPARSE_PTE: u64 = 8;
 
@@ -156,6 +160,37 @@ fn source_index(update: Update, i: u32) -> u32 {
 pub fn root_shim(root_pa: u64, root_local: bool) -> Result<[u64; ROOT_SHIM_ENTRIES], Error> {
     let entry = encode_single(root_pa, pde_aperture(root_local))?;
     Ok([entry, 0, 0, 0])
+}
+
+/// Pascal v2 RAMFC/instance-block PDB words (offsets `0x200`, `0x204`,
+/// `0x208`) pointing a channel at its VRAM PDE3 root shim.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InstancePdb {
+    pub low: u32,
+    pub high: u32,
+    pub va_limit: u64,
+}
+
+/// Builds the Pascal instance-block PDB/VA-limit words for a channel whose
+/// root shim is in the VRAM driver window. `big_page_64k` matches the
+/// dual-PTE capability advertised by [`CAPS_FLAGS`].
+pub fn channel_instance(shim_fb: u64) -> Result<InstancePdb, Error> {
+    if shim_fb == 0 || shim_fb & 0xfff != 0 || shim_fb >> 37 != 0 {
+        return Err(Error::Bounds);
+    }
+    let pdb = mmu_v2_pascal::encode_inst_pdb(
+        shim_fb,
+        PdeAperture::VideoMemory,
+        false,
+        true,
+        0,
+        WDDM_VA_LIMIT,
+    );
+    Ok(InstancePdb {
+        low: pdb.word_200,
+        high: pdb.word_204,
+        va_limit: pdb.va_limit_208,
+    })
 }
 
 /// Writes one Pascal v2 CPU page-table update for a 47-bit four-level WDDM

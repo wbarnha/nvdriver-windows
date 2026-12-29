@@ -137,12 +137,16 @@ returns `STATUS_NOT_SUPPORTED` (Code 43). Everything below M0 is planned work.
   GpuMmuCaps reports Pascal 4-level 47-bit CPU-virtual flags `0x9d`/64K leaf `0x100`;
   `UpdatePageTable` routes through the Pascal encoder, `SetRootPageTable` uploads the shim via
   PRAMIN, and `FlushTlb` issues the Pascal all-PDB/all-VA MMIO invalidation.
-  Remaining blockers for a real published Pascal adapter: binding shim PDBs into Pascal
-  instance blocks/channels, releasing root slots on context destroy, 2 MiB pages, excluding
-  WPR/display ranges from the Windows segment, engine/FIFO/GR discovery and hardware interrupts,
-  a Pascal BAR1 host-aperture table owner (currently `None`), non-zero GPU UUID, and live
-  validation under the hardware test plan. `Trial\PreGspPublish` must not be enabled on the
-  dock yet.
+- Pascal channel PDB binding + root-slot release landed host-tested: each context slot owns a
+  shim page and a 4 KiB Pascal instance-block page whose PDB/VA-limit words point at the VRAM
+  shim; `SetRootPageTable` writes both through PRAMIN, binds CCSR (`ccsr_bind_mmio`) under the
+  slot's channel id and logs `PreGspChan`; `DestroyContext` unbinds CCSR, returns both pages to
+  the persistent owner and frees the slot for reuse.
+  Remaining blockers for a real published Pascal adapter: RAMFC/GPFIFO/USERD channel
+  programming and enable, per-PDB targeted TLB invalidation, 2 MiB pages, excluding WPR/display
+  ranges from the Windows segment, engine/FIFO/GR discovery and hardware interrupts, a Pascal
+  BAR1 host-aperture table owner (currently `None`), non-zero GPU UUID, and live validation under
+  the hardware test plan. `Trial\PreGspPublish` must not be enabled on the dock yet.
 
 ### M4 — Compute/graphics engine + user-mode interface
 - FIFO channel/runlist, GR context, compute and 3D classes, engine discovery for WDDM.

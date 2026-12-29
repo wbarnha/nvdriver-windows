@@ -15,7 +15,7 @@ use crate::fb::{FbAllocation, FbError, FbOwner};
 use crate::pci::MappedBar0;
 use nv_win_core::gpu::pre_gsp::state_probe::PreGspStateProbe;
 use nv_win_core::gpu::pre_gsp::wddm_plan::{self, PublicationPlan};
-use nv_win_core::mmu::pascal_wddm::ROOT_SHIM_BYTES;
+use nv_win_core::mmu::pascal_wddm::{INSTANCE_BYTES, ROOT_SHIM_BYTES};
 use nv_win_core::segments::HostAperture;
 
 const MAX_ROOTS: usize = 8;
@@ -64,25 +64,33 @@ impl StageFError {
     }
 }
 
-/// One WDDM context's Pascal PDE3 root-shim page. All-zero is unused.
+/// One WDDM context's Pascal MMU/channel allocation: PDE3 root-shim page and
+/// instance-block page in the driver VRAM window, plus its CCSR channel id.
+/// All-zero is unused.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct RootSlot {
     pub used: bool,
     pub system: bool,
+    pub bound: bool,
+    pub channel: u16,
     pub handle: u32,
     pub entries: u32,
     pub root_pa: u64,
     pub shim_fb: u64,
+    pub instance_fb: u64,
 }
 
 impl RootSlot {
     const EMPTY: Self = Self {
         used: false,
         system: false,
+        bound: false,
+        channel: 0,
         handle: 0,
         entries: 0,
         root_pa: 0,
         shim_fb: 0,
+        instance_fb: 0,
     };
 }
 
@@ -194,15 +202,18 @@ impl PreGspRuntime {
         self.plan = plan;
         self.owner = owner;
         self.root_count = 0;
-        match self.allocate_vram(ROOT_SHIM_BYTES, ROOT_SHIM_BYTES) {
-            Ok(shim) => {
+        match self.allocate_channel_pages() {
+            Ok((shim_fb, instance_fb)) => {
                 self.roots[0] = RootSlot {
                     used: true,
                     system: true,
+                    bound: false,
+                    channel: 0,
                     handle: 0,
                     entries: 0,
                     root_pa: 0,
-                    shim_fb: shim.address(),
+                    shim_fb,
+                    instance_fb,
                 };
                 self.root_count = 1;
                 Ok(())
@@ -267,6 +278,19 @@ impl PreGspRuntime {
         self.owner.release(lease).map_err(StageFError::Fb)
     }
 
+    fn allocate_channel_pages(&mut self) -> Result<(u64, u64), StageFError> {
+        let shim_fb = self
+            .allocate_vram(ROOT_SHIM_BYTES, ROOT_SHIM_BYTES)?
+            .address();
+        match self.allocate_vram(INSTANCE_BYTES, INSTANCE_BYTES) {
+            Ok(instance) => Ok((shim_fb, instance.address())),
+            Err(error) => {
+                let _ = self.owner.release_range(shim_fb, ROOT_SHIM_BYTES);
+                Err(error)
+            }
+        }
+    }
+
     fn slot_index(&self, system: bool, handle: u32) -> Option<usize> {
         self.roots[..usize::from(self.root_count)]
             .iter()
@@ -279,46 +303,65 @@ impl PreGspRuntime {
         slot.used.then_some(slot.shim_fb)
     }
 
+    pub(crate) fn root_for_handle(&self, handle: u32) -> Option<RootSlot> {
+        self.roots[..usize::from(self.root_count)]
+            .iter()
+            .find(|slot| slot.used && slot.handle == handle)
+            .copied()
+    }
+
     #[allow(dead_code)]
     pub(crate) fn roots(&self) -> &[RootSlot] {
         &self.roots[..usize::from(self.root_count)]
     }
 
-    /// Returns the context's Pascal root-shim page, reserving a new page from
-    /// the persistent driver window on first use.
+    /// Returns the context's channel slot, reserving a PDE3 root-shim page and
+    /// a Pascal instance-block page from the persistent driver window on first
+    /// use. The slot index is the Pascal CCSR channel id.
     #[inline(never)]
+    pub(crate) fn ensure_channel(
+        &mut self,
+        system: bool,
+        handle: u32,
+    ) -> Result<RootSlot, StageFError> {
+        if !self.published || self.owner.is_empty() {
+            return Err(StageFError::NotPublished);
+        }
+        if let Some(index) = self.slot_index(system, handle) {
+            return Ok(self.roots[index]);
+        }
+        let Some(index) = self.roots.iter().position(|slot| !slot.used) else {
+            return Err(StageFError::Root(2));
+        };
+        let (shim_fb, instance_fb) = self.allocate_channel_pages()?;
+        let channel = u16::try_from(index).map_err(|_| StageFError::Root(2))?;
+        self.roots[index] = RootSlot {
+            used: true,
+            system,
+            bound: false,
+            channel,
+            handle,
+            entries: 0,
+            root_pa: 0,
+            shim_fb,
+            instance_fb,
+        };
+        if index >= usize::from(self.root_count) {
+            self.root_count = (index + 1) as u8;
+        }
+        Ok(self.roots[index])
+    }
+
+    #[allow(dead_code)]
     pub(crate) fn ensure_root_shim(
         &mut self,
         system: bool,
         handle: u32,
     ) -> Result<u64, StageFError> {
-        if !self.published || self.owner.is_empty() {
-            return Err(StageFError::NotPublished);
-        }
-        if let Some(index) = self.slot_index(system, handle) {
-            return Ok(self.roots[index].shim_fb);
-        }
-        let count = usize::from(self.root_count);
-        if count >= MAX_ROOTS {
-            return Err(StageFError::Root(2));
-        }
-        let shim_fb = self
-            .allocate_vram(ROOT_SHIM_BYTES, ROOT_SHIM_BYTES)?
-            .address();
-        self.roots[count] = RootSlot {
-            used: true,
-            system,
-            handle,
-            entries: 0,
-            root_pa: 0,
-            shim_fb,
-        };
-        self.root_count += 1;
-        Ok(shim_fb)
+        Ok(self.ensure_channel(system, handle)?.shim_fb)
     }
 
-    /// Records the WDDM root table now installed in a previously reserved
-    /// shim page.
+    /// Records the WDDM root table and bound channel state for a context slot.
     pub(crate) fn record_root(
         &mut self,
         system: bool,
@@ -331,7 +374,41 @@ impl PreGspRuntime {
         };
         self.roots[index].root_pa = root_pa;
         self.roots[index].entries = entries;
+        self.roots[index].bound = true;
         Ok(())
+    }
+
+    /// Releases one context's channel slot: marks it unused and returns its
+    /// instance-block and root-shim pages to the persistent VRAM owner. The
+    /// caller unbinds CCSR first. Release errors leave the slot reusable and
+    /// only the failed range held until StopDevice drops the owner.
+    #[inline(never)]
+    pub(crate) fn release_root(&mut self, handle: u32) -> Result<Option<RootSlot>, StageFError> {
+        if !self.published || self.owner.is_empty() {
+            return Err(StageFError::NotPublished);
+        }
+        let Some(index) = self.roots[..usize::from(self.root_count)]
+            .iter()
+            .position(|slot| slot.used && slot.handle == handle)
+        else {
+            return Ok(None);
+        };
+        let slot = self.roots[index];
+        self.roots[index] = RootSlot::EMPTY;
+        while self.root_count > 0 && !self.roots[usize::from(self.root_count - 1)].used {
+            self.root_count -= 1;
+        }
+        let mut error = None;
+        if let Err(fail) = self.owner.release_range(slot.instance_fb, INSTANCE_BYTES) {
+            error = Some(fail);
+        }
+        if let Err(fail) = self.owner.release_range(slot.shim_fb, ROOT_SHIM_BYTES) {
+            error = Some(fail);
+        }
+        match error {
+            Some(fail) => Err(StageFError::Fb(fail)),
+            None => Ok(Some(slot)),
+        }
     }
 }
 

@@ -326,3 +326,16 @@ fn root_shim_points_entry_zero_at_the_wddm_root_and_keeps_the_rest_invalid() {
     assert_eq!(LEAF_PAGE_TABLE_SIZE_64K, 0x100);
     assert_eq!(ROOT_SHIM_BYTES, 4096);
 }
+
+#[test]
+fn channel_instance_words_point_pdb_at_the_vram_root_shim_with_47_bit_limit() {
+    let pdb = channel_instance(0xE000_1000).unwrap();
+    // VER2 (bit 10), ATS/priv bits 0x30, 64K big page (bit 11), Video aperture 0.
+    assert_eq!(pdb.low, 0xE000_1C30);
+    assert_eq!(pdb.high, 0);
+    assert_eq!(pdb.va_limit, WDDM_VA_LIMIT);
+    assert_eq!(pdb, channel_instance(0x0000_0000_E000_1000).unwrap());
+    assert_eq!(channel_instance(0), Err(Error::Bounds));
+    assert_eq!(channel_instance(0xE000_1001), Err(Error::Bounds));
+    assert_eq!(channel_instance(1u64 << 37), Err(Error::Bounds));
+}

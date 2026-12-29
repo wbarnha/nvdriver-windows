@@ -293,10 +293,26 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
     - Host tests: core `pascal_wddm` 8 tests; miniport `pascal_mmu` 2; `stage_f` owner/window
       test; `contracts` Pascal UpdatePageTable, SetRootPageTable shim, FlushTlb tests (467
       miniport tests total).
-    - Live caveat: still no channel/instance-block binding of the shim PDB, no per-context
-      root-slot release on DestroyContext, no 2 MiB pages, no WPR/display exclusion from the
-      Windows segment, and PRAMIN/MMIO root/TLB writes are host-mocked only. Keep
-      `Trial\PreGspPublish` disabled on the dock.
+    - Live caveat: no 2 MiB pages, no WPR/display exclusion from the Windows segment, and
+      PRAMIN/MMIO root/TLB writes are host-mocked only (channel binding/release follow below).
+      Keep `Trial\PreGspPublish` disabled on the dock.
+  - Seventh follow-up (Pascal channel PDB binding + root-slot release, `[V]` host tests):
+    - `RootSlot` now owns a shim page plus a 4 KiB Pascal instance-block page from the
+      persistent VRAM owner; slot index is the CCSR channel id (slot 0 preallocated system).
+      `ensure_channel` reuses freed slots; `record_root` marks `bound`.
+    - `pascal_wddm::channel_instance(shim_fb)` encodes Pascal v2 instance PDB (`0x200` VER2/64K/
+      Video aperture, `0x204` high, `0x208` 47-bit VA limit). `pascal_mmu::write_instance_block`
+      zeroes the page and writes PDB words through PRAMIN; `bind_channel`/`unbind_channel`
+      write `fifo::ccsr_bind_mmio`/`ccsr_unbind_mmio` to `0x800000 + chid * 8`.
+    - `SetRootPageTable` pre-GSP writes shim + instance, binds CCSR and logs `PreGspChan`
+      `[1, channel, instance_fb, h_context]`; `DestroyContext` unbinds CCSR, releases instance and
+      shim ranges (`FbOwner::release_range`/`gp106_bootstrap::Heap::release_range`) and logs
+      `PreGspChan` `[0, channel, instance_fb, h_context]`.
+    - Host tests: core `pascal_wddm` channel instance vector (9 total), miniport `pascal_mmu`
+      instance/bind tests (3), `stage_f` owner/slot reuse/release, contracts SetRoot bind +
+      DestroyContext release. Still open: RAMFC/GPFIFO/USERD programming + channel enable,
+      per-PDB targeted invalidation, 2 MiB pages, WPR/display exclusion, engine/FIFO/GR,
+      interrupts, BAR1 host aperture, UUID; host-mocked only.
 - Gap: the six-client PMU ACR shadow, SEC2 runner/PMU start and VRAM owner are staged/wired
   offline, but live hardware readiness still needs exclusive framebuffer ownership/display
   reservation policy, kernel DMA/IOMMU + BAR2/PRAMIN ownership, and hardware verification of
@@ -404,6 +420,16 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
   owner/reserve test, Pascal UpdatePageTable/SetRootPageTable/FlushTlb contracts, Python gate
   tests, release `.sys` 744,960 bytes SHA-256
   `44e0b492e88130a6eac6b4a25340d6c462fb4e77412a018a0ca4f2dacdfb30c8`, PE gate `passed: true`,
+  largest stack 888 B, 0 SIMD, 0 errors; kernel build has only the pre-existing LNK4216
+  linker-info warning). `Trial\PreGspPublish` remains host-tested only and is not enabled on
+  the dock.
+- Validation after Pascal channel PDB binding + root-slot release (`[V]`,
+  `target\validate-after-pascal-channel.log`): `tools\validate_all.ps1` with LLVM on `PATH`
+  **ALL 6/6 GATES PASSED** (fmt, clippy `-D warnings`, workspace tests incl. 9
+  `mmu::pascal_wddm` tests, miniport 469 tests incl. Pascal instance-block upload/CCSR
+  bind/unbind and SetRootPageTable + DestroyContext channel tests, Python gate tests, release
+  `.sys` 748,032 bytes SHA-256
+  `316fc1261fe9f33ac8174317fe7f0b96cd6f67880834e555ee48ec0777489a7c`, PE gate `passed: true`,
   largest stack 888 B, 0 SIMD, 0 errors; kernel build has only the pre-existing LNK4216
   linker-info warning). `Trial\PreGspPublish` remains host-tested only and is not enabled on
   the dock.

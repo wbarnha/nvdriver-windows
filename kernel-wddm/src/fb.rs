@@ -135,6 +135,13 @@ impl FbOwner {
     }
 
     #[allow(dead_code)]
+    pub(crate) fn release_range(&mut self, address: u64, bytes: u64) -> Result<(), FbError> {
+        self.heap
+            .release_range(address, bytes)
+            .map_err(FbError::Heap)
+    }
+
+    #[allow(dead_code)]
     pub(crate) fn free_ranges(&self) -> &[(u64, u64)] {
         self.heap.free_ranges()
     }

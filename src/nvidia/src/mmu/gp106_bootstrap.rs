@@ -101,6 +101,15 @@ impl<const N: usize> Heap<N> {
             .release(allocation.allocation)
             .map_err(|error| (error, allocation))
     }
+
+    /// Releases a range previously granted by this owner when the caller keeps
+    /// only its address and size instead of the opaque token.
+    pub fn release_range(&mut self, address: u64, bytes: u64) -> Result<(), p::Error> {
+        if self.owner == 0 {
+            return Err(p::Error::Foreign);
+        }
+        self.pool.release(p::Allocation { address, bytes })
+    }
 }
 
 #[cfg(test)]

@@ -110,33 +110,61 @@ fn activate_retains_owner_and_reserves_only_the_driver_vram_window() {
     runtime.activate(plan, owner).unwrap();
     assert!(runtime.published);
     assert_eq!(runtime.owner_bytes(), 4 << 30);
-    let shim = runtime.root_shim(true, 0).expect("system root shim");
+    let system = runtime.roots()[0];
+    assert!(system.used && system.system && !system.bound);
+    assert_eq!(system.channel, 0);
+    let shim = system.shim_fb;
+    let instance = system.instance_fb;
+    assert_eq!(runtime.root_shim(true, 0), Some(shim));
     assert!(shim >= local && shim + 4096 <= 4 << 30);
-    assert_eq!(shim & 0xfff, 0);
-    let after_shim = runtime.owner_free_ranges().to_vec();
+    assert!(instance >= local && instance + 4096 <= 4 << 30);
+    assert_eq!((shim & 0xfff, instance & 0xfff), (0, 0));
+    assert_ne!(shim, instance);
+    let after_pages = runtime.owner_free_ranges().to_vec();
 
     // A second lease persists in the owner and returns cleanly on release.
     let mut lease = runtime.allocate_vram(4096, 4096).unwrap();
     assert!(lease.address() >= local && lease.address() + 4096 <= 4 << 30);
     assert_ne!(lease.address(), shim);
+    assert_ne!(lease.address(), instance);
     let after_lease = runtime.owner_free_ranges().to_vec();
-    assert_ne!(after_lease, after_shim);
+    assert_ne!(after_lease, after_pages);
     runtime.release_vram(&mut lease).unwrap();
-    assert_eq!(runtime.owner_free_ranges(), &after_shim[..]);
+    assert_eq!(runtime.owner_free_ranges(), &after_pages[..]);
 
-    // A process context gets its own shim and records the WDDM root PA.
-    let process_shim = runtime.ensure_root_shim(false, 7).unwrap();
-    assert_ne!(process_shim, shim);
-    assert_eq!(runtime.root_shim(false, 7), Some(process_shim));
+    // A process context gets its own shim/instance pages and channel id.
+    let process = runtime.ensure_channel(false, 7).unwrap();
+    assert_eq!(process.channel, 1);
+    assert_eq!(runtime.ensure_channel(false, 7).unwrap(), process);
+    assert_ne!(process.shim_fb, shim);
+    assert_ne!(process.instance_fb, instance);
+    assert_ne!(process.shim_fb, process.instance_fb);
+    assert_eq!(runtime.root_shim(false, 7), Some(process.shim_fb));
     runtime.record_root(false, 7, 0x1234_5000, 512).unwrap();
-    assert!(runtime
-        .roots()
-        .iter()
-        .any(|slot| slot.handle == 7 && slot.root_pa == 0x1234_5000 && slot.entries == 512));
+    assert!(runtime.roots().iter().any(|slot| {
+        slot.handle == 7
+            && slot.channel == 1
+            && slot.bound
+            && slot.root_pa == 0x1234_5000
+            && slot.entries == 512
+            && slot.instance_fb == process.instance_fb
+    }));
     assert_eq!(
         runtime.record_root(false, 9, 0x2000_0000, 512),
         Err(StageFError::Root(2))
     );
+    let released = runtime.release_root(7).unwrap().unwrap();
+    assert_eq!(released.channel, 1);
+    assert_eq!(released.instance_fb, process.instance_fb);
+    assert_eq!(runtime.owner_free_ranges(), &after_pages[..]);
+    assert!(runtime.root_shim(false, 7).is_none());
+    assert_eq!(runtime.release_root(7).unwrap(), None);
+    // The freed channel slot is reused without growing the table.
+    let reused = runtime.ensure_channel(false, 8).unwrap();
+    assert_eq!(reused.channel, 1);
+    assert!(runtime.owner_free_ranges().len() <= 2);
+    runtime.release_root(8).unwrap();
+    assert_eq!(runtime.owner_free_ranges(), &after_pages[..]);
 
     // A lease larger than the 256 MiB driver window would start below
     // local_bytes; it must be refused and returned to the heap.

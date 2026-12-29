@@ -502,14 +502,27 @@ all-PDB/all-VA Pascal MMIO invalidation (`0x100cb8`, `0x100cec`, `0x100cbc`, bou
 shim page, writes the 32-byte shim through PRAMIN (`Window::write`, selector restored), and
 records the root; failures log `PreGspRoot` and never fabricate a successful binding.
 `pre_gsp_publish` logs `PreGspVram` `[system_shim, local_bytes, fb_bytes, owner_bytes]`.
-Host tests cover the publication plan/owner window/root-slot flow, Pascal leaf/dual/upper
-encodings, root shim, PRAMIN upload, CPU UpdatePageTable routing, per-context root shims and
-FlushTlb MMIO. Still open for live Stage F: binding each context shim/PDB into a real Pascal
-instance block/channel plus TLB invalidation per PDB, releasing root slots on context destroy,
-2 MiB Pascal big pages, WPR/display ranges excluded from the Windows segment, engine/FIFO/GR
-discovery and hardware interrupts, a Pascal BAR1 host-aperture table owner, and a non-zero GPU
-UUID; `Trial\PreGspPublish` is host-tested only and must not be enabled on the dock until the
-hardware test plan's prerequisite stages are reviewed.
+
+**Stage F Pascal channel PDB binding + root-slot release (`[V]` host tests):** each context
+slot now owns two 4 KiB pages from the persistent driver VRAM window: the PDE3 root-shim page
+and a Pascal instance-block page; the slot index is the CCSR channel id (slot 0 preallocated
+for the null-handle system root). `SetRootPageTable` writes the shim, zeroes the instance page
+and writes its PDB/VA-limit words at `0x200`/`0x204`/`0x208` (Pascal v2 `VER2`/64K/Video
+aperture pointing at the VRAM shim, 47-bit VA limit), then binds the channel through CCSR
+(`fifo::ccsr_bind_mmio`, `0x800000 + chid * 8`) and logs `PreGspChan` `[1, channel,
+instance_fb, h_context]`; failures log `PreGspRoot`/`PreGspChan` and leave no bound channel.
+`DxgkDdiDestroyContext` for a published pre-GSP adapter unbinds the context's CCSR channel
+(`ccsr_unbind_mmio`) and releases its instance and shim pages back to the persistent owner
+(reusable slot/channel, free ranges restored), logging `PreGspChan` `[0, channel,
+instance_fb, h_context]`. `gp106_bootstrap::Heap::release_range`/`FbOwner::release_range` allow
+range release without long-lived tokens. Host tests cover Pascal channel instance PDB words,
+PRAMIN instance upload, CCSR bind/unbind registers, per-context slot reuse and DestroyContext
+release. Still open for live Stage F: RAMFC/GPFIFO/USERD channel programming and enable,
+per-PDB targeted TLB invalidation, 2 MiB Pascal big pages, WPR/display ranges excluded from
+the Windows segment, engine/FIFO/GR discovery and hardware interrupts, a Pascal BAR1
+host-aperture table owner, and a non-zero GPU UUID; `Trial\PreGspPublish` is host-tested only
+and must not be enabled on the dock until the hardware test plan's prerequisite stages are
+reviewed.
 
 ## 4. Stage gates and logging
 
@@ -542,7 +555,9 @@ aperture_bytes, flags]` or `[0, code, detail, 0]`). With `Trial\PreGspPublish` a
 `[1, fb_bytes, local_bytes, aperture_bytes]` or `[0, code, detail, 0]` with code 4 not
 published / 5 VRAM reserve / 6 root shim), `PreGspVram` `[system_shim_fb, local_bytes,
 fb_bytes, owner_bytes]`, `PreGspRoot` (per-context root shim result `[1, h_context, root_pa,
-shim_fb]` or `[0, code, detail, 0]`), `PreGspTlb` `[nv_status, h_context, start_va, end_va]`
+shim_fb]` or `[0, code, detail, 0]`), `PreGspChan` (channel bind `[1, channel, instance_fb,
+h_context]`, unbind/release `[0, channel, instance_fb, h_context]`, or `[u64::MAX, code,
+detail, h_context]` on failure), `PreGspTlb` `[nv_status, h_context, start_va, end_va]`
 on a failed Pascal TLB invalidate, and, on stop/remove, `PreGspUnpub` `[fb_bytes, local_bytes,
 0, 0]`. `PreGspStageC` tag 4 records a pool
 allocation failure for the Stage C prepared set; tag 3 records preparation errors. Absent the

@@ -1011,7 +1011,7 @@ fn pre_gsp_cpu_page_table_updates_encode_pascal_v2_entries() {
 }
 
 #[test]
-fn pre_gsp_set_root_page_table_reserves_and_writes_per_context_shims() {
+fn pre_gsp_set_root_page_table_binds_channel_instances_and_destroy_releases_them() {
     use nv_win_core::gpu::MmioAccess;
     with_adapter(|ctx| {
         publish_pre_gsp_for_test(ctx, None, 16 << 30);
@@ -1019,49 +1019,83 @@ fn pre_gsp_set_root_page_table_reserves_and_writes_per_context_shims() {
             bar_index: 0,
             flags: 0,
             physical_address: 0x3000_0000,
-            size: 0x0080_0000,
+            size: 0x0100_0000,
         };
         ctx.bar0_map = unsafe { MappedBar0::map(bar) }.expect("mock BAR0");
-        let system_shim = ctx.pre_gsp.root_shim(true, 0).unwrap();
+        let system = ctx.pre_gsp.roots()[0];
+        let system_shim = system.shim_fb;
+        let system_instance = system.instance_fb;
+        assert_eq!(system.channel, 0);
 
         let mut root: DxgkArgSetRootPageTable = unsafe { core::mem::zeroed() };
         root.segment_offset = 0x1234_5000;
         root.num_entries = 512;
         unsafe { dxgk_ddi_set_root_page_table(from_mut(ctx).cast(), &root) };
-        let slot = ctx
-            .pre_gsp
-            .roots()
-            .iter()
-            .find(|slot| slot.system)
-            .copied()
-            .unwrap();
+        let slot = ctx.pre_gsp.roots()[0];
         assert_eq!(slot.root_pa, 0x1234_5000);
         assert_eq!(slot.entries, 512);
         assert_eq!(slot.shim_fb, system_shim);
-        let pramin = 0x0070_0000 + (system_shim & 0xffff) as u32;
-        assert_eq!(MmioAccess::read32(&ctx.bar0_map, pramin), 0x0123_4504);
-        assert_eq!(MmioAccess::read32(&ctx.bar0_map, pramin + 4), 0);
-        for offset in [8u32, 12, 16, 20, 24, 28] {
-            assert_eq!(MmioAccess::read32(&ctx.bar0_map, pramin + offset), 0);
-        }
+        assert_eq!(slot.instance_fb, system_instance);
+        assert!(slot.bound);
+        let pramin_shim = 0x0070_0000 + (system_shim & 0xffff) as u32;
+        assert_eq!(MmioAccess::read32(&ctx.bar0_map, pramin_shim), 0x0123_4504);
+        assert_eq!(MmioAccess::read32(&ctx.bar0_map, pramin_shim + 4), 0);
+        let pramin_inst = 0x0070_0000 + (system_instance & 0xffff) as u32;
+        assert_eq!(MmioAccess::read32(&ctx.bar0_map, pramin_inst), 0);
+        assert_eq!(
+            MmioAccess::read32(&ctx.bar0_map, pramin_inst + 0x200),
+            (system_shim as u32 & 0xffff_f000) | 0xC30
+        );
+        assert_eq!(MmioAccess::read32(&ctx.bar0_map, pramin_inst + 0x204), 0);
+        assert_eq!(
+            MmioAccess::read32(&ctx.bar0_map, pramin_inst + 0x208),
+            0xffff_ffff
+        );
+        assert_eq!(
+            MmioAccess::read32(&ctx.bar0_map, pramin_inst + 0x20c),
+            0x7fff
+        );
+        assert_eq!(
+            MmioAccess::read32(&ctx.bar0_map, 0x0080_0000),
+            (((system_instance >> 12) as u32) & 0x0fff_ffff) | 0x8000_0000
+        );
+        let before_process = ctx.pre_gsp.owner_free_ranges().to_vec();
 
+        let raw = unsafe {
+            ExAllocatePool2(
+                POOL_FLAG_NON_PAGED,
+                size_of::<WddmContextWrapper>(),
+                NVWIN_POOL_TAG,
+            )
+        }
+        .cast::<WddmContextWrapper>();
+        assert!(!raw.is_null());
         let mut process = context(ctx);
         process.handle = 0x55;
+        unsafe { raw.write(process) };
         let mut root: DxgkArgSetRootPageTable = unsafe { core::mem::zeroed() };
-        root.h_context = from_mut(&mut process).cast();
+        root.h_context = raw.cast();
         root.segment_offset = 0x2222_2000;
         root.num_entries = 512;
         unsafe { dxgk_ddi_set_root_page_table(from_mut(ctx).cast(), &root) };
-        let process_shim = ctx.pre_gsp.root_shim(false, 0x55).unwrap();
-        assert_ne!(process_shim, system_shim);
-        let pramin = 0x0070_0000 + (process_shim & 0xffff) as u32;
-        assert_eq!(MmioAccess::read32(&ctx.bar0_map, pramin), 0x0222_2204);
-        assert!(ctx.pre_gsp.roots().iter().any(|slot| {
-            !slot.system
-                && slot.handle == 0x55
-                && slot.root_pa == 0x2222_2000
-                && slot.entries == 512
-        }));
+        let process_slot = ctx.pre_gsp.root_for_handle(0x55).unwrap();
+        assert!(!process_slot.system && process_slot.bound);
+        assert_eq!(process_slot.channel, 1);
+        assert_eq!(process_slot.root_pa, 0x2222_2000);
+        assert_eq!(process_slot.entries, 512);
+        assert_ne!(process_slot.shim_fb, system_shim);
+        assert_ne!(process_slot.instance_fb, system_instance);
+        let pramin_shim = 0x0070_0000 + (process_slot.shim_fb & 0xffff) as u32;
+        assert_eq!(MmioAccess::read32(&ctx.bar0_map, pramin_shim), 0x0222_2204);
+        let pramin_inst = 0x0070_0000 + (process_slot.instance_fb & 0xffff) as u32;
+        assert_eq!(
+            MmioAccess::read32(&ctx.bar0_map, pramin_inst + 0x200),
+            (process_slot.shim_fb as u32 & 0xffff_f000) | 0xC30
+        );
+        assert_eq!(
+            MmioAccess::read32(&ctx.bar0_map, 0x0080_0008),
+            (((process_slot.instance_fb >> 12) as u32) & 0x0fff_ffff) | 0x8000_0000
+        );
 
         // Misaligned or oversized WDDM roots are refused without a new shim.
         let before = ctx.pre_gsp.roots().len();
@@ -1073,6 +1107,13 @@ fn pre_gsp_set_root_page_table_reserves_and_writes_per_context_shims() {
         bad.num_entries = 513;
         unsafe { dxgk_ddi_set_root_page_table(from_mut(ctx).cast(), &bad) };
         assert_eq!(ctx.pre_gsp.roots().len(), before);
+
+        // DestroyContext unbinds CCSR and returns the channel pages to the owner.
+        assert_eq!(unsafe { dxgk_ddi_destroy_context(raw.cast()) }, 0);
+        assert!(ctx.pre_gsp.root_for_handle(0x55).is_none());
+        assert_eq!(ctx.pre_gsp.roots().len(), 1);
+        assert_eq!(MmioAccess::read32(&ctx.bar0_map, 0x0080_0008), 0);
+        assert_eq!(ctx.pre_gsp.owner_free_ranges(), &before_process[..]);
         unsafe { ctx.bar0_map.unmap() };
     });
 }

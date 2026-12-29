@@ -8,7 +8,7 @@ fn test_bar() -> PciResourceBar {
         bar_index: 0,
         flags: 0,
         physical_address: 0x2000_0000,
-        size: 0x0080_0000,
+        size: 0x0100_0000,
     }
 }
 
@@ -77,6 +77,61 @@ fn write_root_shim_writes_pascal_pde3_entry_zero_through_pramin() {
     assert_eq!(
         crate::pascal_mmu::write_root_shim(&mut unmapped, 0xF000_0000, 0x1234_5000),
         Err(StageFError::Root(4))
+    );
+    unsafe { mapped.unmap() };
+}
+
+#[test]
+fn write_instance_block_zeroes_the_page_and_writes_pascal_pdb_words() {
+    let mut mapped = unsafe { MappedBar0::map(test_bar()) }.expect("mock MmMapIoSpace allocates");
+    MmioAccess::write32(&mut mapped, 0x0070_0200, 0xdead_beef);
+    crate::pascal_mmu::write_instance_block(&mut mapped, 0xE000_2000, 0xE000_1000).unwrap();
+    // Instance page is at window offset 0x2000.
+    assert_eq!(MmioAccess::read32(&mapped, 0x0070_2000), 0);
+    assert_eq!(MmioAccess::read32(&mapped, 0x0070_2200), 0xE000_1C30);
+    assert_eq!(MmioAccess::read32(&mapped, 0x0070_2204), 0);
+    assert_eq!(
+        u64::from(MmioAccess::read32(&mapped, 0x0070_2208))
+            | (u64::from(MmioAccess::read32(&mapped, 0x0070_220c)) << 32),
+        nv_win_core::mmu::pascal_wddm::WDDM_VA_LIMIT
+    );
+    assert_eq!(MmioAccess::read32(&mapped, 0x0070_23fc), 0);
+    assert_eq!(MmioAccess::read32(&mapped, 0x0000_1700), 0);
+    assert_eq!(
+        crate::pascal_mmu::write_instance_block(&mut mapped, 0xE000_2001, 0xE000_1000),
+        Err(StageFError::Root(1))
+    );
+    assert_eq!(
+        crate::pascal_mmu::write_instance_block(&mut mapped, 0xE000_2000, 0xE000_1001),
+        Err(StageFError::Root(1))
+    );
+    let mut unmapped = MappedBar0::unmapped();
+    assert_eq!(
+        crate::pascal_mmu::write_instance_block(&mut unmapped, 0xE000_2000, 0xE000_1000),
+        Err(StageFError::Root(4))
+    );
+    unsafe { mapped.unmap() };
+}
+
+#[test]
+fn bind_and_unbind_channel_write_and_clear_pascal_ccsr_instance() {
+    let mut mapped = unsafe { MappedBar0::map(test_bar()) }.expect("mock MmMapIoSpace allocates");
+    crate::pascal_mmu::bind_channel(&mut mapped, 3, 0xE000_2000).unwrap();
+    // 0x800000 + 3 * 8 = 0x800018; (0xE0002000 >> 12) | BIT31 = 0x800E0002.
+    assert_eq!(MmioAccess::read32(&mapped, 0x0080_0018), 0x800E_0002);
+    crate::pascal_mmu::unbind_channel(&mut mapped, 3).unwrap();
+    assert_eq!(MmioAccess::read32(&mapped, 0x0080_0018), 0);
+    assert_eq!(
+        crate::pascal_mmu::bind_channel(&mut mapped, 0x1000, 0xE000_2000),
+        Err(StageFError::Root(1))
+    );
+    assert_eq!(
+        crate::pascal_mmu::bind_channel(&mut mapped, 0, 0xE000_2001),
+        Err(StageFError::Root(1))
+    );
+    assert_eq!(
+        crate::pascal_mmu::unbind_channel(&mut mapped, 0x1000),
+        Err(StageFError::Root(1))
     );
     unsafe { mapped.unmap() };
 }
