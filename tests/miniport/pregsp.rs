@@ -4,7 +4,7 @@
 use super::*;
 use crate::host;
 use nv_win_abi::wddm::PciResourceBar;
-use nv_win_abi::NvStatus;
+use nv_win_abi::{NtStatus, NvStatus};
 use nv_win_core::gpu::pre_gsp::start::{
     REG_FUSE_10AC08, REG_NVDEC_SELECT_21644, REG_PMU_HWCFG_10A108, REG_SEC2_HWCFG_87108,
 };
@@ -201,8 +201,99 @@ fn stage_d_prepare_places_pmu_layout_with_kernel_dma() {
     assert_eq!(prepared.plan.loader.bootloader_size, 255);
     assert_eq!(prepared.plan.loader.app_size, 300032);
     assert_eq!(prepared.plan.signature_version, 2);
-    assert!(prepared.buffer.as_slice().iter().all(|&byte| byte == 0));
+    let bytes = prepared.buffer.as_slice();
+    let mut tables = std::vec![0u8; gp104_pmu_init::INSTANCE_BYTES as usize];
+    pmu_instance::build_gp107(&prepared.plan.framebuffer, &mut tables).unwrap();
+    assert_eq!(&bytes[..tables.len()], &tables[..]);
+    assert!(bytes[tables.len()..].iter().all(|&byte| byte == 0));
+    let root = prepared.plan.framebuffer.instance + 0x1000;
+    assert_eq!(
+        u64::from_le_bytes(bytes[0x200..0x208].try_into().unwrap()),
+        root | (1 << 10) | (1 << 11)
+    );
+    assert_eq!(
+        u64::from_le_bytes(bytes[0x208..0x210].try_into().unwrap()),
+        nv_win_core::gpu::pmu_bar2::VA_LIMIT
+    );
     drop(prepared);
+    host::use_distinct_phys(false);
+    assert_eq!(host::pool_balance(), before);
+}
+
+/// Reads the GP107 DPU config word, composes the six-client PMU ACR shadow at
+/// the primary DMA address, and checks alignment, headers and release.
+#[test]
+fn stage_d_pmu_acr_prepare_composes_six_client_shadow_in_dma() {
+    let Some(path) = std::env::var_os("NV_WIN_PASCAL_FIRMWARE") else {
+        std::eprintln!("NV_WIN_PASCAL_FIRMWARE unset; skipping");
+        return;
+    };
+    let bytes = std::fs::read(path).unwrap();
+    let pack = Pack::parse(&bytes).unwrap();
+    let before = host::pool_balance();
+    host::use_distinct_phys(true);
+    let bar = PciResourceBar {
+        bar_index: 0,
+        flags: 0,
+        physical_address: 0x2000_0000,
+        size: 0x0080_0000,
+    };
+    let mut mapped = unsafe { MappedBar0::map(bar) }.expect("mock MmMapIoSpace allocates");
+    mapped.write32(REG_FUSE_10AC08, 0).unwrap();
+    mapped.write32(REG_PMU_HWCFG_10A108, 0x400e_0100).unwrap();
+    mapped.write32(REG_SEC2_HWCFG_87108, 0x2042_0100).unwrap();
+    mapped.write32(REG_NVDEC_SELECT_21644, 1).unwrap();
+    mapped
+        .write32(pmu_acr::REG_DPU_HWCFG_627108, 0x400e_0100)
+        .unwrap();
+    let config = PreGspConfig::read(&mapped);
+    let prepared = stage_d_pmu_acr_prepare(&mut mapped, &pack, 0x137, &config)
+        .expect("GP107 six-client PMU ACR shadow preparation");
+    assert_eq!(prepared.dpu_hwcfg, 0x400e_0100);
+    assert_eq!(prepared.total_bytes, 0x10_0000);
+    assert_eq!(prepared.clients, 6);
+    assert_eq!(prepared.request.logical_bytes, 0x10_0000);
+    assert_eq!(prepared.request.allocation_bytes, 0x10_0000);
+    assert_eq!(prepared.request.alignment, 0x4_0000);
+    assert_eq!(prepared.request.attributes, [12, 12]);
+    assert_eq!(prepared.primary.phys_addr() % 0x4_0000, 0);
+    assert_eq!(prepared.shadow.phys_addr() % 0x4_0000, 0);
+    assert_ne!(prepared.primary.phys_addr(), prepared.shadow.phys_addr());
+    assert_eq!(prepared.primary.as_slice().len(), 0x10_0000);
+    assert!(prepared.shadow.as_slice().iter().all(|&byte| byte == 0));
+    let image = prepared.primary.as_slice();
+    let word = |offset: usize| u32::from_le_bytes(image[offset..offset + 4].try_into().unwrap());
+    for (index, expected) in [
+        nv_win_core::gpu::wpr_blob::FALCON_NVDEC,
+        nv_win_core::gpu::wpr_blob::FALCON_GPCCS,
+        nv_win_core::gpu::wpr_blob::FALCON_FECS,
+        nv_win_core::gpu::wpr_blob::FALCON_DPU,
+        nv_win_core::gpu::wpr_blob::FALCON_PMU,
+        nv_win_core::gpu::wpr_blob::FALCON_SEC2,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(word(index * 24), expected, "client {index}");
+    }
+    assert_eq!(word(6 * 24), u32::MAX);
+    drop(prepared);
+
+    // Unreadable DPU word and non-GP107 die id fail closed.
+    mapped
+        .write32(pmu_acr::REG_DPU_HWCFG_627108, u32::MAX)
+        .unwrap();
+    let err = match stage_d_pmu_acr_prepare(&mut mapped, &pack, 0x137, &config) {
+        Err(error) => error,
+        Ok(_) => panic!("unreadable DPU word must fail"),
+    };
+    assert_eq!((err.code, err.detail), (2, pmu_acr::REG_DPU_HWCFG_627108));
+    let err = match stage_d_pmu_acr_prepare(&mut mapped, &pack, 0x136, &config) {
+        Err(error) => error,
+        Ok(_) => panic!("non-GP107 die id must fail"),
+    };
+    assert_eq!((err.code, err.detail), (2, 0x136));
+    unsafe { mapped.unmap() };
     host::use_distinct_phys(false);
     assert_eq!(host::pool_balance(), before);
 }
@@ -223,6 +314,78 @@ fn stage_f_plan_uses_probe_vram_and_bar1() {
     assert_eq!(
         plan.reference_division_own,
         nv_win_core::segments::division(4 << 30).own
+    );
+    // Provisional segment preview uses the upper bound and host aperture diff.
+    let host = nv_win_core::segments::HostAperture {
+        physical: 0x1000_0000,
+        pages: 0x400,
+    };
+    let seg = stage_f_segments(&mapped, 256 << 20, Some(host)).expect("segment preview");
+    assert_eq!(seg.local_bytes, 4 << 30);
+    assert_eq!(seg.aperture_bytes, 8 << 30);
+    assert_eq!(seg.host_aperture, Some(host));
+    assert_eq!(
+        seg.local_flags,
+        nv_win_core::gpu::pre_gsp::wddm_plan::SEGMENT_LOCAL_FLAGS
+    );
+    let mut descriptor = [0u8; 0x58];
+    seg.write_segment(
+        1,
+        nv_win_core::gpu::pre_gsp::wddm_plan::SegmentFormat::Modern,
+        &mut descriptor,
+    )
+    .unwrap();
+    assert_eq!(
+        u64::from_le_bytes(descriptor[0x10..0x18].try_into().unwrap()),
+        4 << 30
+    );
+    assert_eq!(
+        u64::from_le_bytes(descriptor[0x28..0x30].try_into().unwrap()),
+        0x1000_0000
+    );
+    assert_eq!(
+        u32::from_le_bytes(descriptor[0..4].try_into().unwrap()) & 0x2000,
+        0x2000
+    );
+    // The dxgk pre-GSP writer publishes the same descriptor bytes for types
+    // 2, 5 and 11 without the R620 coherent-aperture path.
+    for (q_type, stride) in [(2u32, 0x38usize), (5, 0x48), (11, 0x58)] {
+        let mut output = std::vec![0u8; stride * 2];
+        let status = unsafe {
+            crate::dxgk::write_pre_gsp_segments(&seg, q_type, output.as_mut_ptr(), stride, 2)
+        };
+        assert_eq!(status, NtStatus::SUCCESS.raw(), "type {q_type}");
+        let format = match q_type {
+            2 => nv_win_core::gpu::pre_gsp::wddm_plan::SegmentFormat::LegacyV2,
+            5 => nv_win_core::gpu::pre_gsp::wddm_plan::SegmentFormat::LegacyV3,
+            _ => nv_win_core::gpu::pre_gsp::wddm_plan::SegmentFormat::Modern,
+        };
+        for (index, expected) in [0u32, 1].into_iter().enumerate() {
+            let mut want = std::vec![0u8; stride];
+            seg.write_segment(expected, format, &mut want).unwrap();
+            assert_eq!(
+                &output[index * stride..(index + 1) * stride],
+                &want[..],
+                "type {q_type} segment {expected}"
+            );
+        }
+    }
+    let mut output = std::vec![0u8; 0x58 * 2];
+    assert_eq!(
+        unsafe { crate::dxgk::write_pre_gsp_segments(&seg, 3, output.as_mut_ptr(), 0x58, 2) },
+        NtStatus::INVALID_PARAMETER.raw()
+    );
+    assert_eq!(
+        unsafe { crate::dxgk::write_pre_gsp_segments(&seg, 11, core::ptr::null_mut(), 0x58, 2) },
+        NtStatus::INVALID_PARAMETER.raw()
+    );
+    assert_eq!(
+        unsafe { crate::dxgk::write_pre_gsp_segments(&seg, 11, output.as_mut_ptr(), 0x58, 1) },
+        NtStatus::INVALID_PARAMETER.raw()
+    );
+    assert_eq!(
+        unsafe { crate::dxgk::write_pre_gsp_segments(&seg, 2, output.as_mut_ptr(), 0x37, 2) },
+        NtStatus::INVALID_PARAMETER.raw()
     );
     // Unreadable VRAM word stops at PreGspMem error detail 1.
     mapped.write32(0x0010_0ce0, u32::MAX).unwrap();

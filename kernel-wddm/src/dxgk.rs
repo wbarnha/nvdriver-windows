@@ -2962,12 +2962,12 @@ unsafe fn start_runtime(
         // range from the real container plan and logs PreGspPmu; no register write,
         // DMA transfer or PMU start is issued.
         if unsafe { driver_settings::trial_dword("PreGspStageD") }.is_some() {
-            unsafe { crate::pregsp::run_stage_d_entry(&identity) };
+            unsafe { crate::pregsp::run_stage_d_entry(&identity, &mut ctx.bar0_map) };
         }
         // Diagnostic-only read-only Stage F scaffolding: logs the VRAM/BAR1 based
         // WDDM memory accounting without publishing or changing the adapter.
         if unsafe { driver_settings::trial_dword("PreGspStageF") }.is_some() {
-            crate::pregsp::stage_f_report(&ctx.bar0_map, ctx.bar1_size);
+            crate::pregsp::stage_f_report(&ctx.bar0_map, ctx.bar1_size, ctx.bar1.host_aperture());
         }
         return status.raw();
     }
@@ -4044,6 +4044,43 @@ unsafe extern "system" fn dxgk_ddi_unload() {
     unsafe { klog::flush_to_file() };
     unsafe { destroy_admin_device() };
     unsafe { boot_registry::unpublish() };
+}
+
+/// Pre-GSP Pascal segment descriptor writer for QueryAdapterInfo types 2, 5
+/// and 11, built from `wddm_plan::SegmentPlan` without the GSP-era R620
+/// `coherent_aperture_bytes` path or an RM session. Not yet called by a
+/// published adapter; `stage_f_report` prepares the same budgets.
+#[allow(dead_code)]
+pub(crate) unsafe fn write_pre_gsp_segments(
+    seg: &nv_win_core::gpu::pre_gsp::wddm_plan::SegmentPlan,
+    q_type: u32,
+    ptr: *mut u8,
+    stride: usize,
+    count: u32,
+) -> NtStatusRaw {
+    use nv_win_core::gpu::pre_gsp::wddm_plan::SegmentFormat;
+    let format = match q_type {
+        2 => SegmentFormat::LegacyV2,
+        5 => SegmentFormat::LegacyV3,
+        11 => SegmentFormat::Modern,
+        _ => return NtStatus::INVALID_PARAMETER.raw(),
+    };
+    if ptr.is_null()
+        || count < segments::COUNT
+        || stride < format.stride()
+        || stride > isize::MAX as usize / segments::COUNT as usize
+    {
+        return NtStatus::INVALID_PARAMETER.raw();
+    }
+    for index in 0..segments::COUNT {
+        let out = unsafe {
+            core::slice::from_raw_parts_mut(ptr.add(index as usize * stride), format.stride())
+        };
+        if let Err(status) = seg.write_segment(index, format, out) {
+            return NtStatus::from_nv_status(status).raw();
+        }
+    }
+    NtStatus::SUCCESS.raw()
 }
 
 /// Caller provides the header and, for the second pass, NbSegment

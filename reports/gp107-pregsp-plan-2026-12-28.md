@@ -161,9 +161,42 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
     test verifies six clients, headers/terminator, DPU image 72,960 B / `argc=1` /
     `argv=0xffe0`, LSBs `0x300/0x39300/0x3df00/0x44800/0x56e00/0xa0600`, compute fallback,
     alternate-NVDEC refusal, `stage_gp107` `NoSpace` rollback and release.
-- Gap: the six-client PMU ACR shadow is only a core composer/staging plan — no live PMU ACR
-  input adapter yet (`dpu_hwcfg` read from `0x627108`, 0x100000-aligned region reservation,
-  SG/SEC2 boot); kernel DMA/IOMMU + BAR2/PRAMIN services and WPR bounds reads remain too.
+  - Second follow-up (offline glue after the first push):
+    - `pre_gsp/pmu_instance.rs`: GP107 GP100 small-page instance image builder (7 pages =
+      instance block + root + 3 directories + 2 PTE leaves; root at `0x200`, VA limit
+      `0x23ff_ffff` at `0x208`, PTE directory entries `0x4208`/`0x4218`, 520 PTEs for
+      `0x207a00` bytes from VA `0x4000000`; rejects misalignment/range/layout/buffer size).
+      `stage_d_prepare` now builds this image into the first seven DMA pages.
+    - `pre_gsp/pmu_acr.rs`: `REG_DPU_HWCFG_627108`, `GP107_CHIP_ID = 0x137`,
+      `is_readable_dpu_hwcfg`, `inputs` from `PreGspConfig`+`dpu_hwcfg`, `check_region`
+      (0x40000-aligned shadow/protected/size, protected=shadow+size, 40-bit end),
+      `compose` requiring `0x100000`/`0x40000`/6 clients (or `0xc0000`/4 without NVDEC);
+      real-container test both modes.
+    - `kernel-wddm/src/pmu.rs`: `PmuIo` over `RegisterIo` + `pramin::Window` implementing
+      `pmu_ls_start::Io` + `pmu_fbq::Io` + `RegisterIo` + `FuseDiagnostics` (page-ordered
+      instance/root/directory writes, BUS_FLUSH + GP100 PDB invalidate, surface address at
+      `+0x10600`, surface bounds/round-trip, QPC 2 s deadline, feature/page-size policies,
+      IRQSTAT interrupt pass, `pmu_level` clock/fuse). Host tests in `tests/miniport/pmu.rs`
+      with a simulated PRAMIN bus; not wired to StartDevice yet (live PMU start waits on
+      Stage C receipts).
+    - Kernel Stage D entry now also reads `0x627108`, checks GP107 id, composes the
+      six-client PMU ACR shadow in two `0x40000`-aligned DMA regions via
+      `stage_d_pmu_acr_prepare` and logs `PreGspPmuAcr` `[2, primary, shadow, total|clients<<32]`
+      (test `stage_d_pmu_acr_prepare_composes_six_client_shadow_in_dma` on real container).
+    - Stage F `wddm_plan`: `SegmentFormat` (type 2/5/11), `SegmentPlan::write_segment`,
+      `WddmMemoryPlan::segments(host)` with local = `windows_local_upper_bound & !0xffff`,
+      default 8 GiB aperture, flags `0x0010_0091`/`0x0008_0800` (+`0x2000` host aperture in
+      modern only); `pregsp::stage_f_segments` + `PreGspSeg` log; dxgk passes
+      `ctx.bar1.host_aperture()`; `dxgk::write_pre_gsp_segments` writes type 2/5/11
+      descriptors from the segment plan without the R620 coherent-aperture path (host-tested,
+      not wired to a published adapter).
+    - `reports/gtx1050-hardware-test-plan-2026-12-29.md`: isolated-vs-laptop test-signing
+      options, phases 0-3 with trial keys and expected klog records, rollback/recovery,
+      decision required; no host changes made.
+- Gap: the six-client PMU ACR shadow is staged offline and `PmuIo` implements the kernel
+  transport traits, but live wiring remains: Stage C SEC2/ACR runner services, PMU start
+  behind real Stage C receipts, kernel DMA/IOMMU + BAR2/PRAMIN ownership, and WPR bounds
+  reads.
 - Validation after Stage B (`[V]`, `target\validate-after-stageb-final.log`):
   `tools\validate_all.ps1` with LLVM on `PATH` **ALL 6/6 GATES PASSED** (fmt, clippy
   `-D warnings`, workspace + miniport 443 tests + Python gate tests, release `.sys`
@@ -228,6 +261,16 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
   `wpr_blob::tests::gp107_six_client_image_composes_and_stages_from_staged_container`
   (six clients, `0x100000`/`0x40000`, DPU 72,960 B `argc=1`/`argv=0xffe0`, compute fallback
   `0xc0000`, staging rollback/release), and `gp102_full_client...` passed.
+- Validation after second follow-up (PMU instance/ACR glue, kernel `PmuIo`, Stage F segment
+  preview/dxgk writer, hardware test plan) (`[V]`, `target\validate-after-stage-f2.log`):
+  `tools\validate_all.ps1` with LLVM on `PATH` **ALL 6/6 GATES PASSED** (fmt, clippy
+  `-D warnings`, workspace tests + miniport 453 tests + Python gate tests, release `.sys`
+  701,952 bytes, PE gate `passed: true`, largest stack 952 B, 0 SIMD). With
+  `NV_WIN_PASCAL_FIRMWARE=target\pascal-fw\pascal_gp10x.bin`: core `pmu_instance` 2 tests,
+  `pmu_acr` 3 tests, `wddm_plan` 3 tests, miniport `pregsp` 8 tests (including
+  `stage_d_pmu_acr_prepare_composes_six_client_shadow_in_dma`,
+  `stage_d_prepare_places_pmu_layout_with_kernel_dma`, `stage_f_plan_uses_probe_vram_and_bar1`)
+  and `tests/miniport/pmu.rs` 2 tests (simulated PRAMIN bus) passed.
 
 ## Work plan
 

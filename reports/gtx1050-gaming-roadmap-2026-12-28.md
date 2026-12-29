@@ -49,6 +49,14 @@ returns `STATUS_NOT_SUPPORTED` (Code 43). Everything below M0 is planned work.
   DPU, PMU, SEC2; `0x100000` logical/allocation, `0x40000` alignment) from the shared
   container, with real-container tests. StartDevice still returns Code 43 and does no
   hardware writes.
+- Second follow-up (2026-12-29): `pre_gsp::pmu_instance` GP107 instance page-table image
+  (built into the Stage D DMA buffer), `pre_gsp::pmu_acr` six-client PMU ACR input/shadow
+  plan (`0x627108` read, `0x40000` region rules; wired into gated Stage D logging
+  `PreGspPmuAcr`), `kernel-wddm/src/pmu.rs` `PmuIo` kernel transport adapter
+  (`pmu_ls_start::Io`/`pmu_fbq::Io` over `RegisterIo`+PRAMIN, host-tested, not yet wired),
+  and Stage F `SegmentPlan` type 2/5/11 descriptor preview (`PreGspSeg` behind
+  `Trial\PreGspStageF`) plus `dxgk::write_pre_gsp_segments` (no R620/GSP dependency,
+  host-tested, not yet wired). Test plan: `gtx1050-hardware-test-plan-2026-12-29.md`.
 - Ported but not wired to StartDevice: `gp106_acr`, `gp106_wpr`, `wpr_blob`,
   `gp106_sec2_boot/control/run`, `gp106_upload`, `acr_load`, `gp104_pmu_init`,
   `gp104_sec2`, `gp106_gr_init`, `gr_fecs_start`, `gr_golden`, etc. (offline/unit-tested).
@@ -63,7 +71,8 @@ returns `STATUS_NOT_SUPPORTED` (Code 43). Everything below M0 is planned work.
 - This laptop: Secure Boot ON, VBS/HVCI ON, no test-signing, daily driver. Enabling it
   requires explicit user approval for this machine (disable Secure Boot in UEFI, turn off
   VBS/HVCI, `bcdedit /set testsigning on`, reboot) or a disposable test system with the
-  dock GPU passed through.
+  dock GPU passed through (recommended). Detailed procedure, phased trial keys, expected
+  klog records and rollback: [`gtx1050-hardware-test-plan-2026-12-29.md`](gtx1050-hardware-test-plan-2026-12-29.md).
 - Exit criterion: driver binds to `PCI\VEN_10DE&DEV_1C8D&SUBSYS_506717AA`, klog shows
   `PreGspProbe` + `PreGspFw` (43 records) + `PreGspStop` code 1 on a POSTed card, and the
   real fuse/hwcfg/WPR register values are captured.

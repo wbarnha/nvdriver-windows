@@ -1,0 +1,201 @@
+# GTX 1050 Mobile (Lenovo TB3 Graphics Dock) hardware test plan
+
+29 December 2026. Branch `feat/gp107-pregsp`. This plan prepares the first
+real-hardware test of `nvdriver_wddm.sys` on the dock GPU
+(`PCI\VEN_10DE&DEV_1C8D&SUBSYS_506717AA`, GP107M, 4 GiB). **Nothing in this
+plan changes this laptop's boot/security configuration or installs a driver
+yet.** Test-signing on the daily-driver laptop needs explicit user approval;
+the recommended path is an isolated test environment.
+
+## 1. Current state and safety envelope
+
+- Build at the time of writing: `7701b7a` plus the follow-up offline commit;
+  `tools\validate_all.ps1` 6/6 gates pass with LLVM on `PATH`. StartDevice on
+  Pascal is still fail-closed: read-only preflight, logs `PreGspProbe`,
+  `PreGspCfg`, `PreGspFw` (43-role container), `PreGspStop` code 1 and returns
+  `STATUS_NOT_SUPPORTED` (Device Manager Code 43). Only trial registry values
+  enable extra work:
+  - `Trial\PreGspStageC` — Stage C DMA preparation, read-only (two ACR fuse
+    reads through `bar0`, no writes); logs `PreGspStageC`.
+  - `Trial\PreGspStageCUpload` (with Stage C) — PRAMIN framebuffer upload of
+    the prepared WPR/ACR/loader/page tables; no Falcon start and no WPR1/engine
+    register writes; logs `PreGspUpload`.
+  - `Trial\PreGspStageD` — Stage D PMU plan + DMA instance/surface image;
+    read-only; logs `PreGspPmu`.
+  - `Trial\PreGspStageF` — read-only VRAM/BAR1 WDDM memory-plan preview; logs
+    `PreGspMem`.
+- Firmware container: `\SystemRoot\System32\drivers\pascal_gp10x.bin`
+  (43 roles, SHA-256 `B87793F4AB0E0A142838C6098731A6508CB748DEEF5E1CCC097B142EACC7A5B4`),
+  staged from the user's own 582.78 `nvlddmkm.sys`; it is not in the repo or
+  DriverStore. Never copy NVIDIA binaries/firmware into the repository.
+- Machine: ThinkPad X13 Yoga Gen 1, Windows 11 Pro 26H2 26300.10251, Secure
+  Boot ON, VBS/HVCI ON, testsigning OFF, non-admin shell (`willi`; UAC
+  elevation works with approval). Stock NVIDIA 582.78 drives the dock GPU.
+- Dock link: Thunderbolt 3 link drops under load are an ongoing platform
+  issue. Never run `restart-tb-up` / `restart-tb-host` under load (previous
+  BSOD `0x3B`). With PM-off/ASPM-off settings the latest 3-minute stock soak
+  passed once (not conclusive). If the dock GPU wedges, power-cycle the dock
+  PSU (unplug, wait 30 s) and/or re-plug the TB cable; no flashing is done.
+- No test writes persistently to the GPU or dock NVM; PRAMIN writes touch only
+  framebuffer memory inside allocations the driver owns. A wedged Falcon/failed
+  ACR start is cleared by a dock PSU power-cycle.
+- Klog: `C:\Windows\Temp\nvwin_klog.txt` (or `\SystemRoot\Temp\nvwin_klog.txt`
+  in-kernel), TDR log `nvwin_klog_tdr.txt`. The start of the next boot rewrites
+  `nvwin_klog.txt`.
+- Reference runbooks: `docs/GPU_BRINGUP_GUIDE.md`, `docs/INSTALL.md`,
+  `docs/BARE_METAL_CHECKLIST.md`, `tools/install_driver.ps1`,
+  `tools/switch_driver.ps1`, `tools/test_sign.ps1`.
+
+## 2. Test environments
+
+### Option A (recommended): isolated test Windows installation
+
+Use a clean Windows 11 test install that does not carry this laptop's daily
+Secure Boot/VBS/HVCI/test-signing state:
+
+1. Spare SSD (internal/second drive) or dedicated test laptop with a TB3 port
+   that can host the dock; or a dual-boot test partition if a spare drive is
+   not available. Keep the daily OS and its EFI/VBS settings untouched.
+2. In the test OS only: disable Secure Boot in UEFI, turn off VBS/HVCI, run
+   `bcdedit /set testsigning on`, reboot once; verify
+   `Confirm-SecureBootUEFI` is `False`, `bcdedit /enum {current}` shows
+   `testsigning Yes`, and `msinfo32` shows VBS/HVCI off.
+3. Windows 11 clean install cannot be activated from this laptop's OEM key in
+   a VM; for a dual-boot/second-disk install use the standard install flow.
+   Thunderbolt PCIe passthrough into Hyper-V is not practical on this hardware;
+   prefer a native second Windows install/lab machine for DMA/Thunderbolt.
+4. Install the upstream WDK requirements (`docs/INSTALL.md`) or copy the
+   packaged test-signed driver + `pascal_gp10x.bin` from this repo's build
+   output, then use `tools/install_driver.ps1` (or `switch_driver.ps1`) as
+   documented for disposable systems.
+
+### Option B (requires explicit user approval): this laptop
+
+Only with the user's explicit go-ahead; do not start it while the user is
+asleep or needs the laptop:
+
+1. Confirm BitLocker recovery key escrow/backup first.
+2. Note originals: Secure Boot ON, VBS/HVCI ON, testsigning off. Record
+   `Confirm-SecureBootUEFI`, `msinfo32` VBS/HVCI lines, `bcdedit /enum {current}`.
+3. Change only from an elevated shell with approval:
+   - UEFI setup: disable Secure Boot.
+   - Disable VBS/HVCI (`HKLM\SYSTEM\CurrentControlSet\Control\DeviceGuard`
+     settings) per `docs/GPU_BRINGUP_GUIDE.md`; reboot.
+   - `bcdedit /set testsigning on`; reboot.
+4. Run the test-signed driver through `tools/install_driver.ps1` or
+   `switch_driver.ps1`; keep stock 582.78 package names/versions so rollback
+   can restore it.
+5. Rollback after testing (same elevated shell):
+   `tools/install_driver.ps1 -Uninstall` (or `switch_driver.ps1` back to stock),
+   verify Device Manager binds 582.78 with no Code 43,
+   `bcdedit /set testsigning off`, re-enable VBS/HVCI and Secure Boot, reboot,
+   verify `Confirm-SecureBootUEFI` is `True` and Device Guard/HVCI are on.
+   Remove any test certificate installed by `tools/test_sign.ps1`.
+
+### Option C: never enable test-signing on this laptop
+
+If neither isolated test hardware nor approval for Option B is available,
+continue only offline validation (unit tests, mocks, real-container tests,
+PC-gate). This is the default while the user has not approved Option B.
+
+## 3. Phased hardware test procedure
+
+Each phase is a separate boot; stop at the first failing receipt, collect the
+klog, and leave the host in the previous verified state.
+
+### Phase 0 — offline precondition (no hardware)
+
+- `$env:Path = "C:\Program Files\LLVM\bin;$env:Path";
+  powershell -NoProfile -ExecutionPolicy Bypass -File tools\validate_all.ps1`
+  must end `ALL 6/6 VALIDATION GATES PASSED`; PE gate reports `passed: true`.
+- Real-container tests with
+  `NV_WIN_PASCAL_FIRMWARE=target\pascal-fw\pascal_gp10x.bin`: `pascal_images`,
+  `wpr_blob::tests::gp107_six_client...`, `pmu_plan`, `pmu_acr`, `pmu_instance`,
+  `gr_plan`/`gp104_gr_boot`, and kernel `pregsp`/`pmu` host tests.
+- Confirm the staged container hash above and that the source driver is
+  `582.78` (latest Pascal Security Update driver).
+
+### Phase 1 — bind + read-only preflight (Code 43 expected)
+
+- Install the test-signed driver on the test OS; verify Device Manager binds
+  `PCI\VEN_10DE&DEV_1C8D&SUBSYS_506717AA` to `nvdriver_wddm` (or equivalent test
+  service name from the installer) and reports Code 43.
+- Remove/disable competing stock binding for the dock GPU only if the test
+  package requires it; keep 582.78 installed in the DriverStore for rollback.
+- Expected klog records:
+  - `PreGspProbe` card/protection lines; `posted` true, `devinit_status` as
+    expected for a POSTed dock GPU.
+  - `PreGspCfg`: `debug_word`, `pmu_hwcfg`, `sec2_hwcfg`, `nvdec_select` read
+    successfully (no `InputsUnreadable`).
+  - `PreGspFw`: `loaded | parsed<<8 = 0x0303`, 43 records, source SHA prefix
+    `0xae938460` (`ae938460...` from the 582.78 `nvlddmkm.sys`).
+  - `PreGspStop` code 1 `HardwareBootNotWired`; StartDevice returns
+    `0x80000002` (`STATUS_NOT_SUPPORTED`) / Code 43.
+- Also verify no `PreGspUpload`/`PreGspPmu`/`PreGspMem` records exist when the
+  Trial values are absent, and that no BAR0 writes happen in Phase 1.
+
+### Phase 2 — read-only diagnostic trial values (one per boot)
+
+Create under the driver's `Parameters` key (exact path per installer); use
+`REG_DWORD 1`. Read the klog after each boot and delete the value.
+
+1. `Trial\PreGspStageF` -> `PreGspMem` tag 1 with
+   `[fb_bytes, reference_local_span, reference_division_own]`. Check `fb_bytes`
+   is 4 GiB (`0x1_0000_0000`) or the board's reported size and BAR1 size is
+   nonzero. Read-only.
+2. `Trial\PreGspStageD` -> `PreGspPmu` tag 2 with
+   `[instance_address, surface_address, image_bytes | 0x5e00<<32]`; expect
+   image bytes `300288`, distinct 4 KiB-aligned instance, surface at
+   `instance + 0x7000`; all allocations released before return.
+3. `Trial\PreGspStageC` alone -> `PreGspStageC` tag 2 with
+   `[primary, shadow, logical_bytes | clients<<32]`; expect WPR `0xe0000`
+   aligned distinct addresses, logical `0xc6000`, 5 clients. Read-only (ACR
+   fuse reads are read-only).
+4. `Trial\PreGspStageC` + `Trial\PreGspStageCUpload` -> `PreGspStageC` tag 2
+   plus `PreGspUpload` tag 1 `[primary, shadow, 0xc6000]`. This writes
+   framebuffer memory through PRAMIN only (no Falcon start, no WPR1/engine
+   register). If the dock misbehaves, power-cycle the dock PSU.
+
+Do not add any other trial value until the matching implementation exists and
+is reviewed.
+
+### Phase 3 — future live stages (not yet ready; do not attempt yet)
+
+Only after each stage's services are implemented and validated offline:
+MC/devinit writes, SEC2 HS runner live services/timer, PMU start, FECS/GPCCS
+and GR, then Stage F publication. Each stage requires a fresh boot with one
+new receipt, a 2 s driver timeout budget, clean unwinding, and dock PSU
+power-cycle on hang. No live hardware writes have been validated yet.
+
+## 4. Data to record per run
+
+- Timestamp, build commit, OS build, Secure Boot/VBS/HVCI/testsigning state,
+  driver package name/version, GPU PCI ID and subsystem.
+- Dock: battery/AC state, TB controller driver version, dock NVM, cable/port,
+  TB PM/ASPM settings (current: PM-off/ASPM-off for 15BF/15D4/15C1; restore
+  originals all three `True`, ASPM DC `2`, AC `0` if needed).
+- Full copies of `nvwin_klog.txt` (and `nvwin_klog_tdr.txt` if present),
+  Device Manager status/Problem code, `pnputil /enum-drivers` relevant lines,
+  WHEA/System event log entries, and whether a dock PSU power-cycle was needed.
+- Outcome table: phase, trial values, klog tags/values, PASS/FAIL, notes.
+
+## 5. Stop conditions and rollback
+
+Stop immediately and roll back if: bugcheck, GPU Code 43 persists after
+removing trial values, dock link does not recover after cable/PSU power-cycle,
+klog shows `PreGspStop` with `FirmwareRole`/`FirmwareFormat`/`InputsUnreadable`
+or an unexpected `PreGspUpload` failure, or any unexpected register/FB write
+occurs. Rollback order: delete trial values -> `install_driver.ps1 -Uninstall`
+or switch back to stock 582.78 -> verify stock binding -> disable testsigning
+-> restore VBS/HVCI and Secure Boot -> reboot -> verify security state. If
+Option B was used, never leave testsigning/Secure Boot disabled on the daily
+OS.
+
+## 6. Decision required before any live test
+
+1. **Recommended:** prepare an isolated test environment (second disk/lab
+   machine) per Option A; nothing changes on the daily laptop.
+2. **Option B:** explicit user approval to disable Secure Boot/VBS/HVCI and
+   enable testsigning on this laptop for a bounded test window, with the
+   rollback above.
+3. **Option C:** stay offline-only; no hardware binding/test-signing yet.

@@ -246,15 +246,56 @@ allocates a zeroed contiguous DMA range (`INSTANCE_BYTES + 4096-aligned SURFACE_
 `pre_gsp::pmu_plan::plan` with the DMA base/limit and default board flags. It checks the
 returned framebuffer ends exactly at the DMA range end, so `plan.inputs.instance_address` /
 `surface_address` / `surface_bytes` refer to live DMA memory; no register or DMA transfer is
-issued. `stage_d_prepare_places_pmu_layout_with_kernel_dma` covers the real container
-(`0x20f000` buffer, 4 KiB-aligned instance, `+0x7000` surface, `+0x20f000` end, boot vector
-`0x5e00`, OS word `0x0249_8436`, image 300,288 B, loader 255/300,032 B, sig v2, all-zero
-buffer, pool balanced). `run_stage_d_entry` is the StartDevice diagnostic hook behind
-`Trial\PreGspStageD`: it loads/parses the container, calls `stage_d_prepare`, logs `PreGspPmu`
-tag 2 `[instance_address, surface_address, image_bytes | boot_vector << 32]` (or tag 3
-`[code, detail, 0]`; tag 0 load status / tag 1 parse error), drops the allocations and
-returns Code 43. The transport call (PMU start/INIT delivery) still needs the live kernel
-`pmu_ls_start::Io`/`pmu_fbq::Io` service adapter.
+issued. `pre_gsp/pmu_instance.rs` builds the GP107 GP100 small-page instance image into the
+first seven pages (`instance` block + root + three directories + two PTE leaf tables; root
+pointer at `0x200`, GP107 `VA_LIMIT = 0x23ff_ffff` at `0x208`, PTE directory entries at
+`0x4208`/`0x4218` for region index `0x20`, 520 4 KiB PTEs for the `0x207a00` surface starting
+at 4 KiB page 5; the remaining `0x208000` bytes of the buffer stay zero). The same builder is
+used by the kernel `PmuIo` adapter below. `stage_d_prepare_places_pmu_layout_with_kernel_dma`
+covers the real container (`0x20f000` buffer, 4 KiB-aligned instance, `+0x7000` surface,
+`+0x20f000` end, boot vector `0x5e00`, OS word `0x0249_8436`, image 300,288 B, loader
+255/300,032 B, sig v2, instance table bytes checked against `pmu_instance::build_gp107`,
+surface zeroed, pool balanced). `run_stage_d_entry(identity, bar0)` is the StartDevice
+diagnostic hook behind `Trial\PreGspStageD`: it loads/parses the container, calls
+`stage_d_prepare`, logs `PreGspPmu` tag 2 `[instance_address, surface_address, image_bytes |
+boot_vector << 32]` (or tag 3 `[code, detail, 0]`; tag 0 load status / tag 1 parse error),
+then reads `0x627108` (read-only), checks it is readable (not all-ones or `0xbadf..`), requires
+GP107 die id `0x137`, allocates two `0x40000`-aligned DMA regions (`0x100000`/`0xc0000`
+depending on NVDEC select) and composes the six-client GP107 PMU ACR shadow via
+`pre_gsp::pmu_acr::compose`, logging `PreGspPmuAcr` tag 2 `[primary, shadow, total_bytes |
+clients << 32]` or tag 3 `[code, detail, 0]`. Allocations drop before return; still Code 43,
+no writes.
+
+**PMU ACR input adapter (`pre_gsp/pmu_acr.rs`, `[V]`):** `REG_DPU_HWCFG_627108 = 0x627108`,
+`GP107_CHIP_ID = 0x137`, `FULL_REGION_BYTES = 0x100000`, `COMPUTE_REGION_BYTES = 0xc0000`,
+`REGION_ALIGNMENT = 0x40000`; `inputs()` turns `PreGspConfig` + `dpu_hwcfg` into
+`wpr_blob::Inputs` (NVDEC select bit -> `Some(1)`/`None`), `check_region(shadow, protected,
+size)` reproduces the GP107 ACR descriptor constraints (size != 0, shadow/protected/size
+`0x40000`-aligned, `protected = shadow + size`, `(protected + size) >> 8 <= u32::MAX`), and
+`compose()` checks the composed request is exactly the expected GP107 region
+(`0x100000`/`0x40000`/attrs `[12,12]`, six clients; `0xc0000`, four clients without NVDEC).
+The real-container test covers both modes plus misaligned/short-buffer refusals.
+
+**Kernel PMU transport adapter (`kernel-wddm/src/pmu.rs`, `[V]`):** `PmuIo<'a, 't, R:
+RegisterIo>` owns a `pramin::Window` and references the seven-page instance image; it
+implements `pmu_ls_start::Io`, `pmu_fbq::Io`, `RegisterIo` and `gr_level::FuseDiagnostics`
+following the Linux GP107 `PmuIo`: `instance_block_init` writes page 0 to
+`instance`, `address_space_map(Surface)` writes page 1 (root) to `instance + 0x1000` and
+returns `SURFACE_VA = 0x4000000`, `surface_store_address` writes pages 2..7 to
+`instance + 0x2000`, flushes (fence, PRAMIN read at `instance + 0x200`, write `BUS_FLUSH
+0x70000 = 1`, poll `& 3 == 0`), invalidates the GP100 PDB (`0x100c80` wait `0x00ff0000`,
+`0x100cb8`/`0x100cec` = low/high 32 bits of `(instance + 0x1000) >> 8`, `0x100cbc =
+0x80000001`, wait `0x100c80 & 0x8000`), stores the surface address at
+`surface + 0x10600` and flushes again; `surface_read`/`surface_write` enforce 4-byte
+alignment and `SURFACE_BYTES` bounds; deadlines use `KeQueryPerformanceCounter` with the
+2 s budget; gating features `0x13`/second return 0 at `PMU_ENGINE` and record only when
+enabled; clock/fuse providers call `pmu_level::clock_domain_13_khz`/`fuse_slot_150`;
+`interrupt_pass` samples `IRQSTAT` message/halt/external-error bits. Host tests
+(`tests/miniport/pmu.rs`) use a simulated PRAMIN register bus and verify page-write ordering
+(page 0, then page 1, then pages 2..7), flush/PDB register writes, surface round-trip and
+bounds, feature/page-size policies, interrupt status, deadlines, placement validation and
+error mapping. The adapter is not yet wired into StartDevice: live PMU transport must wait
+until Stage C receipts prove the SEC2/ACR path owns the Falcon.
 
 ### Stage D - PMU LS start
 1. Build the PMU LS image from `PmuLsLayout/Image/Sig` in the WPR region.
@@ -321,14 +362,27 @@ caller-supplied `reserved_bytes`, and `windows_local_upper_bound = fb_bytes - re
 (rejected below a 256 MiB local budget), plus reference values from the GSP-era
 `segments::division`/`local_span`/`aperture_bytes` helpers so the pre-GSP division can be
 compared against them once REA pins it down. `pregsp::stage_f_plan(bar0, bar1_bytes,
-reserved_bytes)` reads the probe through `MappedBar0`; `stage_f_report(bar0, bar1_bytes)` logs
+reserved_bytes)` reads the probe through `MappedBar0`; `stage_f_report(bar0, bar1_bytes, host)` logs
 `PreGspMem` `[1, fb_bytes, reference_local_span, reference_division_own]` or
 `[0, code, detail, 0]` (`ERR_WDDM = 11`; detail 1 `VramUnknown`, 2 `Bar1Missing`, 3
-`VramTooSmall`). StartDevice calls it only when `Trial\PreGspStageF` is present; the path
-only reads registers and writes a klog record — no adapter, segment, VidMm allocation or
-DXGK callback result changes, and StartDevice still returns Code 43. Host tests cover the
-4 GiB plan (`local_span`/`division` reference fields), unreadable VRAM and missing BAR1.
-Remaining Stage F work (design): replace the GSP-derived `ctx.fb_bytes` /
+`VramTooSmall`), then derives `SegmentPlan` via `stage_f_segments(bar0, bar1_bytes, host)`
+and logs `PreGspSeg` `[1, local_bytes, aperture_bytes, local_flags | aperture_flags << 32 |
+host_present << 63]` (or `[0, code, detail, 0]`). `wddm_plan::SegmentFormat` /
+`SegmentPlan::write_segment` reproduce the type 2 (`0x38`), type 5 (`0x48`) and type 11
+(`0x58`) descriptor layouts with the provisional Pascal budgets: local segment =
+`windows_local_upper_bound & !0xffff` (4 GiB board with the 256 MiB GP107 reserve ->
+3840 MiB), coherent aperture = existing default 8 GiB, flags `0x0010_0091` aperture /
+`0x0008_0800` local (+`0x2000` host aperture only in the modern descriptor; legacy types 2/5
+never export the host aperture). `dxgk::write_pre_gsp_segments(seg, q_type, ptr, stride,
+count)` publishes the same descriptors for types 2/5/11 from a `SegmentPlan` without the
+R620 `coherent_aperture_bytes` check or an RM session (null/short/bad-type arguments return
+`INVALID_PARAMETER`); it is available to the future Pascal `query_segments` branch and is
+covered by host tests. StartDevice calls the hook only when `Trial\PreGspStageF` is present
+and passes `ctx.bar1.host_aperture()`; the path only reads registers and writes klog records
+— no adapter, segment, VidMm allocation or DXGK callback result changes, and StartDevice
+still returns Code 43. Host tests cover the 4 GiB plan (`local_span`/`division` reference
+fields), segment budgets/descriptors in all three formats, the dxgk writer, unreadable VRAM
+and missing BAR1. Remaining Stage F work (design): replace the GSP-derived `ctx.fb_bytes` /
 `rm_server.system_memory_bytes` / `coherent_aperture_bytes` assumption in `dxgk.rs`
 (`query_segments` and UMDRIVERPRIVATE wide-memory fields require `GspAbiVersion::R620`,
 which Pascal does not have), publish a Pascal adapter-info/VRAM/segment set from this plan,
@@ -354,9 +408,13 @@ Falcon/fuse inputs (`debug_word`, `pmu_hwcfg`, `sec2_hwcfg`, `nvdec_select`); `P
 `Trial\PreGspStage*` value is present): `PreGspStageC` (Stage C preparation result/code),
 `PreGspUpload` (gated PRAMIN upload result `[1, primary, shadow, total]` or
 `[0, code, detail, 0]`), `PreGspPmu` (Stage D plan `[2, instance, surface, image_bytes |
-boot_vector<<32]` or failure tags), and `PreGspMem` (Stage F memory plan `[1, fb_bytes,
-reference_local_span, reference_division_own]` or `[0, code, detail, 0]`). None of these
-changes the Code 43 result. No record is emitted for a start path that succeeded,
+boot_vector<<32]` or failure tags), `PreGspPmuAcr` (Stage D GP107 six-client shadow `[2,
+primary, shadow, total_bytes | clients<<32]` or failure tags), `PreGspMem` (Stage F memory
+plan `[1, fb_bytes, reference_local_span, reference_division_own]` or `[0, code, detail,
+0]`), and `PreGspSeg` (Stage F provisional segment preview `[1, local_bytes,
+aperture_bytes, flags]` or `[0, code, detail, 0]`). None of these changes the Code 43
+result. The first-hardware-test procedure, safety envelope and rollback runbook are in
+`gtx1050-hardware-test-plan-2026-12-29.md`. No record is emitted for a start path that succeeded,
 because none exists yet. Each future hardware stage adds its own `PreGspStage`/stop pair and
 klog receipt before the next stage is attempted; every stage refuses if its precondition or
 completion token is missing.

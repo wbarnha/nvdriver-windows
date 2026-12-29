@@ -13,6 +13,8 @@ pub mod gr_plan;
 pub mod mc;
 pub mod pascal_images;
 pub mod pmu;
+pub mod pmu_acr;
+pub mod pmu_instance;
 pub mod pmu_plan;
 pub mod start;
 pub mod state_probe;

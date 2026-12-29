@@ -32,10 +32,13 @@ use nv_win_core::gpu::gp106_upload;
 use nv_win_core::gpu::lsf_entry::AllocationRequest;
 use nv_win_core::gpu::nvdec_hs_run as hs;
 use nv_win_core::gpu::pre_gsp::pascal_images;
+use nv_win_core::gpu::pre_gsp::pmu_acr;
+use nv_win_core::gpu::pre_gsp::pmu_instance;
 use nv_win_core::gpu::pre_gsp::pmu_plan::{self, BoardFlags};
 use nv_win_core::gpu::pre_gsp::start::PreGspConfig;
 use nv_win_core::gpu::pre_gsp::state_probe::PreGspStateProbe;
 use nv_win_core::gpu::pre_gsp::wddm_plan;
+use nv_win_core::gpu::registers::RegisterIo;
 use nv_win_core::gpu::wpr_blob::{self, Composed, Firmware as WprFirmware, Inputs as WprInputs};
 use nv_win_core::gpu::ProbedIdentity;
 use nv_win_core::mmu::gp106_sec2::{Mapping, STORAGE_BYTES};
@@ -218,17 +221,20 @@ pub(crate) struct StageCPrepared {
     pub hs_image: AlignedDma,
 }
 
-/// Host-prepared Stage D PMU layout and inputs. The instance block and surface
-/// live in the zeroed contiguous DMA buffer; no register is touched.
+/// Host-prepared Stage D PMU layout, input tables and surface. The first seven
+/// 4 KiB pages of `buffer` hold the GP100-layout instance image (instance
+/// block, root, three directories and two PTE leaves); the remaining pages are
+/// the zeroed surface. No register is touched.
 #[allow(dead_code)]
 pub(crate) struct StageDPrepared {
     pub plan: pmu_plan::PmuPlan,
     pub buffer: AlignedDma,
 }
 
-/// Allocates the PMU framebuffer/instance DMA range and decodes the real PMU
-/// LS layout/image/signature into `pmu_ls_start::Inputs` with the default
-/// offline board flags. No register write or DMA transfer is issued.
+/// Allocates the PMU framebuffer/instance DMA range, decodes the real PMU LS
+/// layout/image/signature into `pmu_ls_start::Inputs` with the default offline
+/// board flags, and builds the GP107 instance page-table image in the first
+/// seven pages of the buffer. No register write or DMA transfer is issued.
 #[inline(never)]
 pub(crate) fn stage_d_prepare(
     pack: &Pack<'_>,
@@ -250,7 +256,7 @@ pub(crate) fn stage_d_prepare(
     let total = gp104_pmu_init::INSTANCE_BYTES
         .checked_add(surface)
         .ok_or(StageCError::new(ERR_PMU, 6))?;
-    let buffer = unsafe { AlignedDma::alloc(total as usize, 4096, FB_MAX_PHYS) }
+    let mut buffer = unsafe { AlignedDma::alloc(total as usize, 4096, FB_MAX_PHYS) }
         .ok_or(StageCError::new(ERR_ALLOC, 12))?;
     let start = buffer.phys_addr();
     let limit = start
@@ -268,20 +274,116 @@ pub(crate) fn stage_d_prepare(
     if plan.framebuffer.end != limit {
         return Err(StageCError::new(ERR_PMU, 7));
     }
+    let table_bytes = gp104_pmu_init::INSTANCE_BYTES as usize;
+    pmu_instance::build_gp107(&plan.framebuffer, &mut buffer.as_mut_slice()[..table_bytes])
+        .map_err(|_| StageCError::new(ERR_PMU, 8))?;
     Ok(StageDPrepared { plan, buffer })
 }
 
+/// Host-prepared GP107 six-client PMU ACR shadow: two `0x40000`-aligned DMA
+/// regions (primary composed, shadow reserved for the upload copy).
+#[allow(dead_code)]
+pub(crate) struct StageDPmuAcr {
+    pub primary: AlignedDma,
+    pub shadow: AlignedDma,
+    pub request: AllocationRequest,
+    pub total_bytes: u32,
+    pub clients: usize,
+    pub dpu_hwcfg: u32,
+}
+
+fn pmu_acr_error(error: pmu_acr::Error) -> StageCError {
+    match error {
+        pmu_acr::Error::Wpr(error) => StageCError::new(ERR_WPR, wpr_error_detail(error)),
+        pmu_acr::Error::Region => StageCError::new(ERR_WPR, 18),
+        pmu_acr::Error::Size => StageCError::new(ERR_WPR, 19),
+    }
+}
+
+/// Reads the DPU configuration word (`0x627108`, read-only), checks the GP107
+/// ACR shadow/protected-region constraints and composes the six-client PMU ACR
+/// shadow into `0x40000`-aligned DMA primary/shadow regions. No register write
+/// or upload is issued.
+#[inline(never)]
+pub(crate) fn stage_d_pmu_acr_prepare(
+    bar0: &mut MappedBar0,
+    pack: &Pack<'_>,
+    chip_id: u32,
+    config: &PreGspConfig,
+) -> Result<StageDPmuAcr, StageCError> {
+    if let Some(register) = config.first_unreadable() {
+        return Err(StageCError::new(ERR_CONFIG, register));
+    }
+    if chip_id != pmu_acr::GP107_CHIP_ID {
+        return Err(StageCError::new(ERR_CONFIG, chip_id));
+    }
+    pack.validate_for_chip(chip_id)
+        .map_err(|role| StageCError::new(ERR_ROLE, role.code()))?;
+    let dpu_hwcfg = bar0
+        .read32(pmu_acr::REG_DPU_HWCFG_627108)
+        .map_err(|_| StageCError::new(ERR_CONFIG, pmu_acr::REG_DPU_HWCFG_627108))?;
+    if !pmu_acr::is_readable_dpu_hwcfg(dpu_hwcfg) {
+        return Err(StageCError::new(ERR_CONFIG, pmu_acr::REG_DPU_HWCFG_627108));
+    }
+    let mut inputs = pmu_acr::inputs(config, dpu_hwcfg, 0);
+    let region_bytes = pmu_acr::expected_region_bytes(&inputs);
+    let mut workspace_alloc =
+        unsafe { DmaAllocation::alloc_coherent(size_of::<Workspace>(), DEFAULT_DMA_MAX_PHYS) }
+            .ok_or(StageCError::new(ERR_ALLOC, 20))?;
+    let workspace: &mut Workspace =
+        unsafe { &mut *workspace_alloc.as_mut_ptr().cast::<Workspace>() };
+    let scratch_bytes = pmu_acr::scratch_bytes(pack, &inputs).map_err(pmu_acr_error)?;
+    let mut scratch = unsafe { AlignedDma::alloc(scratch_bytes, 4, DEFAULT_DMA_MAX_PHYS) }
+        .ok_or(StageCError::new(ERR_ALLOC, 21))?;
+    let mut primary = unsafe {
+        AlignedDma::alloc(
+            region_bytes as usize,
+            pmu_acr::REGION_ALIGNMENT as usize,
+            FB_MAX_PHYS,
+        )
+    }
+    .ok_or(StageCError::new(ERR_ALLOC, 22))?;
+    let shadow = unsafe {
+        AlignedDma::alloc(
+            region_bytes as usize,
+            pmu_acr::REGION_ALIGNMENT as usize,
+            FB_MAX_PHYS,
+        )
+    }
+    .ok_or(StageCError::new(ERR_ALLOC, 23))?;
+    inputs.region_base = primary.phys_addr();
+    let mut composed = Composed::EMPTY;
+    pmu_acr::compose(
+        pack,
+        &inputs,
+        workspace,
+        scratch.as_mut_slice(),
+        primary.as_mut_slice(),
+        &mut composed,
+    )
+    .map_err(pmu_acr_error)?;
+    Ok(StageDPmuAcr {
+        primary,
+        shadow,
+        request: composed.request,
+        total_bytes: composed.total_bytes,
+        clients: composed.count,
+        dpu_hwcfg,
+    })
+}
+
 /// Gated `Trial\PreGspStageD` hook: loads the staged container, decodes the PMU
-/// LS layout and allocates the DMA-backed instance/surface range. Logs
-/// `PreGspPmu`: tag 2 with `[instance_address, surface_address,
-/// image_bytes | boot_vector << 32]` on success, tag 3 with `[code, detail, 0]`
-/// on preparation failure (tag 0 load status / tag 1 parse error). No register
-/// write, DMA transfer or PMU start occurs; StartDevice stays Code 43.
+/// LS layout and allocates the DMA-backed instance/surface range, then reads
+/// `0x627108` and stages the six-client PMU ACR shadow. Logs `PreGspPmu`
+/// (`[instance, surface, image_bytes | boot_vector<<32]`) and `PreGspPmuAcr`
+/// (`[primary, shadow, total_bytes | clients<<32]`), or failure tags (0 load,
+/// 1 parse, 3 preparation `[code, detail, 0]`). No register write, DMA transfer
+/// or PMU start occurs; StartDevice stays Code 43.
 ///
 /// # Safety
 /// Must be called at `PASSIVE_LEVEL` from StartDevice.
 #[inline(never)]
-pub(crate) unsafe fn run_stage_d_entry(identity: &ProbedIdentity) {
+pub(crate) unsafe fn run_stage_d_entry(identity: &ProbedIdentity, bar0: &mut MappedBar0) {
     let firmware = match unsafe { crate::firmware::load_driver_store_pascal_fw() } {
         Ok(firmware) => firmware,
         Err(status) => {
@@ -296,6 +398,7 @@ pub(crate) unsafe fn run_stage_d_entry(identity: &ProbedIdentity) {
             return;
         }
     };
+    let config = PreGspConfig::read(&*bar0);
     match stage_d_prepare(&pack, identity.boot_id.chip_id) {
         Ok(prepared) => {
             let bytes_and_boot = u64::from(prepared.plan.image_bytes)
@@ -311,6 +414,27 @@ pub(crate) unsafe fn run_stage_d_entry(identity: &ProbedIdentity) {
         }
         Err(error) => klog::record(
             b"PreGspPmu",
+            3,
+            u64::from(error.code),
+            u64::from(error.detail),
+            0,
+        ),
+    }
+    match stage_d_pmu_acr_prepare(bar0, &pack, identity.boot_id.chip_id, &config) {
+        Ok(prepared) => {
+            let total_and_clients =
+                u64::from(prepared.total_bytes) | ((prepared.clients as u64) << 32);
+            klog::record(
+                b"PreGspPmuAcr",
+                2,
+                prepared.primary.phys_addr(),
+                prepared.shadow.phys_addr(),
+                total_and_clients,
+            );
+            drop(prepared);
+        }
+        Err(error) => klog::record(
+            b"PreGspPmuAcr",
             3,
             u64::from(error.code),
             u64::from(error.detail),
@@ -631,10 +755,27 @@ pub(crate) fn stage_f_plan(
     })
 }
 
-/// Gated `Trial\PreGspStageF` log hook: records the VRAM, reference local span
-/// and reference driver-own division the WDDM publication path would use.
+/// Provisional Pascal segment budgets derived from the read-only memory plan.
+/// No adapter state is published.
 #[inline(never)]
-pub(crate) fn stage_f_report(bar0: &MappedBar0, bar1_bytes: u64) {
+pub(crate) fn stage_f_segments(
+    bar0: &MappedBar0,
+    bar1_bytes: u64,
+    host: Option<nv_win_core::segments::HostAperture>,
+) -> Result<wddm_plan::SegmentPlan, StageCError> {
+    let memory = stage_f_plan(bar0, bar1_bytes, 0)?;
+    Ok(memory.segments(host))
+}
+
+/// Gated `Trial\PreGspStageF` log hook: records the VRAM, reference local span
+/// and reference driver-own division the WDDM publication path would use, plus
+/// the provisional Pascal segment budgets (`PreGspSeg`).
+#[inline(never)]
+pub(crate) fn stage_f_report(
+    bar0: &MappedBar0,
+    bar1_bytes: u64,
+    host: Option<nv_win_core::segments::HostAperture>,
+) {
     match stage_f_plan(bar0, bar1_bytes, 0) {
         Ok(plan) => klog::record(
             b"PreGspMem",
@@ -645,6 +786,21 @@ pub(crate) fn stage_f_report(bar0: &MappedBar0, bar1_bytes: u64) {
         ),
         Err(error) => klog::record(
             b"PreGspMem",
+            0,
+            u64::from(error.code),
+            u64::from(error.detail),
+            0,
+        ),
+    }
+    match stage_f_segments(bar0, bar1_bytes, host) {
+        Ok(seg) => {
+            let flags = u64::from(seg.local_flags)
+                | (u64::from(seg.aperture_flags) << 32)
+                | (u64::from(seg.host_aperture.is_some()) << 63);
+            klog::record(b"PreGspSeg", 1, seg.local_bytes, seg.aperture_bytes, flags);
+        }
+        Err(error) => klog::record(
+            b"PreGspSeg",
             0,
             u64::from(error.code),
             u64::from(error.detail),

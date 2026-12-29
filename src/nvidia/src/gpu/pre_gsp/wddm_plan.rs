@@ -13,9 +13,139 @@
 
 use super::state_probe::PreGspStateProbe;
 use crate::segments;
+use nv_win_abi::NvStatus;
 
 /// Minimum remaining local-segment budget accepted by the scaffold check.
 pub const MIN_WINDOWS_LOCAL_BYTES: u64 = 256 << 20;
+
+/// Segment flags of the legacy/modern discrete descriptor (coherent aperture,
+/// cache coherent, preserved during standby, non-local budget group).
+pub const SEGMENT_APERTURE_FLAGS: u32 = 0x0010_0091;
+/// Local video-memory segment flags (local budget group, 64 KiB pages).
+pub const SEGMENT_LOCAL_FLAGS: u32 = 0x0008_0800;
+/// Added to the local segment when a BAR1 CPU host aperture exists.
+pub const SEGMENT_HOST_APERTURE_FLAG: u32 = 0x0000_2000;
+
+/// Query-adapter-info segment descriptor layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SegmentFormat {
+    /// Type 2: 0x38-byte legacy descriptor (WDDM 1.x).
+    LegacyV2,
+    /// Type 5: 0x48-byte legacy descriptor (WDDM 2.x, no host aperture).
+    LegacyV3,
+    /// Type 11: 0x58-byte descriptor with the CPU host aperture fields.
+    Modern,
+}
+
+impl SegmentFormat {
+    pub const fn stride(self) -> usize {
+        match self {
+            Self::LegacyV2 => 0x38,
+            Self::LegacyV3 => 0x48,
+            Self::Modern => 0x58,
+        }
+    }
+
+    pub const fn header_size(self) -> usize {
+        match self {
+            Self::Modern => 0x28,
+            _ => 0x20,
+        }
+    }
+}
+
+/// Provisional Pascal segment budgets for the future publication path.
+///
+/// The local size is the reserved-aware upper bound aligned down to 64 KiB;
+/// the coherent aperture uses the existing default (8 GiB) until the stock
+/// Pascal value is measured. Flags follow the 621 discrete descriptor layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SegmentPlan {
+    pub aperture_bytes: u64,
+    pub aperture_flags: u32,
+    pub local_bytes: u64,
+    pub local_flags: u32,
+    pub host_aperture: Option<segments::HostAperture>,
+}
+
+impl SegmentPlan {
+    /// Writes one zero-based segment descriptor in the requested format,
+    /// preserving reserved/stride fields as the 621 writers do. Legacy
+    /// formats never export the CPU host aperture.
+    pub fn write_segment(
+        &self,
+        index: u32,
+        format: SegmentFormat,
+        out: &mut [u8],
+    ) -> Result<(), NvStatus> {
+        if index >= segments::COUNT || out.len() < format.stride() {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        let (flags, size, limit, cpu, pages) = match index + 1 {
+            segments::APERTURE => (
+                self.aperture_flags,
+                self.aperture_bytes,
+                self.aperture_bytes,
+                0,
+                None,
+            ),
+            segments::LOCAL => {
+                let host = match format {
+                    SegmentFormat::Modern => self.host_aperture,
+                    _ => None,
+                };
+                (
+                    if host.is_some() {
+                        self.local_flags | SEGMENT_HOST_APERTURE_FLAG
+                    } else {
+                        self.local_flags & !SEGMENT_HOST_APERTURE_FLAG
+                    },
+                    self.local_bytes,
+                    0,
+                    host.map_or(0, |h| h.physical),
+                    host.map(|h| h.pages),
+                )
+            }
+            _ => return Err(NvStatus::INVALID_ARGUMENT),
+        };
+        match format {
+            SegmentFormat::LegacyV2 | SegmentFormat::LegacyV3 => {
+                let version3 = format == SegmentFormat::LegacyV3;
+                let (base, flag_offset, mask) = if version3 {
+                    (8, 0, 0x7ff)
+                } else {
+                    (0, 0x30, 0x3ff)
+                };
+                out[base..base + 8].fill(0);
+                out[base + 8..base + 16].copy_from_slice(&cpu.to_le_bytes());
+                out[base + 16..base + 24].copy_from_slice(&size.to_le_bytes());
+                out[base + 24..base + 28].fill(0);
+                out[base + 40..base + 48].copy_from_slice(&limit.to_le_bytes());
+                if version3 {
+                    out[0x38..0x40].fill(0);
+                }
+                let saved =
+                    u32::from_le_bytes(out[flag_offset..flag_offset + 4].try_into().unwrap());
+                out[flag_offset..flag_offset + 4]
+                    .copy_from_slice(&((saved & !mask) | (flags & mask)).to_le_bytes());
+            }
+            SegmentFormat::Modern => {
+                let saved = u32::from_le_bytes(out[0..4].try_into().unwrap());
+                out[..4].copy_from_slice(&((saved & !0x001f_3fff) | flags).to_le_bytes());
+                out[8..16].fill(0);
+                out[0x10..0x18].copy_from_slice(&size.to_le_bytes());
+                out[0x18..0x20].copy_from_slice(&limit.to_le_bytes());
+                out[0x20..0x28].fill(0);
+                out[0x28..0x30].copy_from_slice(&cpu.to_le_bytes());
+                if let Some(pages) = pages {
+                    out[0x30..0x34].copy_from_slice(&pages.to_le_bytes());
+                }
+                out[0x38..0x3c].fill(0);
+            }
+        }
+        Ok(())
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -43,6 +173,20 @@ pub struct WddmMemoryPlan {
     pub reference_division_end: u64,
     /// Default coherent aperture when no measured size exists.
     pub default_system_aperture: u64,
+}
+
+impl WddmMemoryPlan {
+    /// Derives the provisional Pascal segment budgets from this memory plan.
+    pub const fn segments(&self, host_aperture: Option<segments::HostAperture>) -> SegmentPlan {
+        let local_bytes = self.windows_local_upper_bound & !0xffff;
+        SegmentPlan {
+            aperture_bytes: self.default_system_aperture,
+            aperture_flags: SEGMENT_APERTURE_FLAGS,
+            local_bytes,
+            local_flags: SEGMENT_LOCAL_FLAGS,
+            host_aperture,
+        }
+    }
 }
 
 /// Builds the WDDM memory accounting from a read-only probe and BAR1 size.
@@ -114,6 +258,89 @@ mod tests {
         assert_eq!(plan.default_system_aperture, segments::aperture_bytes(None));
         // A full-bar1 board keeps all of VRAM below the driver's part as span.
         assert_eq!(plan.windows_local_upper_bound, (4 << 30) - reserved);
+    }
+
+    #[test]
+    fn gp107m_segments_preview_uses_pascal_budgets_and_host_aperture() {
+        let p = probe(0x2b);
+        // 4 GiB board with the 256 MiB GP107 reserve: Windows sees 3840 MiB.
+        let memory = plan(&p, 256 << 20, 256 << 20).unwrap();
+        let host = Some(segments::HostAperture {
+            physical: 0x2000_0000,
+            pages: 0x0200,
+        });
+        let seg = memory.segments(host);
+        assert_eq!(seg.local_bytes, 3840 << 20);
+        assert_eq!(seg.aperture_bytes, 8 << 30);
+        assert_eq!(seg.aperture_flags, SEGMENT_APERTURE_FLAGS);
+        assert_eq!(seg.host_aperture, host);
+        assert_eq!(memory.segments(None).host_aperture, None);
+
+        // Modern descriptor: aperture carries no host aperture; local does.
+        let mut aperture = [0u8; 0x58];
+        seg.write_segment(0, SegmentFormat::Modern, &mut aperture)
+            .unwrap();
+        let flags = u32::from_le_bytes(aperture[0..4].try_into().unwrap());
+        assert_eq!(flags & 0x001f_3fff, 0x0010_0091);
+        assert_eq!(
+            u64::from_le_bytes(aperture[0x10..0x18].try_into().unwrap()),
+            8 << 30
+        );
+        assert_eq!(aperture[0x30..0x34], [0; 4]);
+        let mut local = [0u8; 0x58];
+        seg.write_segment(1, SegmentFormat::Modern, &mut local)
+            .unwrap();
+        let flags = u32::from_le_bytes(local[0..4].try_into().unwrap());
+        assert_eq!(flags & 0x001f_3fff, 0x0008_2800);
+        assert_eq!(
+            u64::from_le_bytes(local[0x10..0x18].try_into().unwrap()),
+            3840 << 20
+        );
+        assert_eq!(
+            u64::from_le_bytes(local[0x28..0x30].try_into().unwrap()),
+            0x2000_0000
+        );
+        assert_eq!(
+            u32::from_le_bytes(local[0x30..0x34].try_into().unwrap()),
+            0x0200
+        );
+
+        // Type 2 and type 5 legacy descriptors never export the host aperture.
+        for (format, stride, flag_offset, base) in [
+            (SegmentFormat::LegacyV2, 0x38, 0x30, 0),
+            (SegmentFormat::LegacyV3, 0x48, 0, 8),
+        ] {
+            let mut out = [0x5au8; 0x48];
+            seg.write_segment(1, format, &mut out[..stride]).unwrap();
+            let flags = u32::from_le_bytes(out[flag_offset..flag_offset + 4].try_into().unwrap());
+            assert_eq!(flags & 0x2000, 0, "legacy must not set host aperture");
+            assert_eq!(
+                u64::from_le_bytes(out[base + 16..base + 24].try_into().unwrap()),
+                3840 << 20
+            );
+            assert_eq!(
+                u64::from_le_bytes(out[base + 8..base + 16].try_into().unwrap()),
+                0
+            );
+        }
+        // Index and buffer-size validation.
+        let mut short = [0u8; 0x37];
+        assert_eq!(
+            seg.write_segment(0, SegmentFormat::LegacyV2, &mut short),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        let mut out = [0u8; 0x58];
+        assert_eq!(
+            seg.write_segment(2, SegmentFormat::Modern, &mut out),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        assert_eq!(memory.segments(None).local_bytes, 3840 << 20);
+        // Non-64 KiB-aligned upper bounds round down.
+        let odd = plan(&p, 256 << 20, 4096 + 123).unwrap();
+        assert_eq!(
+            odd.segments(None).local_bytes,
+            ((4u64 << 30) - 4219) & !0xffff
+        );
     }
 
     #[test]
