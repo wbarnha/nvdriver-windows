@@ -25,9 +25,14 @@ returns `STATUS_NOT_SUPPORTED` (Code 43). Everything below M0 is planned work.
   shared mock framebuffer; TB link-drop investigation plan added.
 - `38dcbed` — real-container ACR loader/descriptor driven through `gp106_sec2_run::run`
   with the mock Bus (success, re-submit refusal, map-failure recovery).
-- kernel Stage C adapters (`kernel-wddm/src/pregsp.rs`, landed in the follow-up commit):
-  `MappedBar0: RegisterIo`, `AlignedDma`, read-only DMA-backed `stage_c_prepare` behind
-  `Trial\PreGspStageC` logging `PreGspStageC`; still Code 43, no register writes/uploads.
+- `02d2236` — kernel Stage C adapters: `MappedBar0: RegisterIo`, `AlignedDma`, read-only
+  DMA-backed `stage_c_prepare` behind `Trial\PreGspStageC` logging `PreGspStageC`; still
+  Code 43, no register writes/uploads.
+- Stage D PMU offline glue (follow-up commit): `pre_gsp::pmu_plan` decodes/validates the
+  real container PMU LS layout/image/signature, places the instance/surface framebuffer
+  and builds `pmu_ls_start::Inputs`; env-gated test drives `gp104_pmu_init::start` with a
+  combined scripted model and receives INIT (image 300,288 B, framebuffer
+  `0x100000000`/`0x100007000`/`0x10020f000`).
 - Ported but not wired to StartDevice: `gp106_acr`, `gp106_wpr`, `wpr_blob`,
   `gp106_sec2_boot/control/run`, `gp106_upload`, `acr_load`, `gp104_pmu_init`,
   `gp104_sec2`, `gp106_gr_init`, `gr_fecs_start`, `gr_golden`, etc. (offline/unit-tested).

@@ -112,6 +112,16 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
   bounds/round-trip, `align_within`, `AlignedDma` alignment/pool balance, and full
   real-container preparation (WPR `0xe0000`, 5 clients `0xc6000`, ACR 17,152 B, loader
   512 B/entry `0xfd`, descriptor `0x20==1`, disjoint spans, pool balanced).
+- Stage D PMU offline glue (`pre_gsp/pmu_plan.rs` + `pmu_ls_start_tests`): `plan` decodes
+  `PmuLsLayout`, validates `PmuLsImage`/`PmuLsSig` (Falcon 0), bounds-checks the loader,
+  places the PMU instance/surface with `gp104_pmu_init::Framebuffer::place` and builds
+  `pmu_ls_start::Inputs` (GP107 boot vector `0x5e00`, OS word `0x0249_8436`). Env-gated
+  test drives the real container plan through `gp104_pmu_init::start` with a combined
+  scripted `pmu_ls_start::Io + pmu_fbq::Io` model: INIT delivered, receipt frequency
+  540,000,000 Hz / surface VA `0x400_0000` / params `(1<<29)|surface_bytes`; rejected INIT
+  returns `INVALID_STATE`, marks transport failed/not ready. Real container: PMU image
+  300,288 B, bootloader 255 B, app 300,032 B, sig version 2, framebuffer
+  `0x100000000`/`0x100007000`/`0x10020f000`.
 - Gap: DPU is not in `wpr_blob` (Linux GP107 loads it as a PMU ACR auxiliary client via
   `gp107_wpr::compose_pmu_clients`; needs its own REA-informed port); kernel DMA/IOMMU +
   BAR2/PRAMIN services and WPR bounds reads remain too.
@@ -153,6 +163,14 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
   tests incl. 4 new `pregsp::tests` + Python gate tests, release `.sys` 689,152 bytes, PE
   gate `passed: true`, largest stack 952 B, 0 SIMD); `pregsp::tests::stage_c_prepare_composes_with_kernel_adapters_and_host_mocks`
   passed with `NV_WIN_PASCAL_FIRMWARE=target\pascal-fw\pascal_gp10x.bin`.
+- Validation after Stage D PMU offline glue (`[V]`, `target\validate-after-stage-d-pmu.log`):
+  `tools\validate_all.ps1` with LLVM on `PATH` **ALL 6/6 GATES PASSED** (fmt, clippy
+  `-D warnings`, workspace + miniport 447 tests + Python gate tests, release `.sys`
+  689,152 bytes, PE gate `passed: true`, largest stack 952 B, 0 SIMD);
+  `pmu_plan` tests + `pmu_ls_start_tests::staged_container_pmu_plan_starts_and_delivers_init_with_mocks`
+  passed with `NV_WIN_PASCAL_FIRMWARE=target\pascal-fw\pascal_gp10x.bin` (PMU image
+  300,288 B, bootloader 255 B, app 300,032 B, signature version 2, framebuffer
+  `0x100000000`/`0x100007000`/`0x10020f000`).
 
 ## Work plan
 

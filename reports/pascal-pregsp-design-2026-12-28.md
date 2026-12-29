@@ -208,6 +208,24 @@ descriptor `0x20 == 1`, six page addresses, no overlapping spans, heap/pool retu
 3. Wait for the PMU ACK/INIT reply and parse HPQ/LPQ/MSGQ (the toy `pre_gsp/pmu.rs` models the
    39-byte `0x0f` INIT frame only as a fixture). Any missing ACK stops closed.
 
+**Stage D offline glue landed (`pre_gsp/pmu_plan.rs`, `[V]`):** `plan` extracts
+`Gp10xRole::PmuLsLayout`/`PmuLsImage`/`PmuLsSig` from the staged container, checks the
+signature is Falcon 0, decodes the 940-byte loader layout into caller scratch (parsed with
+`lsf_entry::Loader::parse`, bounds checked against the image), places the instance/surface
+range with `gp104_pmu_init::Framebuffer::place`, and builds `pmu_ls_start::Inputs` with the
+GP107 boot vector `0x5e00`, OS word `0x0249_8436` and caller-supplied board flags. The
+env-gated test in `pmu_ls_start_tests` drives the real container plan through
+`gp104_pmu_init::start` with a combined `pmu_ls_start::Io` + `pmu_fbq::Io` scripted model:
+the PMU load completes, INIT (unit 0x0f, Falcon value `0x1234`) is delivered, the receipt
+carries `cpu_frequency_hz = 540_000_000`, `surface_address = 0x400_0000` and
+`surface_params = (1 << 29) | surface_bytes`; a firmware-rejected INIT returns
+`INVALID_STATE`, marks the transport failed and leaves it not ready. Real container facts:
+PMU image 300,288 bytes, bootloader 255 bytes, app 300,032 bytes, signature version 2,
+framebuffer `0x100000000` / `0x100007000` / `0x10020f000`. The board flags
+(`gcx`, `lpwr_gating`, `buffer`, `second_surface`, GPU fuse bits) still need live/REA
+values; the offline baseline uses all-false. Real PMU start still needs the kernel PMU
+input adapter and DMA/instance services.
+
 ### Stage E - FECS/GPCCS and GR
 1. Send signed FECS and GPCCS bootstrap commands through the SEC2 EMEM command/message queue
    (`gp104_sec2.rs`), using the FECS/GPCCS bootloader/descriptor/signature roles.

@@ -24,6 +24,8 @@ struct Model {
     fail: BTreeMap<String, (u32, u32)>,
     counts: BTreeMap<String, u32>,
     inputs: Option<Inputs>,
+    /// Transport-level model used once `load` hands over to the INIT wait.
+    fbq: Option<crate::gpu::pmu_irq_service::tests::Model>,
 }
 
 impl Model {
@@ -189,6 +191,63 @@ impl Io for Model {
     fn state_dump(&mut self) -> Result<(), NvStatus> {
         self.trace.push("dump:1".to_string());
         Ok(())
+    }
+}
+
+impl crate::gpu::pmu_fbq::Io for Model {
+    type Timeout = ();
+
+    fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        self.fbq.as_mut().expect("fbq model").read32(offset)
+    }
+
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+        self.fbq.as_mut().expect("fbq model").write32(offset, value)
+    }
+
+    fn surface_read(&mut self, offset: u32, out: &mut [u8]) -> Result<(), NvStatus> {
+        self.fbq
+            .as_mut()
+            .expect("fbq model")
+            .surface_read(offset, out)
+    }
+
+    fn surface_write(&mut self, offset: u32, bytes: &[u8]) -> Result<(), NvStatus> {
+        self.fbq
+            .as_mut()
+            .expect("fbq model")
+            .surface_write(offset, bytes)
+    }
+
+    fn bus_flush(&mut self) -> Result<(), NvStatus> {
+        self.fbq.as_mut().expect("fbq model").bus_flush()
+    }
+
+    fn timeout_start(&mut self) -> Result<(), NvStatus> {
+        self.fbq.as_mut().expect("fbq model").timeout_start()
+    }
+
+    fn timeout_check(&mut self, _: &mut (), line: u32) -> Result<NvStatus, NvStatus> {
+        self.fbq
+            .as_mut()
+            .expect("fbq model")
+            .timeout_check(&mut (), line)
+    }
+
+    fn interrupt_pass(&mut self) -> Result<bool, NvStatus> {
+        self.fbq.as_mut().expect("fbq model").interrupt_pass()
+    }
+
+    fn init_done(&mut self) -> Result<(), NvStatus> {
+        self.fbq.as_mut().expect("fbq model").init_done()
+    }
+
+    fn gpu_section(&mut self, begin: bool) -> Result<(), NvStatus> {
+        self.fbq.as_mut().expect("fbq model").gpu_section(begin)
+    }
+
+    fn falcon_lookup(&mut self, falcon: u32) -> Result<Option<bool>, NvStatus> {
+        self.fbq.as_mut().expect("fbq model").falcon_lookup(falcon)
     }
 }
 
@@ -620,4 +679,139 @@ fn scrub_wait_closes_gpu_section_on_io_error() {
     };
     assert_eq!(scrub_wait(&mut io2), Err(NvStatus::TIMEOUT));
     assert_eq!(io2.sections, std::vec![true, false]);
+}
+
+/// Scripted `pmu_ls_start::Io` registers for a successful authenticated GP10x
+/// PMU load (gcx/buffer/second-surface/lpwr all off) plus the inner fbq model.
+fn pmu_start_model(inputs: Inputs) -> Model {
+    let mut model = Model {
+        settings: pairs("fs13=1 fs7=1 clk=0 freq=83d60 fuse=0 fusev=0"),
+        inputs: Some(inputs),
+        ..Model::default()
+    };
+    for (offset, value, count) in [
+        (ENGINE_RESET, 0u32, 32usize),
+        (0x12_21fc, 0, 2),
+        (ENGINE_RESET_STATUS, 0x10, 2),
+        (MAILBOX0, 0, 4),
+        (DMACTL, 0, 4),
+        (IDLESTATE, 0, 4),
+        (BOOT0, 0, 2),
+        (ITFEN, 0, 2),
+        (DEBUG1, 0, 2),
+        (BIND_DONE, 1, 2),
+        (HWCFG, 0x400e_0100, 2),
+        (DMEM_BOUNDARY, 0x1000, 1),
+        (CPUCTL, 0, 1),
+        (CPUCTL_ALIAS, 0, 1),
+    ] {
+        model.reads.insert(offset, std::vec![value; count]);
+    }
+    model
+}
+
+fn attach_fbq_init(model: &mut Model, status: u8) {
+    let mut fbq = crate::gpu::pmu_irq_service::tests::Model::new(0, 1);
+    let mut init = [0u8; 0x40];
+    init[0] = 0x0f;
+    init[1] = 0x3c;
+    init[0x20..0x26].copy_from_slice(&[0x00, 0x01, 0x00, 0x02, 0x34, 0x12]);
+    init[0x26] = status;
+    fbq.deliveries.push((
+        1,
+        1,
+        std::vec![(crate::gpu::pmu_fbq::MSGQ_OFFSET as usize, init.to_vec())],
+    ));
+    fbq.checks.push(crate::gpu::pmu_fbq::TIMEOUT.0);
+    model.fbq = Some(fbq);
+}
+
+/// Drives the real container's PMU plan through `gp104_pmu_init::start` with
+/// the mock register/transport models: the adapter accepts the real PMU LS
+/// layout/image/signature placement, delivers INIT and returns the receipt;
+/// a firmware-rejected INIT fails closed and marks the transport failed.
+#[test]
+fn staged_container_pmu_plan_starts_and_delivers_init_with_mocks() {
+    use crate::gpu::firmware_pack::Pack;
+    use crate::gpu::gp104_pmu_init;
+    use crate::gpu::pmu_fbq;
+    use crate::gpu::pre_gsp::pmu_plan::{self, BoardFlags};
+    use std::boxed::Box;
+
+    let Some(path) = std::env::var_os("NV_WIN_PASCAL_FIRMWARE") else {
+        std::eprintln!("NV_WIN_PASCAL_FIRMWARE unset; skipping");
+        return;
+    };
+    let bytes = std::fs::read(path).unwrap();
+    let pack = Pack::parse(&bytes).unwrap();
+    let mut workspace = Box::new(crate::gpu::firmware_unpack::Workspace::new());
+    let mut scratch = std::vec![0u8; pmu_plan::scratch_bytes(&pack).unwrap()];
+    let start = 0x0001_0000_0000u64;
+    let limit = start + 0x20_f000;
+    let plan = pmu_plan::plan(
+        &pack,
+        start,
+        limit,
+        &mut scratch,
+        &mut workspace,
+        BoardFlags::default(),
+    )
+    .expect("real container PMU plan");
+    assert_eq!(
+        plan.framebuffer,
+        gp104_pmu_init::Framebuffer {
+            instance: start,
+            surface: start + 0x7000,
+            end: limit,
+        }
+    );
+    assert_eq!(plan.inputs.instance_address, start);
+    assert_eq!(plan.inputs.surface_address, start + 0x7000);
+    assert_eq!(plan.inputs.surface_bytes, gp104_pmu_init::SURFACE_BYTES);
+    assert_eq!(plan.inputs.boot_vector, pmu_plan::GP107_BOOT_VECTOR);
+    assert_eq!(plan.inputs.os_version, pmu_plan::GP107_OS_VERSION);
+    assert!(plan.image_bytes > 0);
+    assert!(plan.loader.bootloader_size > 0 && plan.loader.app_size > 0);
+
+    let mut model = pmu_start_model(plan.inputs);
+    attach_fbq_init(&mut model, 0);
+    let mut transport = pmu_fbq::Transport::for_pascal();
+    let receipt = gp104_pmu_init::start(&mut model, &plan.inputs, &mut transport, || {})
+        .expect("PMU start must complete with the scripted model");
+    assert!(transport.is_ready());
+    assert_eq!(receipt.falcon_value, 0x1234);
+    let words: Vec<u32> = receipt
+        .arguments
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|word| u32::from_le_bytes(*word))
+        .collect();
+    assert_eq!(words[0], 540_000_000);
+    assert_eq!(
+        u64::from_le_bytes(receipt.arguments[0x1c..0x24].try_into().unwrap()),
+        0x400_0000
+    );
+    assert_eq!(words[9], (1u32 << 29) | plan.inputs.surface_bytes);
+    std::eprintln!(
+        "gp107 pmu plan: image={}B bootloader={}B app={}B sig_ver={} fb={:#x}/{:x}/{:x}",
+        plan.image_bytes,
+        plan.loader.bootloader_size,
+        plan.loader.app_size,
+        plan.signature_version,
+        plan.framebuffer.instance,
+        plan.framebuffer.surface,
+        plan.framebuffer.end,
+    );
+
+    // Firmware-rejected INIT fails closed and marks the transport failed.
+    let mut rejected = pmu_start_model(plan.inputs);
+    attach_fbq_init(&mut rejected, 1);
+    let mut transport = pmu_fbq::Transport::for_pascal();
+    assert_eq!(
+        gp104_pmu_init::start(&mut rejected, &plan.inputs, &mut transport, || {}),
+        Err(crate::gpu::pmu_irq_service::INVALID_STATE)
+    );
+    assert!(transport.has_failed());
+    assert!(!transport.is_ready());
 }
