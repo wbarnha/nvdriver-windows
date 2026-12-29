@@ -169,6 +169,16 @@ returns `STATUS_NOT_SUPPORTED` (Code 43). Everything below M0 is planned work.
   PRAMIN, invalidate the BAR1 PDB once per map (unmap deferred as on stock), update the
   WDDM host-aperture counters and log `HostApMap`/`HostApUnmap`/failure tags; stop/unpublish
   restores the previous registers and unmaps the BAR1 window.
+- Pascal engine/FIFO discovery and Stage E GR plan landed host-tested: `pre_gsp::engine_plan`
+  runs the GP104 OBJFIFO/PTOP topology read-only through `EngineCache<16>`, builds the ordered
+  engine records and publishes the WDDM public `EngineInventory` (stored in
+  `ctx.rm_server.engines` during `PreGspPublish`, with `PreGspEng` logging; publication refuses
+  if no valid GR/inventory is found). `gr_plan::plan` validates GP10x roles/FECS/GPCCS/netlist
+  and lays out the GP106-family GR staging buffers (bundle 0x3000, pagepool 0x20000, attribute
+  0x207c00, 4 KiB instance, total 0x22bc00) with staging VAs below 1 TiB; kernel
+  `stage_e_prepare` / `Trial\PreGspStageE` (`PreGspGr`) decode the real netlist and reserve/release
+  the contiguous GR VRAM lease without engine register writes. FECS/GPCCS bootstrap/start,
+  PGRAPH init/golden-context execution and hardware interrupts are still missing.
 - Pre-GSP `DxgkDdiSubmitCommand` + fence/runlist plumbing landed host-tested: published
   channels are added to runlist 0 as single-channel Pascal TSGs (`0x2270`/`0x2274`,
   `0x2284` pending poll); `SubmitCommand` writes the GPFIFO entry, rings the BAR1 USERD
@@ -178,13 +188,15 @@ returns `STATUS_NOT_SUPPORTED` (Code 43). Everything below M0 is planned work.
   immediately and failed submissions (including pushbuffer VAs above the 40-bit GP-entry
   limit) complete faulted. PRAMIN/state/runlist spinlocks serialize PASSIVE setup with
   DISPATCH submissions.
-  Remaining blockers for a real published Pascal adapter: engine/FIFO/GR bring-up and
-  hardware interrupts (channels sit on runlist 0 and complete only from `GP_GET` polling;
-  submitted work is not expected to execute on silicon yet), per-PDB targeted TLB
-  invalidation for the WDDM channels, 2 MiB pages, excluding WPR/display ranges from the
-  Windows segment, non-zero GPU UUID, and live validation of the BAR1 host-aperture table
-  owner / host-aperture DDIs and all other Stage F paths (host-mocked only so far) under the
-  hardware test plan. `Trial\PreGspPublish` must not be enabled on the dock yet.
+  Remaining blockers for a real published Pascal adapter: FECS/GPCCS bootstrap/start and
+  PGRAPH init/golden-context creation over the mapped GR buffers plus hardware interrupts
+  (PTOP/FIFO engine discovery and Stage E netlist/GR buffer prepare are host-tested; channels
+  sit on runlist 0 and complete only from `GP_GET` polling, so submitted work is not expected
+  to execute on silicon yet), per-PDB targeted TLB invalidation for the WDDM channels, 2 MiB
+  pages, excluding WPR/display ranges from the Windows segment, non-zero GPU UUID, and live
+  validation of the BAR1 host-aperture table owner / host-aperture DDIs and all other Stage F
+  paths (host-mocked only so far) under the hardware test plan. `Trial\PreGspPublish` must not
+  be enabled on the dock yet.
 
 ### M4 — Compute/graphics engine + user-mode interface
 - FIFO channel/runlist, GR context, compute and 3D classes, engine discovery for WDDM.

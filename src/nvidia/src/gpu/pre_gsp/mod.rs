@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 pub mod acr;
+pub mod engine_plan;
 pub mod falcon;
 pub mod gr;
 pub mod gr_plan;

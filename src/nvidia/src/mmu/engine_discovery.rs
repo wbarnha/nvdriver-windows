@@ -453,6 +453,41 @@ impl EngineRecord {
     pub fn descriptor(&self) -> u32 {
         self.words[0]
     }
+    pub fn fifo_tag(&self) -> u32 {
+        self.words[1]
+    }
+    pub fn rm_type(&self) -> u32 {
+        self.words[2]
+    }
+    pub fn runlist(&self) -> u32 {
+        self.words[3]
+    }
+    pub fn mmu_fault_id(&self) -> u32 {
+        self.words[4]
+    }
+    pub fn rc_mask(&self) -> u32 {
+        self.words[5]
+    }
+    pub fn reset_bit(&self) -> u32 {
+        self.words[6]
+    }
+    pub fn interrupt_bit(&self) -> u32 {
+        self.words[7]
+    }
+    pub fn mc_index(&self) -> u32 {
+        self.words[8]
+    }
+    pub fn device_type(&self) -> u32 {
+        self.words[9]
+    }
+    pub fn instance(&self) -> u32 {
+        self.words[10]
+    }
+    /// Staged hardware row (`_nv027765rm` sets column 12 to 1); the trailing
+    /// `SOFTWARE` row keeps it clear.
+    pub fn hardware(&self) -> bool {
+        self.words[12] != 0 && self.words[0] != 0x95a6_f500
+    }
     pub fn pbdmas(&self) -> &[u32] {
         &self.words[16..16 + self.words[20] as usize]
     }

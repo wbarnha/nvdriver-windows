@@ -403,10 +403,15 @@ env-gated test in `gp104_gr_boot_tests` drives the real netlist through
 `gp104_gr_boot::init_gr` and `create_golden` with the mock P4 GR model (`MockP4Gr`):
 4 GPCs / 20 TPCs / 8 ROPs, `sw_nonctx` 2,472 B, `sw_bundle_init` 7,680 B, `sw_ctx_load`
 6,216 B, `sw_method_init` 12,288 B, golden outcome `(OK, step 7, unload_failed=false)`, and
-FECS/GPCCS `wpr_blob` plan assembly was already covered by the Stage B test. Note:
-`gr_fecs_start` in this tree is the GV100 FECS/GPCCS start/context-size sequence; GP107's
-own FECS/GPCCS bootstrap/start and `gp107_gr` tables are not ported yet and remain REA
-work before live GR init.
+FECS/GPCCS `wpr_blob` plan assembly was already covered by the Stage B test.
+`gr_plan::plan(pack, chip_id)` now also builds the GP10x GR staging plan (GP106-family global
+context buffer sizes, 4 KiB instance block, contiguous offsets and GPU staging VAs) and
+`kernel-wddm` `stage_e_prepare` / `Trial\PreGspStageE` (`PreGspGr`) decodes the real netlist
+into DMA scratch and reserves/releases the GR VRAM lease without any engine register write
+(see the engine/FIFO discovery + Stage E paragraph above). Note: `gr_fecs_start` in this tree
+is the GV100 FECS/GPCCS start/context-size sequence; GP107's own FECS/GPCCS bootstrap/start,
+PGRAPH golden-context creation over mapped GR buffers and `gp107_gr` tables are not ported
+yet and remain REA/work before live GR init.
 
 ### Stage F - WDDM adapter publication
 Only after the pre-GSP receipt proves MC/ACR/PMU/FECS and memory are owned can StartDevice
@@ -520,6 +525,37 @@ Validation: `target\validate-after-pascal-bar1-aperture.log` ALL 6/6 gates passe
 largest stack 888 B, 0 SIMD. Still host-mocked only: `Trial\PreGspPublish` is not approved for
 the dock.
 
+**Pascal engine/FIFO discovery + Stage E GP10x GR plan (`[V]` host tests, behind
+`Trial\PreGspPublish` / `Trial\PreGspStageE`):** `nv_win_core::gpu::pre_gsp::engine_plan` wraps
+`mmu::engine_cache::EngineCache<16>` with the GP104 OBJFIFO profile (`Profile::Gp104`) to
+snapshot `0x2004`, the PBDMA runlist masks `0x2390..` and the 64 PTOP device-info words
+`0x22700..` into `Topology`, build the ordered 100-byte engine records and project the hardware
+rows onto `rmapi::engines::EngineInventory` (`EngineInventory::from_hardware_records` maps each
+row's RM engine type through `public_id`; `EngineRecord` gains typed accessors for fifo tag,
+runlist, reset/interrupt bits, MC index, MMU fault ID, device type, instance and hardware flag).
+`pre_gsp_publish` runs the read-only discovery before publication, logs `PreGspEng`
+`[1, hardware_count, mask_lo, mask_hi]` (or `[0, 15, detail, 0]` and `PreGspPub` code 10) and
+refuses publication if the topology has no valid GR/inventory; the discovered `EngineInventory`
+is stored in `ctx.rm_server.engines` so admin/UMD engine queries see the real PTOP engine set.
+`gr_plan::plan(pack, chip_id)` validates the GP10x roles, FECS/GPCCS records and netlist,
+derives the GP106/GP10x family global context buffer sizes (`bundle 0x3000`, `pagepool
+0x20000`, `attribute 0x207c00`), lays out the 4 KiB instance page plus buffers contiguously
+(`total 0x22bc00`) and assigns GPU virtual addresses under `GR_STAGING_VA_BASE =
+0x0000_00f0_0000_0000` (below the 40-bit GP-entry limit and disjoint from the channel window).
+`kernel-wddm` adds `pre_gsp_engine_discovery` (pool-owned `EngineCache<16>`/`Topology`, never on
+the kernel stack), `stage_e_prepare` (real container netlist decode into DMA scratch plus one
+contiguous 4 KiB-aligned GR VRAM lease, released on unwind) and the read-only
+`Trial\PreGspStageE` hook `run_stage_e_entry` logging `PreGspGr` tag 2 `[vram_address,
+total_bytes, bundle_bytes | attrib_bytes << 32]` (tag 3 `[code, detail, 0]`, tags 0/1 load/parse
+errors). Host tests: core `engine_plan` 2 + `gr_plan` 1; miniport `pregsp` 11 including
+GP104-topology-to-inventory discovery and real-container Stage E prepare (init-list lengths
+2,472/7,680/6,216/12,288 B, VRAM lease release). Still host-mocked only: no FECS/GPCCS start,
+PGRAPH register writes, golden-context creation or Stage E live gate; `Trial\PreGspStageE` is a
+read-only diagnostic and `Trial\PreGspPublish` is not approved for the dock. Validation:
+`target\validate-after-pascal-engine-gr-plan.log` ALL 6/6 gates passed; `.sys` 791,552 bytes
+SHA-256 `ba7a13d0c10f619aecf62a1eb7063efe719b63fdb8a6b9d1ee17f3aadd1d230b`, largest stack
+888 B, 0 SIMD.
+
 **Stage F persistent VRAM owner + Pascal MMU/PTE backing landed (`[V]` host tests, still behind
 `Trial\PreGspPublish`):** `PreGspRuntime::prepare_owned` returns the live `FbOwner`;
 `activate(plan, owner)` retains it and reserves one 4 KiB Pascal PDE3 root-shim page from the
@@ -588,12 +624,13 @@ mapped `RootPage` handle so `MmMapIoSpace*` is never called under a spinlock. Su
 pushbuffers must live below the Pascal 40-bit GP-entry VA limit (a higher VA fails closed as
 a faulted fence); engine/FIFO/GR bring-up is still required before hardware executes the
 runlist. `gp106_bootstrap::Heap::release_range` / `FbOwner::release_range` allow range
-release without long-lived tokens. Still open for live Stage F: engine/FIFO/GR discovery and
-hardware interrupts (the channel is published on runlist 0 and completes from `GP_GET`
-polling only), per-PDB targeted TLB invalidation for the WDDM channels, 2 MiB Pascal big
-pages, WPR/display ranges excluded from the Windows segment, live verification of the
-Pascal BAR1 host-aperture table owner / host-aperture DDIs (host-tested), and a non-zero
-GPU UUID; `Trial\PreGspPublish` is host-tested only and must not be enabled on the dock until the
+release without long-lived tokens. Still open for live Stage F: FECS/GPCCS start/PGRAPH init/golden-context
+creation over mapped GR buffers and hardware interrupts (PTOP/FIFO engine discovery and the
+Stage E netlist/GR buffer plan are host-tested; channels are published on runlist 0 and
+complete from `GP_GET` polling only), per-PDB targeted TLB invalidation for the WDDM
+channels, 2 MiB Pascal big pages, WPR/display ranges excluded from the Windows segment, live
+verification of the Pascal BAR1 host-aperture table owner / host-aperture DDIs (host-tested),
+and a non-zero GPU UUID; `Trial\PreGspPublish` is host-tested only and must not be enabled on the dock until the
 hardware test plan's prerequisite stages are reviewed.
 
 ## 4. Stage gates and logging
@@ -622,11 +659,17 @@ start `[1, falcon_value, cpu_frequency_hz, 0]` / `[0, code, detail, 0]`), `PreGs
 or `[0, ERR_SEC2, detail, 0]`), `PreGspMem` (Stage F memory
 plan `[1, fb_bytes, reference_local_span, reference_division_own]` or `[0, code, detail,
 0]`), and `PreGspSeg` (Stage F provisional segment preview `[1, local_bytes,
-aperture_bytes, flags]` or `[0, code, detail, 0]`). With `Trial\PreGspPublish` also present:
-`PreGspIntr` `[intr_trial_on, bar1_bound, host_present, 16]`, `PreGspPub` (publication result
-`[1, fb_bytes, local_bytes, aperture_bytes]` or `[0, code, detail, 0]` with code 4 not
-published / 5 VRAM reserve / 6 root shim / 7 BAR1 host-aperture/USERD binding / 8 channel
-submission / 9 runlist submission), `PreGspVram` `[system_shim_fb, local_bytes, fb_bytes,
+aperture_bytes, flags]` or `[0, code, detail, 0]`). `Trial\PreGspStageE` adds `PreGspGr` tag 2
+`[vram_address, total_bytes, bundle_bytes | attrib_bytes << 32]` (tag 0 load status, tag 1
+parse error, tag 3 `[code, detail, 0]` preparation failure `ERR_GR = 16`). With
+`Trial\PreGspPublish` also present: `PreGspEng` `[1, hardware_count, mask_lo, mask_hi]` or
+failure `[0, 15, detail, 0]` (`ERR_ENGINE = 15`; detail 1-6 cache state, `0x10` topology
+discovery, `0x1_0000 | NvStatus` inventory, `0x20` no graphics engine, `0x21` duplicate
+graphics engine), `PreGspIntr` `[intr_trial_on, bar1_bound, host_present, 16]`, `PreGspPub`
+(publication result `[1, fb_bytes, local_bytes, aperture_bytes]` or `[0, code, detail, 0]` with
+code 4 not published / 5 VRAM reserve / 6 root shim / 7 BAR1 host-aperture/USERD binding / 8
+channel submission / 9 runlist submission / 10 engine discovery), `PreGspVram`
+`[system_shim_fb, local_bytes, fb_bytes,
 owner_bytes]`, `PreGspBar1` (binding `[1, userd_pool_fb, userd_va, bar1_table_fb]`, where
 `userd_va` is the published host-aperture end (224 MiB for a 256 MiB BAR1) or `0x200000`
 without a host aperture; restore failure `[0, previous_block, previous_userd, 0]`, or failure

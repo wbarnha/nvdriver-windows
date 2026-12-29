@@ -433,6 +433,33 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
       only; the host aperture is published for a 256 MiB BAR1 as 224 MiB with the USERD 4 KiB
       page at 224 MiB, but no real hardware has walked these tables yet. Keep
       `Trial\PreGspPublish` disabled on the dock.
+  - Twelfth follow-up (Pascal engine/FIFO discovery + Stage E GP10x GR plan, `[V]` host
+    tests):
+    - Core `pre_gsp::engine_plan`: GP104 OBJFIFO/PTOP profile discovery through
+      `EngineCache<16>` (reads `0x2004`, runlist masks `0x2390..`, 64 device words `0x22700..`),
+      ordered engine rows -> `EngineInventory::from_hardware_records` (RM type via
+      `public_engine_id`/`public_id` -> public engine bit) plus the GR row summary (descriptor,
+      fifo tag, runlist, reset/interrupt bits, MC index, MMU fault ID, PBDMA count/IDs).
+      `EngineRecord` gained typed accessors; failures (no PBDMA, invalid/unknown engine, no or
+      duplicate GR) fail closed.
+    - Core `gr_plan::GrPlan`/`plan(pack, chip_id)`: validates GP10x roles, FECS/GPCCS records
+      and netlist; GP106/GP10x family global buffers (`bundle 0x3000`, `pagepool 0x20000`,
+      `attribute 0x207c00`), 4 KiB instance page, contiguous offsets (total `0x22bc00`) and GPU
+      staging VAs at `GR_STAGING_VA_BASE = 0x0000_00f0_0000_0000` (below 40-bit GP-entry limit,
+      disjoint from channel window).
+    - Kernel `pregsp`: `pre_gsp_engine_discovery(bar0, chip_id)` uses pool-owned cache/topology
+      (no stack copies) and maps errors to `ERR_ENGINE = 15`; `stage_e_prepare` decodes the
+      real container netlist into DMA scratch and reserves one 4 KiB-aligned GR VRAM lease
+      (`ERR_GR = 16`); `run_stage_e_entry` behind read-only `Trial\PreGspStageE` logs
+      `PreGspGr` tag 2 `[vram_address, total_bytes, bundle | attrib << 32]` and releases the
+      lease. `pre_gsp_publish` runs engine discovery before publication, logs `PreGspEng`
+      `[1, hardware_count, mask_lo, mask_hi]` (failure logs PreGspEng and PreGspPub code 10)
+      and stores the inventory in `ctx.rm_server.engines`.
+    - Host tests: core `engine_plan` 2 and `gr_plan` +1 real-container layout test; miniport
+      `pregsp` 11 incl. GP104 topology -> inventory discovery and real-container Stage E
+      prepare (init lists 2,472/7,680/6,216/12,288 B; lease release). All host-mocked only:
+      no FECS/GPCCS bootstrap/start, PGRAPH init/golden-context run or hardware interrupts yet;
+      `Trial\PreGspStageE` is read-only diagnostic and `Trial\PreGspPublish` remains disabled.
 - Gap: the six-client PMU ACR shadow, SEC2 runner/PMU start and VRAM owner are staged/wired
   offline, but live hardware readiness still needs exclusive framebuffer ownership/display
   reservation policy, kernel DMA/IOMMU + BAR2/PRAMIN ownership, and hardware verification of
@@ -597,6 +624,16 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
   largest stack 888 B, 0 SIMD, 0 errors; kernel build has only the pre-existing LNK4216
   linker-info warning). `Trial\PreGspPublish` remains host-tested only and is not enabled on
   the dock.
+- Validation after Pascal engine/FIFO discovery + Stage E GP10x GR plan (`[V]`,
+  `target\validate-after-pascal-engine-gr-plan.log`): `tools\validate_all.ps1` with LLVM on
+  `PATH` **ALL 6/6 GATES PASSED** (fmt, clippy `-D warnings`, workspace lib 6122 passed / 164
+  ignored incl. 2 `engine_plan` + `gr_plan` real-container layout tests, miniport 485 tests
+  incl. GP104 topology->inventory discovery and real-container Stage E prepare, Python gate
+  tests, release `.sys` 791,552 bytes SHA-256
+  `ba7a13d0c10f619aecf62a1eb7063efe719b63fdb8a6b9d1ee17f3aadd1d230b`, PE gate `passed: true`,
+  largest stack 888 B, 0 SIMD, 0 errors; kernel build has only the pre-existing LNK4216
+  linker-info warning). `Trial\PreGspPublish` and `Trial\PreGspStageE` remain host-tested only
+  and are not enabled on the dock.
 
 ## Work plan
 

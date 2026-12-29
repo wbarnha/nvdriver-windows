@@ -162,8 +162,16 @@ Create under the driver's `Parameters` key (exact path per installer); use
    prepared images to the real VRAM allocations through PRAMIN only (no Falcon
    start, no WPR1/engine register). If the dock misbehaves, power-cycle the dock
    PSU.
+5. `Trial\PreGspStageE` -> `PreGspGr` tag 2 `[vram_address, total_bytes,
+   bundle_bytes | attrib_bytes << 32]`; expect `total_bytes = 0x22bc00`, bundle
+   `0x3000`, attribute `0x207c00`, a 4 KiB-aligned GR staging lease from the
+   discovered heap, and all leases released before return. This runs the same
+   reversible VPR/WPR selector discovery as Stage C/D, validates the GP10x GR
+   roles/FECS/GPCCS records and decodes the 90,504-byte netlist; no engine
+   register writes, uploads, Falcon start or GR init occur.
 
-Do not add `Trial\PreGspStageCRun` or `Trial\PreGspStageDRun` in Phase 2:
+Do not add `Trial\PreGspStageCRun`, `Trial\PreGspStageDRun` or
+`Trial\PreGspPublish` in Phase 2:
 `PreGspStageCRun` (requires Stage C + Stage CUpload) actually runs the SEC2 HS
 runner (register writes, reset/bind/load/start/halt) and logs `PreGspSec2`;
 `PreGspStageDRun` additionally starts the Stage D PMU (zeroes the PMU VRAM range
@@ -225,16 +233,24 @@ removes them before unbinding. `DxgkDdiSubmitCommand` for a published pre-GSP
 adapter writes the GPFIFO entry, rings the BAR1 USERD `GP_PUT` doorbell and
 queues the fence; the pre-GSP poller reads `GP_GET` via PRAMIN and delivers
 `DMA_COMPLETED`/faulted packets through `DxgkCbSynchronizeExecution` +
-`DxgkCbQueueDpc`, advancing `QueryCurrentFence`. Engine/FIFO/GR bring-up and
-hardware interrupts are still not programmed, so submitted work is not
-expected to execute on silicon yet; pushbuffer VAs must be below 1 TiB (higher
-VAs fail closed as faulted fences); all PRAMIN/CCSR/MMIO/runlist/root-page/BAR1
-writes, the BAR1 table owner and the host-aperture DDIs are host-mocked only.
-Expected records: `PreGspIntr`, `PreGspVram`, `PreGspPub` tag 1 `[fb_bytes,
-local_bytes, aperture_bytes]`, `PreGspBar1` (`[1, userd_pool_fb, userd_va,
-table_fb]`, with `userd_va` = 224 MiB for a 256 MiB host-aperture BAR1 or
-0x200000 without a host aperture, or failure), `HostApMap`/`HostApUnmap` on
-the first host-aperture DDI calls, `PreGspRoot`, `PreGspRunlist` (tag 1
+`DxgkCbQueueDpc`, advancing `QueryCurrentFence`. `PreGspPublish` now also runs
+the read-only PTOP/FIFO engine discovery (`0x2004`, `0x2390..`, `0x22700..`)
+and fails closed (`PreGspPub` code 10) if no valid engine inventory/GR engine
+is found; the discovered `EngineInventory` is stored in `ctx.rm_server.engines`.
+FECS/GPCCS bootstrap/start, PGRAPH init/golden-context creation and hardware
+interrupts are still not programmed, so submitted work is not expected to
+execute on silicon yet; pushbuffer VAs must be below 1 TiB (higher VAs fail
+closed as faulted fences); all PRAMIN/CCSR/MMIO/runlist/root-page/BAR1 writes,
+the BAR1 table owner, engine discovery and the host-aperture DDIs are
+host-mocked only.
+Expected records: `PreGspIntr`, `PreGspVram`, `PreGspEng` (`[1,
+hardware_count, mask_lo, mask_hi]` or failure `[0, 15, detail, 0]`),
+`PreGspPub` tag 1 `[fb_bytes, local_bytes, aperture_bytes]`, `PreGspBar1`
+(`[1, userd_pool_fb, userd_va, table_fb]`, with `userd_va` = 224 MiB for a 256
+MiB host-aperture BAR1 or 0x200000 without a host aperture, or failure),
+`HostApMap`/`HostApUnmap` on the first host-aperture DDI calls (with
+`Trial\PreGspStageE` also present: `PreGspGr` tag 2 `[vram_address,
+total_bytes, bundle_bytes | attrib_bytes << 32]` or tag 3 failure), `PreGspRoot`, `PreGspRunlist` (tag 1
 `[entries, runlist_fb, 0, 0]` or failure), `PreGspSub` (tag 1
 `[fence<<32|channel, put, va]`, tag 2 zero-length, tag 0 failure), and
 `PreGspChan` on SetRootPageTable/DestroyContext, `PreGspTlb` on an invalidate
@@ -259,8 +275,8 @@ Stop immediately and roll back if: bugcheck, GPU Code 43 persists after
 removing trial values, dock link does not recover after cable/PSU power-cycle,
 klog shows `PreGspStop` with `FirmwareRole`/`FirmwareFormat`/`InputsUnreadable`
 or an unexpected `PreGspUpload` failure, any unexpected `PreGspPub` success
-record, unexpected `PreGspRoot`/`PreGspChan`/`PreGspTlb`/`HostApMapErr`/`HostApUnmapErr`
-failure records, or any unexpected register/FB write
+record, unexpected `PreGspRoot`/`PreGspChan`/`PreGspTlb`/`PreGspEng`/`PreGspGr`/
+`HostApMapErr`/`HostApUnmapErr` failure records, or any unexpected register/FB write
 occurs. Rollback order: delete trial values -> `install_driver.ps1 -Uninstall`
 or switch back to stock 582.78 -> verify stock binding -> disable testsigning
 -> restore VBS/HVCI and Secure Boot -> reboot -> verify security state. If

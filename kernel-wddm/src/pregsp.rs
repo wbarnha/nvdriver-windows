@@ -37,6 +37,8 @@ use nv_win_core::gpu::gp106_upload;
 use nv_win_core::gpu::lsf_entry::AllocationRequest;
 use nv_win_core::gpu::nvdec_hs_run as hs;
 use nv_win_core::gpu::pmu_fbq;
+use nv_win_core::gpu::pre_gsp::engine_plan;
+use nv_win_core::gpu::pre_gsp::gr_plan;
 use nv_win_core::gpu::pre_gsp::pascal_images;
 use nv_win_core::gpu::pre_gsp::pmu_acr;
 use nv_win_core::gpu::pre_gsp::pmu_instance;
@@ -87,6 +89,8 @@ const ERR_WDDM: u32 = 11;
 const ERR_SEC2: u32 = 12;
 const ERR_PMU_START: u32 = 13;
 const ERR_FB: u32 = 14;
+const ERR_ENGINE: u32 = 15;
+const ERR_GR: u32 = 16;
 
 fn fb_error(error: FbError) -> StageCError {
     let detail = match error {
@@ -116,6 +120,36 @@ fn pmu_error(error: pmu_plan::Error) -> StageCError {
         pmu_plan::Error::Buffer => StageCError::new(ERR_PMU, 5),
         pmu_plan::Error::Placement(status) => StageCError::new(ERR_PMU, status.0),
     }
+}
+
+fn engine_error(error: engine_plan::Error) -> StageCError {
+    let detail = match error {
+        engine_plan::Error::Cache(error) => match error {
+            nv_win_core::mmu::engine_cache::Error::Owner => 1,
+            nv_win_core::mmu::engine_cache::Error::Capacity => 2,
+            nv_win_core::mmu::engine_cache::Error::NotPublished => 3,
+            nv_win_core::mmu::engine_cache::Error::State => 4,
+            nv_win_core::mmu::engine_cache::Error::NoHardware => 5,
+            nv_win_core::mmu::engine_cache::Error::Discovery(_) => 6,
+        },
+        engine_plan::Error::Discovery(_) => 0x10,
+        engine_plan::Error::Inventory(status) => 0x1_0000 | status.0,
+        engine_plan::Error::NoGraphics => 0x20,
+        engine_plan::Error::DuplicateGraphics => 0x21,
+    };
+    StageCError::new(ERR_ENGINE, detail)
+}
+
+fn gr_error(error: gr_plan::Error) -> StageCError {
+    let detail = match error {
+        gr_plan::Error::UnsupportedChip(chip) => 0x1_0000 | (chip & 0xffff),
+        gr_plan::Error::MissingRole(role) => role.code(),
+        gr_plan::Error::Signature(_) => 1,
+        gr_plan::Error::Unpack(_) => 2,
+        gr_plan::Error::Netlist(_) => 3,
+        gr_plan::Error::Buffer => 4,
+    };
+    StageCError::new(ERR_GR, detail)
 }
 
 const fn upload_error_detail(error: gp106_upload::Error) -> u32 {
@@ -541,6 +575,180 @@ pub(crate) unsafe fn run_stage_d_entry(identity: &ProbedIdentity, bar0: &mut Map
         }
         Err(error) => klog::record(
             b"PreGspPmuAcr",
+            3,
+            u64::from(error.code),
+            u64::from(error.detail),
+            0,
+        ),
+    }
+}
+
+/// Read-only Pascal engine/FIFO discovery over BAR0 (`0x2004`, `0x2390..`,
+/// `0x22700..`): snapshots the GP104 OBJFIFO/PTOP topology into pool-owned
+/// `EngineCache<16>` and `Topology` storage (never on the kernel stack), builds
+/// the ordered engine records and returns the WDDM engine inventory plus the
+/// GR engine row. All failures fail closed as `ERR_ENGINE`.
+#[inline(never)]
+pub(crate) fn pre_gsp_engine_discovery(
+    bar0: &mut MappedBar0,
+    chip_id: u32,
+) -> Result<engine_plan::EnginePlan, StageCError> {
+    use nv_win_core::gpu::pre_gsp::engine_plan::MAX_RECORDS;
+    use nv_win_core::gpu::timeout::GpuId;
+    use nv_win_core::mmu::engine_cache::EngineCache;
+    use nv_win_core::mmu::engine_discovery::Topology;
+    type Cache = EngineCache<MAX_RECORDS>;
+    let cache_raw = unsafe {
+        crate::nt::ExAllocatePool2(
+            crate::nt::POOL_FLAG_NON_PAGED,
+            size_of::<Cache>(),
+            crate::nt::NVWIN_POOL_TAG,
+        )
+    };
+    if cache_raw.is_null() {
+        return Err(StageCError::new(ERR_ALLOC, 40));
+    }
+    let scratch_raw = unsafe {
+        crate::nt::ExAllocatePool2(
+            crate::nt::POOL_FLAG_NON_PAGED,
+            size_of::<Topology>(),
+            crate::nt::NVWIN_POOL_TAG,
+        )
+    };
+    if scratch_raw.is_null() {
+        unsafe { crate::nt::ExFreePoolWithTag(cache_raw, crate::nt::NVWIN_POOL_TAG) };
+        return Err(StageCError::new(ERR_ALLOC, 41));
+    }
+    let cache = unsafe { &mut *cache_raw.cast::<Cache>() };
+    let scratch = unsafe { &mut *scratch_raw.cast::<Topology>() };
+    let result = engine_plan::discover_pascal(bar0, GpuId(chip_id), cache, scratch);
+    unsafe {
+        crate::nt::ExFreePoolWithTag(scratch_raw, crate::nt::NVWIN_POOL_TAG);
+        crate::nt::ExFreePoolWithTag(cache_raw, crate::nt::NVWIN_POOL_TAG);
+    }
+    result.map_err(engine_error)
+}
+
+/// Prepared Stage E GP10x GR configuration: validated plan, decoded netlist
+/// scratch (kept for `NetlistInitLists`), init-list lengths and one contiguous
+/// VRAM lease holding the instance block and global context buffers.
+#[allow(dead_code)]
+pub(crate) struct StageEPrepared {
+    pub plan: gr_plan::GrPlan,
+    pub netlist: AlignedDma,
+    pub lengths: [usize; 4],
+    pub vram: FbAllocation,
+}
+
+impl StageEPrepared {
+    pub(crate) fn release_vram(&mut self, fb: &mut FbOwner) {
+        let _ = fb.release(&mut self.vram);
+    }
+}
+
+/// Validates the GP10x GR roles/FECS/GPCCS/netlist, decodes the netlist into a
+/// DMA scratch buffer and reserves the contiguous GR VE range (instance page
+/// plus bundle/pagepool/attribute global context buffers) from `fb`. No
+/// register write or upload is issued.
+#[inline(never)]
+pub(crate) fn stage_e_prepare(
+    pack: &Pack<'_>,
+    chip_id: u32,
+    fb: &mut FbOwner,
+) -> Result<StageEPrepared, StageCError> {
+    let plan = gr_plan::plan(pack, chip_id).map_err(gr_error)?;
+    let mut workspace_alloc =
+        unsafe { DmaAllocation::alloc_coherent(size_of::<Workspace>(), DEFAULT_DMA_MAX_PHYS) }
+            .ok_or(StageCError::new(ERR_ALLOC, 30))?;
+    let workspace: &mut Workspace =
+        unsafe { &mut *workspace_alloc.as_mut_ptr().cast::<Workspace>() };
+    let mut netlist = unsafe { AlignedDma::alloc(plan.netlist_bytes, 4, DEFAULT_DMA_MAX_PHYS) }
+        .ok_or(StageCError::new(ERR_ALLOC, 31))?;
+    let lengths = {
+        let lists =
+            gr_plan::parse_netlist(pack, netlist.as_mut_slice(), workspace).map_err(gr_error)?;
+        [
+            lists.sw_nonctx.len(),
+            lists.sw_bundle_init.len(),
+            lists.sw_ctx_load.len(),
+            lists.sw_method_init.len(),
+        ]
+    };
+    if lengths.iter().any(|&length| length == 0) {
+        return Err(StageCError::new(ERR_GR, 5));
+    }
+    let mut vram = match fb.allocate(plan.total_bytes, 0x1000) {
+        Ok(vram) => vram,
+        Err(error) => return Err(fb_error(error)),
+    };
+    if vram.bytes() < plan.total_bytes {
+        let _ = fb.release(&mut vram);
+        return Err(StageCError::new(ERR_GR, 6));
+    }
+    Ok(StageEPrepared {
+        plan,
+        netlist,
+        lengths,
+        vram,
+    })
+}
+
+/// Gated `Trial\PreGspStageE` read-only diagnostic hook: loads the staged
+/// container, runs the reversible VRAM/WPR selector discovery, validates the
+/// GP10x GR roles/FECS/GPCCS records, decodes the netlist and reserves the GR
+/// staging VRAM range. Logs `PreGspGr` tag 2 `[vram_address, total_bytes,
+/// bundle_bytes | attrib_bytes << 32]` or tag 3 `[code, detail, 0]` (tag 0 load
+/// status, tag 1 parse error). No engine register write, upload or GR/FECS
+/// start occurs; StartDevice stays Code 43.
+///
+/// # Safety
+/// Must be called at `PASSIVE_LEVEL` from StartDevice.
+#[inline(never)]
+pub(crate) unsafe fn run_stage_e_entry(identity: &ProbedIdentity, bar0: &mut MappedBar0) {
+    let firmware = match unsafe { crate::firmware::load_driver_store_pascal_fw() } {
+        Ok(firmware) => firmware,
+        Err(status) => {
+            klog::record(b"PreGspGr", 0, status.raw() as u32 as u64, 0, 0);
+            return;
+        }
+    };
+    let pack = match Pack::parse(firmware.as_slice()) {
+        Ok(pack) => pack,
+        Err(error) => {
+            klog::record(b"PreGspGr", 1, u64::from(error.code()), 0, 0);
+            return;
+        }
+    };
+    let mut fb = match FbOwner::discover(bar0) {
+        Ok(fb) => fb,
+        Err(error) => {
+            let error = fb_error(error);
+            klog::record(
+                b"PreGspGr",
+                3,
+                u64::from(error.code),
+                u64::from(error.detail),
+                0,
+            );
+            return;
+        }
+    };
+    match stage_e_prepare(&pack, identity.boot_id.chip_id, &mut fb) {
+        Ok(mut prepared) => {
+            let sizes = u64::from(prepared.plan.bundle_bytes)
+                | (u64::from(prepared.plan.attrib_bytes) << 32);
+            klog::record(
+                b"PreGspGr",
+                2,
+                prepared.vram.address(),
+                prepared.plan.total_bytes,
+                sizes,
+            );
+            prepared.release_vram(&mut fb);
+            drop(prepared);
+        }
+        Err(error) => klog::record(
+            b"PreGspGr",
             3,
             u64::from(error.code),
             u64::from(error.detail),

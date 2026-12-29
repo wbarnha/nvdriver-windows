@@ -10,7 +10,7 @@ pub const STUBBED_CE_CMD: u32 = 0x2080_2a06;
 
 /// 1402D1530. Map a resolved hardware selector to the public RM ID.
 /// Alternate CE numbers 64..83 are accepted as inputs only.
-pub(crate) const fn public_id(selector: u32) -> u32 {
+pub const fn public_id(selector: u32) -> u32 {
     match selector {
         0..=18 => selector,
         19..=28 => selector + 33,
@@ -345,6 +345,33 @@ impl EngineInventory {
     /// never the ordered answer under test. 621.01 enabled discovery records
     /// at 0x140eabbb0 in order after translation at 0x1402d1530.
     /// Reject ambiguous aliases and unrecognized bits instead of losing them.
+    /// Build a WDDM engine inventory from hardware-discovered Pascal FIFO rows
+    /// (the trailing `SOFTWARE` row and non-hardware rows are ignored). Each
+    /// hardware row's RM engine type maps through [`public_id`] to one public
+    /// engine bit; unknown or aliased bits are rejected by
+    /// [`Self::from_compact_mask`] rather than dropped.
+    pub fn from_hardware_records(
+        records: &[crate::mmu::engine_discovery::EngineRecord],
+    ) -> Result<Self, NvStatus> {
+        let mut mask = [0u64; 2];
+        let mut any = false;
+        for row in records {
+            if !row.hardware() {
+                continue;
+            }
+            let public = public_id(row.rm_type());
+            if public == 0 || public >= 64 {
+                return Err(NvStatus::INVALID_DATA);
+            }
+            mask[0] |= 1u64 << public;
+            any = true;
+        }
+        if !any {
+            return Err(NvStatus::INVALID_DATA);
+        }
+        Self::from_compact_mask(mask)
+    }
+
     pub fn from_compact_mask(mut mask: [u64; 2]) -> Result<Self, NvStatus> {
         let mut inv = Self::EMPTY;
         let order = (1..=18u8)

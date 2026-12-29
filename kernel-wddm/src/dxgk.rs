@@ -2994,6 +2994,12 @@ unsafe fn start_runtime(
         if unsafe { driver_settings::trial_dword("PreGspStageD") }.is_some() {
             unsafe { crate::pregsp::run_stage_d_entry(&identity, &mut ctx.bar0_map) };
         }
+        // Diagnostic-only Stage E GR plan: validates the GP10x GR roles and
+        // FECS/GPCCS records, decodes the netlist and reserves the GR staging
+        // VRAM range; no engine register write or GR start.
+        if unsafe { driver_settings::trial_dword("PreGspStageE") }.is_some() {
+            unsafe { crate::pregsp::run_stage_e_entry(&identity, &mut ctx.bar0_map) };
+        }
         // Diagnostic-only read-only Stage F scaffolding: logs the VRAM/BAR1 based
         // WDDM memory accounting without publishing or changing the adapter.
         if unsafe { driver_settings::trial_dword("PreGspStageF") }.is_some() {
@@ -4103,6 +4109,26 @@ unsafe fn pre_gsp_publish(
     // The pre-GSP Pascal BAR1 owner publishes `[0, aperture)` of BAR1 as the
     // local segment CPU host aperture; the GSP `ctx.bar1` owner is unbound.
     let host = nv_win_core::mmu::pascal_wddm::bar1_host_aperture(ctx.bar1_pa, ctx.bar1_size);
+    // Read-only PTOP/FIFO engine discovery (GP104 OBJFIFO profile). A missing
+    // or malformed engine table refuses publication instead of exposing an
+    // adapter with no engines.
+    let engine_plan = match crate::pregsp::pre_gsp_engine_discovery(
+        &mut ctx.bar0_map,
+        identity.boot_id.chip_id,
+    ) {
+        Ok(engine_plan) => engine_plan,
+        Err(error) => {
+            klog::record(
+                b"PreGspEng",
+                0,
+                u64::from(error.code),
+                u64::from(error.detail),
+                0,
+            );
+            klog::record(b"PreGspPub", 0, 10, u64::from(error.detail), 0);
+            return NtStatus::NOT_SUPPORTED.raw();
+        }
+    };
     let (plan, owner) = match crate::stage_f::PreGspRuntime::prepare_owned(
         &mut ctx.bar0_map,
         ctx.bar1_size,
@@ -4197,6 +4223,14 @@ unsafe fn pre_gsp_publish(
         ctx.pre_gsp.bar1_userd_va(),
         ctx.pre_gsp.bar1_fb(),
     );
+    klog::record(
+        b"PreGspEng",
+        1,
+        u64::from(engine_plan.hardware_count),
+        engine_plan.mask[0],
+        engine_plan.mask[1],
+    );
+    ctx.rm_server.engines = engine_plan.inventory;
     if let Some(shim) = ctx.pre_gsp.root_shim(true, 0) {
         klog::record(
             b"PreGspVram",

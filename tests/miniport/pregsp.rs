@@ -576,3 +576,92 @@ fn stage_c_upload_runs_through_pramin_window_on_host_mock() {
     host::use_distinct_phys(false);
     assert_eq!(host::pool_balance(), before);
 }
+
+#[test]
+fn pre_gsp_engine_discovery_reads_gp104_topology_into_inventory() {
+    let before = host::pool_balance();
+    let mut mapped = unsafe { MappedBar0::map(test_bar()) }.expect("mock MmMapIoSpace allocates");
+    mapped.write32(0x2004, 1).unwrap();
+    mapped.write32(0x2390, 1).unwrap();
+    for (index, device_type, tag, interrupt) in [
+        (0u32, 0u32, 0u32, 12u32), // GR0, runlist 0
+        (1, 19, 1, 14),            // CE0
+        (2, 13, 2, 16),            // SEC2
+        (3, 16, 3, 17),            // NVDEC
+    ] {
+        let at = 0x22700 + index * 12;
+        mapped
+            .write32(at, 0x8000_0000 | (device_type << 2) | 3)
+            .unwrap();
+        mapped
+            .write32(at + 4, 0x8000_0000 | (tag << 26) | (interrupt << 15) | 0x3e)
+            .unwrap();
+        mapped.write32(at + 8, (tag << 3) | 5).unwrap();
+    }
+    let plan = pre_gsp_engine_discovery(&mut mapped, 0x137).expect("engine discovery");
+    assert_eq!(plan.hardware_count, 4);
+    assert_eq!(plan.copy_engines, 1);
+    assert!(plan.gr.present);
+    assert_eq!(plan.gr.descriptor, 0xd334_df00);
+    assert_eq!(plan.gr.fifo_tag, 0);
+    assert_eq!(plan.gr.runlist, 0);
+    assert_eq!(plan.gr.interrupt_bit, 12);
+    assert_eq!(plan.gr.mc_index, 0x54);
+    assert_eq!(plan.gr.pbdma_count, 1);
+    assert_eq!(plan.gr.pbdmas[0], 0);
+    assert_eq!(plan.mask, [(1 << 1) | (1 << 9) | (1 << 19) | (1 << 38), 0]);
+    assert_eq!(plan.inventory.mask(), plan.mask);
+    unsafe { mapped.unmap() };
+    assert_eq!(host::pool_balance(), before);
+
+    // Zeroed registers have no PBDMA/engine rows: discovery fails closed and
+    // still returns both pool allocations.
+    let mut mapped = unsafe { MappedBar0::map(test_bar()) }.expect("mock MmMapIoSpace allocates");
+    let error = pre_gsp_engine_discovery(&mut mapped, 0x137).unwrap_err();
+    assert_eq!(error.code, ERR_ENGINE);
+    assert_ne!(error.detail, 0);
+    let mut unmapped = MappedBar0::unmapped();
+    let error = pre_gsp_engine_discovery(&mut unmapped, 0x137).unwrap_err();
+    assert_eq!(error.code, ERR_ENGINE);
+    unsafe { mapped.unmap() };
+    assert_eq!(host::pool_balance(), before);
+}
+
+#[test]
+fn stage_e_prepare_decodes_netlist_and_reserves_gr_vram() {
+    let Some(path) = std::env::var_os("NV_WIN_PASCAL_FIRMWARE") else {
+        std::eprintln!("NV_WIN_PASCAL_FIRMWARE unset; skipping");
+        return;
+    };
+    let bytes = std::fs::read(path).unwrap();
+    let pack = Pack::parse(&bytes).unwrap();
+    let before = host::pool_balance();
+    host::use_distinct_phys(true);
+    let mut fb = mock_fb();
+    let vr_before = std::vec::Vec::from(fb.free_ranges());
+    let mut prepared = stage_e_prepare(&pack, 0x137, &mut fb).expect("Stage E GR preparation");
+    assert_eq!(prepared.plan.bundle_bytes, 0x3000);
+    assert_eq!(prepared.plan.pagepool_bytes, 0x2_0000);
+    assert_eq!(prepared.plan.attrib_bytes, 0x20_7c00);
+    assert_eq!(prepared.plan.total_bytes, 0x22_bc00);
+    assert_eq!(prepared.plan.netlist_bytes, 90_504);
+    assert_eq!(prepared.lengths, [2472, 7680, 6216, 12288]);
+    assert_eq!(prepared.vram.address() % 0x1000, 0);
+    assert!(prepared.vram.bytes() >= prepared.plan.total_bytes);
+    assert!(prepared.vram.address() >= 0x40000);
+    prepared.release_vram(&mut fb);
+    assert_eq!(fb.free_ranges(), &vr_before[..]);
+    drop(prepared);
+    // A non-GP10x chip is refused before any VRAM lease is taken.
+    let error = match stage_e_prepare(&pack, 0x140, &mut fb) {
+        Err(error) => error,
+        Ok(mut prepared) => {
+            prepared.release_vram(&mut fb);
+            panic!("non-GP10x chip must be refused");
+        }
+    };
+    assert_eq!((error.code, error.detail), (ERR_GR, 0x1_0140));
+    assert_eq!(fb.free_ranges(), &vr_before[..]);
+    host::use_distinct_phys(false);
+    assert_eq!(host::pool_balance(), before);
+}
