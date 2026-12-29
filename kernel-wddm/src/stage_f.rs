@@ -7,22 +7,24 @@
 //! reversible VRAM/WPR owner discovery, and `wddm_plan::publication` over the
 //! BAR1 size, system memory and optional host aperture. Activation retains the
 //! `FbOwner`, reserves a 4 KiB Pascal PDE3 root-shim page and channel pages
-//! per slot, a 4 KiB BAR1 USERD pool, a 4 KiB runlist page and a 6-page BAR1
-//! USERD table/instance block from the driver's reserved VRAM window
+//! per slot, a 4 KiB BAR1 USERD pool, a 4 KiB runlist page and the Pascal BAR1
+//! host-aperture/USERD table block from the driver's reserved VRAM window
 //! (`local_bytes..fb_bytes`). `SetRootPageTable` later allocates a per-root
 //! 3-page PDE1/PDE0/PTE table set, installs its PDE2 entry through a mapped
 //! WDDM root page, and publishes the channel on runlist 0. Nothing in this
 //! module publishes an adapter by itself.
 
 use crate::fb::{FbAllocation, FbError, FbOwner};
-use crate::pascal_mmu::{Bar1Window, ChannelPages, BAR1_USERD_BIND_BYTES, USERD_POOL_BYTES};
+use crate::pascal_mmu::{Bar1Window, ChannelPages, USERD_POOL_BYTES};
 use crate::pci::MappedBar0;
 use nv_win_core::fifo::pascal_channel::{
     self, GPFIFO_BYTES, GPFIFO_ENTRIES, USERD_BYTES, USERD_SLOTS,
 };
 use nv_win_core::gpu::pre_gsp::state_probe::PreGspStateProbe;
 use nv_win_core::gpu::pre_gsp::wddm_plan::{self, PublicationPlan};
-use nv_win_core::mmu::pascal_wddm::{self, CHANNEL_TABLE_BYTES, INSTANCE_BYTES, ROOT_SHIM_BYTES};
+use nv_win_core::mmu::pascal_wddm::{
+    self, Bar1Plan, CHANNEL_TABLE_BYTES, INSTANCE_BYTES, ROOT_SHIM_BYTES,
+};
 use nv_win_core::segments::HostAperture;
 
 const MAX_ROOTS: usize = 8;
@@ -46,9 +48,10 @@ pub(crate) enum StageFError {
     /// 2 slot/table exhaustion, 3 shim/table/RAMFC encoding, 4 PRAMIN write,
     /// 5 WDDM root-table mapping/write.
     Root(u32),
-    /// Pascal BAR1 USERD binding failure detail: 1 existing/unreadable register
-    /// state, 2 geometry/layout, 3 PRAMIN upload, 4 bind poll/verify,
-    /// 5 TLB invalidate/flush, 6 BAR1 window mapping, 7 USERD base verify.
+    /// Pascal BAR1 host-aperture/USERD table owner failure detail: 1 existing/
+    /// unreadable register state or unbound owner, 2 geometry/layout/range,
+    /// 3 PRAMIN upload, 4 bind poll/verify, 5 TLB invalidate/flush, 6 BAR1
+    /// window mapping, 7 USERD base verify.
     Bar1(u32),
     /// Pascal channel submission failure detail: 1 channel not bound/enabled,
     /// 2 ring full, 3 GPFIFO entry encoding, 4 PRAMIN/GP_GET, 5 doorbell write,
@@ -62,7 +65,8 @@ pub(crate) enum StageFError {
 impl StageFError {
     /// Stable `PreGspPub` / `PreGspRoot` failure code: 1 not POSTed, 2 FB
     /// owner, 3 plan, 4 not published, 5 driver VRAM reserve, 6 root shim,
-    /// 7 BAR1 USERD binding, 8 channel submission, 9 runlist submission.
+    /// 7 BAR1 host-aperture/USERD binding, 8 channel submission, 9 runlist
+    /// submission.
     pub(crate) const fn code(self) -> u32 {
         match self {
             Self::NotPosted => 1,
@@ -222,7 +226,9 @@ pub(crate) struct PreGspRuntime {
     root_count: u8,
     root_tables: [RootTable; MAX_ROOTS],
     userd_pool_fb: u64,
+    /// BAR1 table block base (PD3/PD2/PD1/PD0/big tables, small table, instance).
     bar1_fb: u64,
+    bar1_plan: Bar1Plan,
     bar1_bound: bool,
     previous_block: u32,
     previous_userd: u32,
@@ -255,6 +261,7 @@ impl PreGspRuntime {
         root_tables: [RootTable::EMPTY; MAX_ROOTS],
         userd_pool_fb: 0,
         bar1_fb: 0,
+        bar1_plan: Bar1Plan::EMPTY,
         bar1_bound: false,
         previous_block: 0,
         previous_userd: 0,
@@ -276,6 +283,7 @@ impl PreGspRuntime {
             && self.root_count == 0
             && self.userd_pool_fb == 0
             && self.bar1_fb == 0
+            && self.bar1_plan.is_empty()
             && !self.bar1_bound
             && !self.bar1_window.is_mapped()
             && self.runlist_fb == 0
@@ -340,9 +348,9 @@ impl PreGspRuntime {
     }
 
     /// Activates a publication plan with its persistent VRAM owner. Reserves
-    /// the shared USERD pool page, BAR1 USERD table/instance block, runlist
-    /// page and system-context Pascal channel pages from the driver VRAM
-    /// window; any failure leaves the runtime unpublished.
+    /// the shared USERD pool page, the Pascal BAR1 host-aperture/USERD table
+    /// block, runlist page and system-context Pascal channel pages from the
+    /// driver VRAM window; any failure leaves the runtime unpublished.
     #[inline(never)]
     pub(crate) fn activate(
         &mut self,
@@ -356,6 +364,8 @@ impl PreGspRuntime {
         {
             return Err(StageFError::NotPublished);
         }
+        let bar1_plan = pascal_wddm::bar1_plan(plan.memory.bar1_bytes, plan.segments.host_aperture)
+            .ok_or(StageFError::Bar1(2))?;
         unsafe {
             self.lock.init();
             self.runlist_lock.init();
@@ -366,12 +376,21 @@ impl PreGspRuntime {
         self.root_count = 0;
         self.roots = [RootSlot::EMPTY; MAX_ROOTS];
         self.root_tables = [RootTable::EMPTY; MAX_ROOTS];
+        self.bar1_plan = bar1_plan;
+        self.bar1_bound = false;
+        self.previous_block = 0;
+        self.previous_userd = 0;
         self.runlist_entries = 0;
         self.pending_len = 0;
         self.next_seq = 0;
         let result = (|| -> Result<(), StageFError> {
             let userd_pool_fb = self.allocate_vram(USERD_POOL_BYTES, 0x1000)?.address();
-            let bar1_fb = self.allocate_vram(BAR1_USERD_BIND_BYTES, 0x1000)?.address();
+            let bar1_fb = self
+                .allocate_vram(
+                    bar1_plan.allocation_bytes(),
+                    pascal_wddm::BAR1_HOST_PAGE_BYTES,
+                )?
+                .address();
             let runlist_fb = self
                 .allocate_vram(RUNLIST_PAGE_BYTES, RUNLIST_PAGE_BYTES)?
                 .address();
@@ -435,6 +454,7 @@ impl PreGspRuntime {
         self.root_tables = [RootTable::EMPTY; MAX_ROOTS];
         self.userd_pool_fb = 0;
         self.bar1_fb = 0;
+        self.bar1_plan = Bar1Plan::EMPTY;
         self.runlist_fb = 0;
         self.runlist_entries = 0;
         self.pending_len = 0;
@@ -459,6 +479,16 @@ impl PreGspRuntime {
     #[allow(dead_code)]
     pub(crate) fn bar1_fb(&self) -> u64 {
         self.bar1_fb
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn bar1_plan(&self) -> Bar1Plan {
+        self.bar1_plan
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn bar1_userd_va(&self) -> u64 {
+        self.bar1_plan.userd_va
     }
 
     #[allow(dead_code)]
@@ -900,16 +930,17 @@ impl PreGspRuntime {
         result
     }
 
-    /// Binds the Pascal BAR1 USERD region for the runtime's reserved USERD
-    /// pool and table/instance block. Must be called once after `activate`.
+    /// Binds the Pascal BAR1 address space (host aperture + USERD window) for
+    /// the runtime's reserved table block and USERD pool. Must be called once
+    /// after `activate`; `bar1_size` must match the activation plan.
     #[inline(never)]
-    pub(crate) fn bind_userd_bar1(
+    pub(crate) fn bind_bar1(
         &mut self,
         bar0: &mut MappedBar0,
         bar1_pa: u64,
         bar1_size: u64,
     ) -> Result<(), StageFError> {
-        let (bar1_fb, userd_pool_fb) = {
+        let (bar1_fb, userd_pool_fb, plan, host) = {
             let _guard = unsafe { (&*(&raw const self.lock)).lock_raise_to_dpc() };
             if !self.published || self.owner.is_empty() {
                 return Err(StageFError::NotPublished);
@@ -917,12 +948,21 @@ impl PreGspRuntime {
             if self.bar1_bound || self.bar1_window.is_mapped() {
                 return Err(StageFError::Bar1(1));
             }
-            (self.bar1_fb, self.userd_pool_fb)
+            (
+                self.bar1_fb,
+                self.userd_pool_fb,
+                self.bar1_plan,
+                self.plan.segments.host_aperture,
+            )
         };
-        let (binding, window) = crate::pascal_mmu::bind_userd_bar1(
+        if plan.is_empty() || pascal_wddm::bar1_plan(bar1_size, host) != Some(plan) {
+            return Err(StageFError::Bar1(2));
+        }
+        let (binding, window) = crate::pascal_mmu::bind_bar1(
             bar0,
             bar1_pa,
             bar1_size,
+            &plan,
             bar1_fb,
             userd_pool_fb,
             USERD_POOL_BYTES,
@@ -933,6 +973,95 @@ impl PreGspRuntime {
         self.bar1_bound = true;
         self.bar1_window = window;
         Ok(())
+    }
+
+    /// `DxgkDdiMapCpuHostAperture` run for the pre-GSP Pascal BAR1 owner:
+    /// validates the host-aperture page range, the local-segment page range
+    /// (against both the caller's `limit` and the published local budget),
+    /// and writes the 64 KiB video-memory PTEs through PRAMIN. IRQL:
+    /// PASSIVE_LEVEL; the caller serializes BAR1 users with `bar1_mutex`.
+    #[inline(never)]
+    pub(crate) fn map_cpu_host_aperture(
+        &mut self,
+        bar0: &mut MappedBar0,
+        aperture_page: u32,
+        segment_page: u64,
+        pages: u32,
+        limit: u64,
+    ) -> Result<(), StageFError> {
+        if !self.published || !self.bar1_bound || self.bar1_fb == 0 || self.bar1_plan.is_empty() {
+            return Err(StageFError::Bar1(1));
+        }
+        if pages == 0
+            || self.bar1_plan.aperture_bytes == 0
+            || self.plan.segments.host_aperture.is_none()
+        {
+            return Err(StageFError::Bar1(2));
+        }
+        let va = u64::from(aperture_page) << 16;
+        let bytes = u64::from(pages) << 16;
+        if va
+            .checked_add(bytes)
+            .is_none_or(|end| end > self.bar1_plan.aperture_bytes)
+        {
+            return Err(StageFError::Bar1(2));
+        }
+        let fb = segment_page
+            .checked_mul(pascal_wddm::BAR1_HOST_PAGE_BYTES)
+            .ok_or(StageFError::Bar1(2))?;
+        let segment_end = fb.checked_add(bytes).ok_or(StageFError::Bar1(2))?;
+        if segment_end > limit || segment_end > self.plan.segments.local_bytes {
+            return Err(StageFError::Bar1(2));
+        }
+        crate::pascal_mmu::write_bar1_ptes64k(
+            bar0,
+            &self.bar1_plan,
+            self.bar1_fb,
+            va,
+            pages,
+            Some(fb),
+        )
+    }
+
+    /// `DxgkDdiUnmapCpuHostAperture` run for the pre-GSP Pascal BAR1 owner:
+    /// validates the host-aperture page range and clears the 64 KiB PTEs
+    /// through PRAMIN. The TLB invalidate is deferred to the next map call, as
+    /// on stock. IRQL: PASSIVE_LEVEL; caller holds `bar1_mutex`.
+    #[inline(never)]
+    pub(crate) fn unmap_cpu_host_aperture(
+        &mut self,
+        bar0: &mut MappedBar0,
+        aperture_page: u32,
+        pages: u32,
+    ) -> Result<(), StageFError> {
+        if !self.published || !self.bar1_bound || self.bar1_fb == 0 || self.bar1_plan.is_empty() {
+            return Err(StageFError::Bar1(1));
+        }
+        if pages == 0
+            || self.bar1_plan.aperture_bytes == 0
+            || self.plan.segments.host_aperture.is_none()
+        {
+            return Err(StageFError::Bar1(2));
+        }
+        let va = u64::from(aperture_page) << 16;
+        let bytes = u64::from(pages) << 16;
+        if va
+            .checked_add(bytes)
+            .is_none_or(|end| end > self.bar1_plan.aperture_bytes)
+        {
+            return Err(StageFError::Bar1(2));
+        }
+        crate::pascal_mmu::write_bar1_ptes64k(bar0, &self.bar1_plan, self.bar1_fb, va, pages, None)
+    }
+
+    /// Invalidates the bound Pascal BAR1 PDB after host-aperture PTE updates
+    /// (HUB_ONLY, all VA). IRQL: PASSIVE_LEVEL; caller holds `bar1_mutex`.
+    #[inline(never)]
+    pub(crate) fn invalidate_bar1(&mut self, bar0: &mut MappedBar0) -> Result<(), StageFError> {
+        if !self.published || !self.bar1_bound || self.bar1_fb == 0 || self.bar1_plan.is_empty() {
+            return Err(StageFError::Bar1(1));
+        }
+        crate::pascal_mmu::invalidate_bar1_pdb(bar0, self.bar1_fb)
     }
 
     fn build_runlist(

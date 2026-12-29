@@ -399,6 +399,40 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
       below 1 TiB (Pascal 40-bit GP entry field); higher VAs fail closed with a faulted
       fence. All PRAMIN/MMIO/runlist/root writes remain host-mocked only; keep
       `Trial\PreGspPublish` disabled on the dock.
+  - Eleventh follow-up (Pascal BAR1 host-aperture table owner + Map/UnmapCpuHostAperture,
+    `[V]` host tests):
+    - `pascal_wddm`: `bar1_host_aperture(bar1_pa, bar1_size)` (top 32 MiB reserve, local
+      segment `DXGK_CPUHOSTAPERTURE`; 256 MiB BAR1 -> 224 MiB / 0xE00 64 KiB pages),
+      `bar1_plan` (span, aperture, USERD VA at the aperture end or 2 MiB fallback, 512 MiB
+      chunks, table bytes), Pascal v2 BAR1 PDE3/PD2/PD1/dual-PDE0 big+small/64 KiB+4 KiB PTE
+      encoders and `bar1_pte64k_address`.
+    - Table owner: activation allocates the 64 KiB-aligned BAR1 table block (PDE1/PDE0/PTE
+      pages, one 64 KiB big-page table per chunk, 4 KiB small table, 4 KiB instance block)
+      from the persistent VRAM owner; `pascal_mmu::bind_bar1` fills it through PRAMIN
+      (dual-PDE0 batch writes), writes the instance PDB + whole-span VA limit, binds
+      `0x1704`, invalidates the BAR1 PDB HUB_ONLY, maps the USERD window at
+      `bar1_pa + userd_va` and publishes `0x2254 = bit 28 | userd_va >> 12`.
+      `write_bar1_ptes64k` maps/clears contiguous 64 KiB video PTEs with up-front bounds
+      validation. The 2 MiB dual PDE0 slot containing `userd_va` has only the small-table
+      half so the 4 KiB USERD mapping cannot collide with the big-page host aperture.
+    - `pre_gsp_publish` now publishes the host aperture in the local segment plan and
+      `query_segments` emits the Modern descriptor's CPU host-aperture physical/pages and
+      `0x2000` flag. `DxgkDdiMapCpuHostAperture`/`UnmapCpuHostAperture` pre-GSP branches
+      validate aperture/segment ranges and budgets, write/clear big-page PTEs through PRAMIN,
+      invalidate the BAR1 PDB once per map (unmap deferred as on stock), update
+      `wddm_state` CPU-aperture bytes, and log `HostApMap`/`HostApUnmap`/`HostApMapErr`/
+      `HostApUnmapErr`; stop/unpublish restores `0x1704`/`0x2254` and unmaps the window.
+      `PreGspBar1` now logs `[1, userd_pool_fb, userd_va, bar1_table_fb]`.
+    - Host tests: core `pascal_wddm` 13 (BAR1 plan/encoders/PTE addresses); miniport
+      `pascal_mmu` 13 (full-address PRAMIN table layout, geometry checks, PTE
+      map/clear/validation, bind/rollback/restore); `stage_f` host-aperture owner lifecycle;
+      `contracts` published host-aperture segment fields and full
+      `DxgkDdiMapCpuHostAperture`/`DxgkDdiUnmapCpuHostAperture` PTE/invalidate/counter flow
+      (483 miniport tests total).
+    - Live caveat: PRAMIN/MMIO/BAR1 table and host-aperture DDI paths remain host-mocked
+      only; the host aperture is published for a 256 MiB BAR1 as 224 MiB with the USERD 4 KiB
+      page at 224 MiB, but no real hardware has walked these tables yet. Keep
+      `Trial\PreGspPublish` disabled on the dock.
 - Gap: the six-client PMU ACR shadow, SEC2 runner/PMU start and VRAM owner are staged/wired
   offline, but live hardware readiness still needs exclusive framebuffer ownership/display
   reservation policy, kernel DMA/IOMMU + BAR2/PRAMIN ownership, and hardware verification of
@@ -549,6 +583,17 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
   -> `QueryCurrentFence` -> DestroyContext runlist removal, Python gate tests, release `.sys`
   770,048 bytes SHA-256
   `9c2d03abe30cd4a30eaaedfdb08addc2392f144e67b7a47f993351140d12bb89`, PE gate `passed: true`,
+  largest stack 888 B, 0 SIMD, 0 errors; kernel build has only the pre-existing LNK4216
+  linker-info warning). `Trial\PreGspPublish` remains host-tested only and is not enabled on
+  the dock.
+- Validation after Pascal BAR1 host-aperture table owner + Map/UnmapCpuHostAperture
+  (`[V]`, `target\validate-after-pascal-bar1-aperture.log`): `tools\validate_all.ps1` with
+  LLVM on `PATH` **ALL 6/6 GATES PASSED** (fmt, clippy `-D warnings`, workspace lib 6119
+  passed / 164 ignored incl. 13 `mmu::pascal_wddm` tests, miniport 483 tests incl. BAR1 table
+  layout/PTE map-clear/bind/rollback/restore, host-aperture owner lifecycle, published
+  host-aperture segment fields and the `DxgkDdiMapCpuHostAperture`/`UnmapCpuHostAperture`
+  contract, Python gate tests, release `.sys` 775,168 bytes SHA-256
+  `9b59ee15d648556bfb0f969ceef5546557f0726a7d52c5cf76c02602bbe467e1`, PE gate `passed: true`,
   largest stack 888 B, 0 SIMD, 0 errors; kernel build has only the pre-existing LNK4216
   linker-info warning). `Trial\PreGspPublish` remains host-tested only and is not enabled on
   the dock.

@@ -133,7 +133,19 @@ fn activate_retains_owner_and_reserves_only_the_driver_vram_window() {
         assert_eq!(page & 0xfff, 0);
     }
     assert!(system.userd_fb + 4096 <= 4 << 30);
-    assert!(runtime.bar1_fb() + 6 * 4096 <= 4 << 30);
+    let bar1_plan = runtime.bar1_plan();
+    assert_eq!(bar1_plan.span, 256 << 20);
+    assert_eq!(bar1_plan.aperture_bytes, 0);
+    assert_eq!(
+        bar1_plan.userd_va,
+        nv_win_core::mmu::pascal_wddm::BAR1_USERD_FALLBACK_VA
+    );
+    assert_eq!(bar1_plan.chunks, 1);
+    assert_eq!(bar1_plan.table_bytes, 0x20000);
+    assert_eq!(bar1_plan.allocation_bytes(), 0x22000);
+    assert_eq!(runtime.bar1_userd_va(), bar1_plan.userd_va);
+    assert_eq!(runtime.bar1_fb() & 0xffff, 0);
+    assert!(runtime.bar1_fb() + bar1_plan.allocation_bytes() <= 4 << 30);
     assert!(!runtime.bar1_bound());
     let after_pages = runtime.owner_free_ranges().to_vec();
 
@@ -385,14 +397,27 @@ fn channel_root_tables_share_per_root_and_bar1_userd_drives_submission() {
         Err(StageFError::Submit(1))
     );
     runtime
-        .bind_userd_bar1(&mut mapped, 0x5000_0000, 256 << 20)
+        .bind_bar1(&mut mapped, 0x5000_0000, 256 << 20)
         .unwrap();
     assert!(runtime.bar1_bound());
-    let instance_fb = runtime.bar1_fb() + 5 * 4096;
+    let plan = runtime.bar1_plan();
+    let instance_fb = plan.instance_fb(runtime.bar1_fb());
     let block = (1u32 << 31) | (((instance_fb >> 12) as u32) & 0x0fff_ffff);
     assert_eq!(mapped.read32(0x1704).unwrap(), block);
-    assert_eq!(mapped.read32(0x2254).unwrap(), (1 << 28) | 0x200);
+    assert_eq!(
+        mapped.read32(0x2254).unwrap(),
+        (1 << 28) | ((plan.userd_va >> 12) as u32 & 0x0fff_ffff)
+    );
     assert_eq!(runtime.bar1_window_word(0x8c), Some(0));
+    // No host aperture was published for this plan: map/unmap fail closed.
+    assert_eq!(
+        runtime.map_cpu_host_aperture(&mut mapped, 0, 0, 1, local),
+        Err(StageFError::Bar1(2))
+    );
+    assert_eq!(
+        runtime.unmap_cpu_host_aperture(&mut mapped, 0, 1),
+        Err(StageFError::Bar1(2))
+    );
 
     // First submission: system slot is privileged (PRIV bit 8), entry 0.
     let first = runtime
@@ -603,6 +628,179 @@ fn channel_root_tables_share_per_root_and_bar1_userd_drives_submission() {
     runtime.unpublish(&mut mapped);
     assert!(runtime.is_empty());
     assert!(!runtime.bar1_bound());
+    assert_eq!(mapped.read32(0x1704).unwrap(), 0);
+    assert_eq!(mapped.read32(0x2254).unwrap(), 0);
+    unsafe { mapped.unmap() };
+}
+
+#[test]
+fn bar1_host_aperture_owner_maps_unmaps_and_invalidates_big_pages() {
+    use nv_win_core::gpu::legacy_hal::mmu_v2_pascal;
+    use nv_win_core::mmu::pascal_wddm;
+    const BAR1_PA: u64 = 0x5000_0000;
+    const BAR1_SIZE: u64 = 256 << 20;
+    let bar = PciResourceBar {
+        bar_index: 0,
+        flags: 0,
+        physical_address: 0x2000_0000,
+        size: 0x0080_0000,
+    };
+    let mut mapped = unsafe { MappedBar0::map(bar) }.expect("mock MmMapIoSpace allocates");
+    mapped.write32(0x0002_240c, 2).unwrap();
+    mapped.write32(0x0010_0ce0, 0x2b).unwrap();
+    mapped.write32(0x0012_006c, 2).unwrap();
+    mapped.write32(0x0010_0cd0, 7).unwrap();
+    mapped.write32(0x0010_0cd4, 5).unwrap();
+    let host = pascal_wddm::bar1_host_aperture(BAR1_PA, BAR1_SIZE).unwrap();
+    let (plan, owner) = PreGspRuntime::prepare_owned(
+        &mut mapped,
+        BAR1_SIZE,
+        16 << 30,
+        Some(host),
+        wddm_plan::GP107_RESERVED_BYTES,
+    )
+    .unwrap();
+    let local = plan.segments.local_bytes;
+    assert_eq!(plan.segments.host_aperture, Some(host));
+    let mut runtime = PreGspRuntime::default();
+    runtime.activate(plan, owner).unwrap();
+    let bar1 = runtime.bar1_plan();
+    assert_eq!(bar1.span, BAR1_SIZE);
+    assert_eq!(bar1.aperture_bytes, 224 << 20);
+    assert_eq!(bar1.userd_va, 224 << 20);
+    assert_eq!(bar1.userd_pde0_index(), 112);
+    assert_eq!(runtime.bar1_userd_va(), 224 << 20);
+    assert_eq!(bar1.allocation_bytes(), 0x22000);
+    assert_eq!(runtime.bar1_fb() & 0xffff, 0);
+
+    // Mapping needs the bound BAR1 owner; a mismatched BAR1 size is refused.
+    assert_eq!(
+        runtime.map_cpu_host_aperture(&mut mapped, 0, 0, 1, local),
+        Err(StageFError::Bar1(1))
+    );
+    assert_eq!(
+        runtime.bind_bar1(&mut mapped, BAR1_PA, 64 << 20),
+        Err(StageFError::Bar1(2))
+    );
+    assert_eq!(
+        runtime.bind_bar1(&mut mapped, 0, BAR1_SIZE),
+        Err(StageFError::Bar1(2))
+    );
+    mapped.write32(0x0010_0c80, 0x0020_8001).unwrap();
+    runtime.bind_bar1(&mut mapped, BAR1_PA, BAR1_SIZE).unwrap();
+    assert_eq!(
+        mapped.read32(0x2254).unwrap(),
+        (1 << 28) | ((bar1.userd_va >> 12) as u32)
+    );
+    assert_eq!(runtime.bar1_window_word(0x8c), Some(0));
+    assert!(runtime.bar1_window_word(0x1000).is_none());
+
+    let pramin = |address: u64| 0x0070_0000u32 + (address & 0xffff) as u32;
+    let read_pte = |mapped: &MappedBar0, address: u64| {
+        u64::from(nv_win_core::gpu::MmioAccess::read32(
+            mapped,
+            pramin(address),
+        )) | (u64::from(nv_win_core::gpu::MmioAccess::read32(
+            mapped,
+            pramin(address) + 4,
+        )) << 32)
+    };
+    let tables_fb = runtime.bar1_fb();
+    let pte_address = |va: u64| {
+        pascal_wddm::bar1_pte64k_address(tables_fb, bar1.chunks, va).expect("PTE address")
+    };
+
+    // Two contiguous aperture pages map consecutive segment pages.
+    assert_eq!(
+        runtime.map_cpu_host_aperture(&mut mapped, 2, 10, 2, local),
+        Ok(())
+    );
+    assert_eq!(
+        read_pte(&mapped, pte_address(2 << 16)),
+        pascal_wddm::bar1_pte_64k(10 << 16).unwrap()
+    );
+    assert_eq!(
+        read_pte(&mapped, pte_address(3 << 16)),
+        pascal_wddm::bar1_pte_64k(11 << 16).unwrap()
+    );
+    // A second, non-adjacent page maps independently.
+    assert_eq!(
+        runtime.map_cpu_host_aperture(&mut mapped, 7, 20, 1, local),
+        Ok(())
+    );
+    assert_eq!(
+        read_pte(&mapped, pte_address(7 << 16)),
+        pascal_wddm::bar1_pte_64k(20 << 16).unwrap()
+    );
+    // Out-of-aperture and out-of-segment requests fail before any write.
+    for (aperture_page, segment_page, pages, limit) in [
+        (3584u32, 0u64, 1u32, local), // first page past 224 MiB
+        (3583, 0, 2, local),          // run crosses aperture end
+        (4, local >> 16, 1, local),   // segment past local budget
+        (4, 0, 1, 0),                 // caller limit too small
+        (4, 0, 0, local),             // zero pages
+        (u32::MAX, 0, 1, local),      // overflow
+    ] {
+        assert_eq!(
+            runtime.map_cpu_host_aperture(&mut mapped, aperture_page, segment_page, pages, limit),
+            Err(StageFError::Bar1(2)),
+            "aperture {aperture_page} segment {segment_page} pages {pages} limit {limit}"
+        );
+    }
+    assert_eq!(
+        read_pte(&mapped, pte_address(2 << 16)),
+        pascal_wddm::bar1_pte_64k(10 << 16).unwrap(),
+        "a rejected map must not disturb an existing PTE"
+    );
+
+    // Map callers invalidate the BAR1 PDB (HUB_ONLY, all VA).
+    mapped
+        .write32(mmu_v2_pascal::NV_PFB_PRI_MMU_INVALIDATE_PDB, 0x55)
+        .unwrap();
+    mapped
+        .write32(mmu_v2_pascal::NV_PFB_PRI_MMU_INVALIDATE, 0)
+        .unwrap();
+    assert_eq!(runtime.invalidate_bar1(&mut mapped), Ok(()));
+    assert_eq!(
+        mapped
+            .read32(mmu_v2_pascal::NV_PFB_PRI_MMU_INVALIDATE_PDB)
+            .unwrap(),
+        ((tables_fb >> 12) as u32) << 4
+    );
+    assert_eq!(
+        mapped
+            .read32(mmu_v2_pascal::NV_PFB_PRI_MMU_INVALIDATE_UPPER_PDB)
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        mapped
+            .read32(mmu_v2_pascal::NV_PFB_PRI_MMU_INVALIDATE)
+            .unwrap(),
+        0x8000_00c5
+    );
+
+    // Unmap clears the PTEs and rejects ranges past the aperture.
+    assert_eq!(runtime.unmap_cpu_host_aperture(&mut mapped, 2, 2), Ok(()));
+    assert_eq!(read_pte(&mapped, pte_address(2 << 16)), 0);
+    assert_eq!(read_pte(&mapped, pte_address(3 << 16)), 0);
+    assert_eq!(
+        read_pte(&mapped, pte_address(7 << 16)),
+        pascal_wddm::bar1_pte_64k(20 << 16).unwrap()
+    );
+    assert_eq!(
+        runtime.unmap_cpu_host_aperture(&mut mapped, 3584, 1),
+        Err(StageFError::Bar1(2))
+    );
+    assert_eq!(
+        runtime.unmap_cpu_host_aperture(&mut mapped, 0, 0),
+        Err(StageFError::Bar1(2))
+    );
+
+    // Unpublish restores the registers and drops the BAR1 plan/owner.
+    runtime.unpublish(&mut mapped);
+    assert!(runtime.is_empty());
+    assert!(runtime.bar1_plan().is_empty());
     assert_eq!(mapped.read32(0x1704).unwrap(), 0);
     assert_eq!(mapped.read32(0x2254).unwrap(), 0);
     unsafe { mapped.unmap() };

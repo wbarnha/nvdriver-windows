@@ -439,7 +439,8 @@ count)` publishes the same descriptors for types 2/5/11 from a `SegmentPlan` wit
 R620 `coherent_aperture_bytes` check or an RM session (null/short/bad-type arguments return
 `INVALID_PARAMETER`); it is available to the future Pascal `query_segments` branch and is
 covered by host tests. StartDevice calls the hook only when `Trial\PreGspStageF` is present
-and passes `ctx.bar1.host_aperture()`; the path only reads registers and writes klog records
+and passes `nv_win_core::mmu::pascal_wddm::bar1_host_aperture(ctx.bar1_pa, ctx.bar1_size)`
+(`Some` for a BAR1 large enough, e.g. 224 MiB aperture on a 256 MiB BAR1); the path only reads registers and writes klog records
 — no adapter, segment, VidMm allocation or DXGK callback result changes, and StartDevice
 still returns Code 43. Host tests cover the 4 GiB plan (`local_span`/`division` reference
 fields), segment budgets/descriptors in all three formats, the dxgk writer, unreadable VRAM
@@ -458,8 +459,9 @@ system_memory_bytes }`; `GP107_RESERVED_BYTES = 256 MiB` leaves a 4 GiB GP107 bo
 unpublished default) is stored in `WddmAdapterContext::pre_gsp`. With `Trial\PreGspPublish`
 present, `pre_gsp_publish` requires a POSTed card (read-only `PreGspStateProbe`), runs the
 reversible `FbOwner::discover` selector probe (the owner is retained on activation), builds the plan from
-`ctx.bar1_size`, `rm_server.system_memory_bytes` and `ctx.bar1.host_aperture()` (currently
-`None` until a Pascal BAR1 table owner exists, so no host aperture is published), runs the
+`ctx.bar1_size`, `rm_server.system_memory_bytes` and
+`pascal_wddm::bar1_host_aperture(ctx.bar1_pa, ctx.bar1_size)` (256 MiB BAR1 -> 224 MiB
+host aperture, published in the Modern local-segment descriptor), runs the
 read-only VBIOS probes, sets `ctx.adapter.identity`, `rm_server.set_vram_total(fb_bytes)`,
 `ctx.fb_bytes = fb_bytes`, `reservation_extra = 0`, `preemption_caps` from
 `native_preemption_for_model`, resets the interrupt vector map to zero (no GSP/DPC/engine
@@ -481,6 +483,42 @@ start begins unpublished. The `UMDRIVERPRIVATE` wide-memory fallback uses the po
 128-bit, 4 GiB, clocks/power unreported pending a stock capture). Host tests cover the
 publication plan, posted/VRAM/BAR1 failure codes, reversible selector restore, published
 segment descriptors with no R620 identity, and GP107 specs.
+
+**Pascal BAR1 host-aperture table owner + WDDM host-aperture DDIs (`[V]` host tests, behind
+`Trial\PreGspPublish`):** `nv_win_core::mmu::pascal_wddm` gains `bar1_host_aperture(bar1_pa,
+bar1_size)` (2 MiB-aligned span, top 32 MiB reserve, `HostAperture { physical: bar1_pa, pages
+}`, 224 MiB for a 256 MiB BAR1), `bar1_plan(bar1_bytes, host)` (`Bar1Plan { span,
+aperture_bytes, userd_va, chunks, table_bytes }`, USERD at `aperture_bytes` when a host
+aperture is published and at the 2 MiB fallback otherwise), Pascal v2 BAR1 PDE3/PD2/PD1/dual
+PDE0 big/small/64 KiB and 4 KiB PTE encoders, and `bar1_pte64k_address`. The plan covers the
+full BAR1 span in 512 MiB chunks; table layout is `mmu::bar1::Tables` (PD3/PD2/PD1/PD0 pages,
+one 64 KiB big-page table per chunk) followed by a 4 KiB small-page table and the 4 KiB
+instance block. The 2 MiB dual PDE0 slot containing `userd_va` has no big half and points its
+small half at the small table, so the USERD 4 KiB mapping cannot conflict with the big-page
+host aperture. Activation reserves that whole allocation 64 KiB-aligned plus the 4 KiB USERD
+pool from the persistent VRAM owner. `pascal_mmu::bind_bar1` zeroes and fills the tables
+through PRAMIN (under the global `PRAMIN_LOCK`, batched dual-PDE0/PTE writes), writes the
+instance PDB (video, VER2 + 64 KiB, whole-span VA limit `span - 1`), binds
+`BAR1_BLOCK` (`0x1704` = bit 31 | instance >> 12), invalidates the BAR1 PDB with HUB_ONLY
+(`0x100cb8`/`0x100cec`/`0x100cbc`, `sys_membar`, ack 1, bounded FIFO poll), maps the BAR1
+USERD window at `bar1_pa + userd_va`, and publishes `BAR1_USERD_BASE` (`0x2254` = bit 28 |
+`userd_va >> 12`). `write_bar1_ptes64k` maps (`fb = Some`) or clears (`None`) contiguous
+64 KiB big-page PTEs for one run with all bounds validated before the first write. On a
+published pre-GSP adapter `DxgkDdiMapCpuHostAperture` validates each run against the published
+aperture, the local segment budget and the caller's limit, writes the big-page PTEs, then
+invalidates the BAR1 PDB once; `DxgkDdiUnmapCpuHostAperture` clears the PTEs and defers the
+invalidate to the next map call, matching stock. Both update
+`wddm_state.add_cpu_aperture_bytes`/`sub_cpu_aperture_bytes` and log `HostApMap`/
+`HostApUnmap`/`HostApMapErr`/`HostApUnmapErr`; `DxgkDdiStopDevice`/`unpublish` restores the
+previous `0x1704`/`0x2254` values and unmaps the window. Host tests cover the plan and
+encoders (core `pascal_wddm` 13), full table/instance layout via a full-address PRAMIN
+recorder, PTE map/clear/validation, BAR1 bind/rollback/restore, the pre-GSP owner
+map/unmap/invalidate lifecycle, published segment host-aperture fields, and the
+`DxgkDdiMapCpuHostAperture`/`DxgkDdiUnmapCpuHostAperture` DDI contract (miniport 483 tests).
+Validation: `target\validate-after-pascal-bar1-aperture.log` ALL 6/6 gates passed; `.sys`
+775,168 bytes SHA-256 `9b59ee15d648556bfb0f969ceef5546557f0726a7d52c5cf76c02602bbe467e1`,
+largest stack 888 B, 0 SIMD. Still host-mocked only: `Trial\PreGspPublish` is not approved for
+the dock.
 
 **Stage F persistent VRAM owner + Pascal MMU/PTE backing landed (`[V]` host tests, still behind
 `Trial\PreGspPublish`):** `PreGspRuntime::prepare_owned` returns the live `FbOwner`;
@@ -527,11 +565,10 @@ enables CCSR (`ccsr_bind_mmio`/`ccsr_enable_mmio`, polling enabled, unbinds on f
 records the slot and logs `PreGspRoot`/`PreGspChan`. `DxgkDdiDestroyContext` disables and
 unbinds CCSR, clears the slot's PTEs when the root table set is shared (or clears the root
 PDE2 entry and releases the table set when the last user leaves), returns the slot pages
-to the owner and logs `PreGspChan`. `PreGspPublish` also binds the Pascal BAR1 USERD region
-(`BAR1_BLOCK` `0x1704`, 5-page VRAM page table + instance block, per-PDB HUB_ONLY TLB
-invalidate, `BAR1_USERD_BASE` `0x2254` = 2 MiB, BAR1 window mapped at 2 MiB) and logs
-`PreGspBar1`; stop/unpublish restores the previous `0x1704`/`0x2254` registers and unmaps
-the window. `PreGspRuntime::submit_command` / `DxgkDdiSubmitCommand` for a published
+to the owner and logs `PreGspChan`. `PreGspPublish` also binds the unified Pascal BAR1
+host-aperture/USERD table owner (see the BAR1 host-aperture paragraph above), logs
+`PreGspBar1` with the dynamic `userd_va`, and restores the previous `0x1704`/`0x2254`
+registers plus unmaps the window on stop/unpublish. `PreGspRuntime::submit_command` / `DxgkDdiSubmitCommand` for a published
 pre-GSP adapter reads `GP_GET` through PRAMIN, encodes the `NVC06F_GP_ENTRY`, writes it into
 the GPFIFO ring through PRAMIN, flushes posted writes, rings the Pascal doorbell by writing
 `GP_PUT` through the BAR1 USERD window and queues the WDDM fence; a zero-length submission
@@ -554,9 +591,9 @@ runlist. `gp106_bootstrap::Heap::release_range` / `FbOwner::release_range` allow
 release without long-lived tokens. Still open for live Stage F: engine/FIFO/GR discovery and
 hardware interrupts (the channel is published on runlist 0 and completes from `GP_GET`
 polling only), per-PDB targeted TLB invalidation for the WDDM channels, 2 MiB Pascal big
-pages, WPR/display ranges excluded from the Windows segment, a Pascal BAR1 host-aperture
-table owner for the WDDM local segment (currently `None`), and a non-zero GPU UUID;
-`Trial\PreGspPublish` is host-tested only and must not be enabled on the dock until the
+pages, WPR/display ranges excluded from the Windows segment, live verification of the
+Pascal BAR1 host-aperture table owner / host-aperture DDIs (host-tested), and a non-zero
+GPU UUID; `Trial\PreGspPublish` is host-tested only and must not be enabled on the dock until the
 hardware test plan's prerequisite stages are reviewed.
 
 ## 4. Stage gates and logging
@@ -588,10 +625,14 @@ plan `[1, fb_bytes, reference_local_span, reference_division_own]` or `[0, code,
 aperture_bytes, flags]` or `[0, code, detail, 0]`). With `Trial\PreGspPublish` also present:
 `PreGspIntr` `[intr_trial_on, bar1_bound, host_present, 16]`, `PreGspPub` (publication result
 `[1, fb_bytes, local_bytes, aperture_bytes]` or `[0, code, detail, 0]` with code 4 not
-published / 5 VRAM reserve / 6 root shim / 7 BAR1 USERD binding / 8 channel submission / 9
-runlist submission), `PreGspVram` `[system_shim_fb, local_bytes, fb_bytes, owner_bytes]`,
-`PreGspBar1` (binding `[1, userd_pool_fb, 0x200000, bar1_table_fb]`, restore failure
-`[0, previous_block, previous_userd, 0]`, or failure `[0, code, detail, bar1_pa]`),
+published / 5 VRAM reserve / 6 root shim / 7 BAR1 host-aperture/USERD binding / 8 channel
+submission / 9 runlist submission), `PreGspVram` `[system_shim_fb, local_bytes, fb_bytes,
+owner_bytes]`, `PreGspBar1` (binding `[1, userd_pool_fb, userd_va, bar1_table_fb]`, where
+`userd_va` is the published host-aperture end (224 MiB for a 256 MiB BAR1) or `0x200000`
+without a host aperture; restore failure `[0, previous_block, previous_userd, 0]`, or failure
+`[0, code, detail, bar1_pa]`), `HostApMap` (first 24 calls: `[first_aperture_page, first_segment_page, count, segment_id]`),
+`HostApUnmap` (first 24 calls: `[first_aperture_page, count, 0, 0]`) and
+`HostApMapErr`/`HostApUnmapErr` on a rejected run or BAR1 invalidate failure,
 `PreGspRoot` (per-context root shim result `[1, h_context, root_pa, shim_fb]` or
 `[0, code, detail, 0]`), `PreGspRunlist` (success `[1, entries, runlist_fb, 0]`, failure
 `[0, code<<32 | detail, 0, 0]`), `PreGspSub` (success `[1, fence<<32 | channel, put, va]`,

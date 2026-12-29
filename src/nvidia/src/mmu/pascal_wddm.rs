@@ -12,6 +12,12 @@ use super::update::{Entry, Level, Placement, Policy, Tables, Update, Written};
 use crate::gpu::legacy_hal::mmu_v2_pascal::{
     self, Aperture as PdeAperture, PdeMultiParams, PdeSingleParams, PteAperture, PteParams,
 };
+use crate::mmu::bar1::{
+    self as bar1_fmt, Tables as Bar1Tables, BIG_PAGE as BAR1_BIG_PAGE,
+    CHUNK_BYTES as BAR1_CHUNK_BYTES, MAX_BYTES as BAR1_MAX_BYTES,
+};
+use crate::mmu::host_aperture;
+use crate::segments::HostAperture;
 
 /// `DXGK_GPUMMUCAPS` flags for the pre-GSP Pascal CPU path: read-only, zero
 /// PTE, explicit invalidation, cache-coherent, 64 KiB dual PTE. Large (2 MiB)
@@ -333,6 +339,223 @@ pub fn channel_slot_ptes(
         userd_address: pte_page + offset + 8,
         userd_word,
     })
+}
+
+/// Pascal BAR1 64 KiB big-page size and the 4 KiB page used by the driver's
+/// USERD pool window at the start of the private part of BAR1.
+pub const BAR1_HOST_PAGE_BYTES: u64 = 0x1_0000;
+pub const BAR1_USERD_PAGE_BYTES: u64 = PAGE_BYTES;
+/// Per-chunk 64 KiB big-page table area (256 PDE0 slots x 32 entries x 8 B)
+/// and the small 4 KiB table page that holds the driver USERD mapping.
+pub const BAR1_SMALL_TABLE_BYTES: u64 = PAGE_BYTES;
+/// Pascal BAR1 instance block page (PDB words at `+0x200`, VA limit `+0x208`).
+pub const BAR1_INSTANCE_BYTES: u64 = PAGE_BYTES;
+/// Host aperture and USERD boundaries are 2 MiB aligned so the 2 MiB dual PDE0
+/// slot containing the USERD small table never overlaps the big-page host
+/// aperture range.
+pub const BAR1_SLOT_ALIGN: u64 = 0x20_0000;
+/// BAR1 virtual address of the USERD pool when no CPU host aperture is
+/// published (matches the earlier minimal USERD binding).
+pub const BAR1_USERD_FALLBACK_VA: u64 = 0x20_0000;
+
+/// Host aperture computed for a Pascal BAR1 resource: the top 32 MiB of the
+/// (up to 32 GiB) BAR1 span stays private to the driver, the rest is the
+/// WDDM local-segment CPU host aperture (`[0, aperture)` in 64 KiB pages).
+pub fn bar1_host_aperture(bar1_pa: u64, bar1_size: u64) -> Option<HostAperture> {
+    if bar1_pa == 0 {
+        return None;
+    }
+    let span = bar1_size.min(BAR1_MAX_BYTES) & !(BAR1_SLOT_ALIGN - 1);
+    if span == 0 {
+        return None;
+    }
+    let aperture = host_aperture::aperture_bytes(span, false, false)? & !(BAR1_HOST_PAGE_BYTES - 1);
+    let pages = u32::try_from(aperture >> 16).ok()?;
+    Some(HostAperture {
+        physical: bar1_pa,
+        pages,
+    })
+}
+
+/// Geometry of the Pascal BAR1 address space: host aperture range, driver
+/// USERD window and the `mmu::bar1::Tables` page-table block (PD3/PD2/PD1/PD0
+/// pages plus one 64 KiB big-table block per 512 MiB chunk, Pascal v2 encoded
+/// by the caller). The 4 KiB USERD small-page table and the instance block
+/// follow the table block at `table_bytes` and `table_bytes + 4 KiB`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Bar1Plan {
+    pub span: u64,
+    pub aperture_bytes: u64,
+    pub userd_va: u64,
+    pub chunks: usize,
+    pub table_bytes: u64,
+}
+
+impl Bar1Plan {
+    pub const EMPTY: Self = Self {
+        span: 0,
+        aperture_bytes: 0,
+        userd_va: 0,
+        chunks: 0,
+        table_bytes: 0,
+    };
+
+    pub const fn is_empty(&self) -> bool {
+        self.span == 0
+    }
+
+    /// Offset of the 4 KiB small-page table (USERD mapping) from the table base.
+    pub const fn small_table_offset(&self) -> u64 {
+        self.table_bytes
+    }
+
+    /// Offset of the 4 KiB BAR1 instance block from the table base.
+    pub const fn instance_offset(&self) -> u64 {
+        self.table_bytes + BAR1_SMALL_TABLE_BYTES
+    }
+
+    /// Total VRAM bytes the BAR1 table block, small table and instance occupy.
+    pub const fn allocation_bytes(&self) -> u64 {
+        self.table_bytes + BAR1_SMALL_TABLE_BYTES + BAR1_INSTANCE_BYTES
+    }
+
+    pub const fn small_table_fb(&self, tables_fb: u64) -> u64 {
+        tables_fb + self.small_table_offset()
+    }
+
+    pub const fn instance_fb(&self, tables_fb: u64) -> u64 {
+        tables_fb + self.instance_offset()
+    }
+
+    /// PD1 index (chunk) containing the USERD window.
+    pub const fn userd_pde0_chunk(&self) -> usize {
+        (self.userd_va >> 29) as usize
+    }
+
+    /// PDE0 index within that chunk's PD0 page containing the USERD window.
+    pub const fn userd_pde0_index(&self) -> usize {
+        ((self.userd_va >> 21) & 0xff) as usize
+    }
+
+    /// First 4 KiB PTE index in the small-page table mapping the USERD pool.
+    pub const fn userd_pte_index(&self) -> usize {
+        ((self.userd_va >> 12) & 0x1ff) as usize
+    }
+}
+
+/// Builds the Pascal BAR1 plan for a BAR1 of `bar1_bytes` and an optional
+/// published host aperture. With a host aperture the driver USERD 4 KiB page
+/// sits at `aperture_bytes` inside the private reserve; without one it sits at
+/// [`BAR1_USERD_FALLBACK_VA`]. `None` when BAR1 cannot hold the USERD page,
+/// the host aperture is not 2 MiB aligned, or the span is invalid.
+pub fn bar1_plan(bar1_bytes: u64, host: Option<HostAperture>) -> Option<Bar1Plan> {
+    let span = bar1_bytes.min(BAR1_MAX_BYTES) & !(BAR1_SLOT_ALIGN - 1);
+    if span == 0 {
+        return None;
+    }
+    let (aperture_bytes, userd_va) = match host {
+        Some(host) => {
+            if host.physical == 0 || host.pages == 0 {
+                return None;
+            }
+            let aperture = u64::from(host.pages) << 16;
+            if aperture < BAR1_USERD_FALLBACK_VA || aperture % BAR1_SLOT_ALIGN != 0 {
+                return None;
+            }
+            (aperture, aperture)
+        }
+        None => (0, BAR1_USERD_FALLBACK_VA),
+    };
+    if userd_va % BAR1_SLOT_ALIGN != 0 {
+        return None;
+    }
+    let end = userd_va.checked_add(BAR1_USERD_PAGE_BYTES)?;
+    if end > span {
+        return None;
+    }
+    let chunks = usize::try_from(span.div_ceil(BAR1_CHUNK_BYTES)).ok()?;
+    if chunks == 0 || chunks > (BAR1_MAX_BYTES / BAR1_CHUNK_BYTES) as usize {
+        return None;
+    }
+    let layout = Bar1Tables::new(BAR1_BIG_PAGE, chunks)?;
+    let table_bytes = layout.bytes();
+    // The allocation must also leave room for the small table and instance page.
+    let _ = table_bytes
+        .checked_add(BAR1_SMALL_TABLE_BYTES)?
+        .checked_add(BAR1_INSTANCE_BYTES)?;
+    Some(Bar1Plan {
+        span,
+        aperture_bytes,
+        userd_va,
+        chunks,
+        table_bytes,
+    })
+}
+
+/// VRAM address of the 64 KiB big-page PTE for `va` in a BAR1 table block at
+/// `tables_fb`. `None` when the table block geometry or `va` is invalid.
+pub fn bar1_pte64k_address(tables_fb: u64, chunks: usize, va: u64) -> Option<u64> {
+    let tables = Bar1Tables::new(tables_fb, chunks)?;
+    let slot = bar1_fmt::slot(va)?;
+    tables.entry(slot)
+}
+
+/// Pascal PDE3 entry 0 pointing at the PD2 page in the VRAM aperture.
+pub fn bar1_pde3_entry(pd2_fb: u64) -> Result<u64, Error> {
+    encode_single(pd2_fb, PdeAperture::VideoMemory)
+}
+
+/// Pascal PDE2 entry 0 pointing at the PD1 page in the VRAM aperture.
+pub fn bar1_pde2_entry(pd1_fb: u64) -> Result<u64, Error> {
+    encode_single(pd1_fb, PdeAperture::VideoMemory)
+}
+
+/// Pascal PDE1 entry pointing at one chunk's PD0 page in the VRAM aperture.
+pub fn bar1_pde1_entry(pd0_fb: u64) -> Result<u64, Error> {
+    encode_single(pd0_fb, PdeAperture::VideoMemory)
+}
+
+/// Pascal dual PDE0 big-page half word pointing at a 256-byte aligned 32-entry
+/// 64 KiB PTE table in the VRAM aperture (the small-page half stays 0).
+pub fn bar1_pde0_big_entry(big_table_fb: u64) -> Result<u64, Error> {
+    if big_table_fb == 0
+        || big_table_fb & 0xff != 0
+        || big_table_fb
+            .checked_add(32 * 8)
+            .is_none_or(|end| end > 1u64 << 37)
+    {
+        return Err(Error::Bounds);
+    }
+    let (word0, _) = encode_dual(Some((big_table_fb, PdeAperture::VideoMemory)), None)?;
+    Ok(word0)
+}
+
+/// Pascal dual PDE0 small-page half word pointing at a 4 KiB aligned 512-entry
+/// 4 KiB PTE table in the VRAM aperture (the big-page half stays 0).
+pub fn bar1_pde0_small_entry(small_table_fb: u64) -> Result<u64, Error> {
+    encode_dual(None, Some((small_table_fb, PdeAperture::VideoMemory))).map(|pair| pair.1)
+}
+
+/// Pascal v2 PTE for one 64 KiB big page of video memory at `phys_fb`.
+pub fn bar1_pte_64k(phys_fb: u64) -> Result<u64, Error> {
+    encode_leaf(
+        phys_fb,
+        BAR1_HOST_PAGE_BYTES,
+        LeafAperture::Video,
+        false,
+        true,
+    )
+}
+
+/// Pascal v2 PTE for one 4 KiB small page of video memory at `phys_fb`.
+pub fn bar1_pte_4k(phys_fb: u64) -> Result<u64, Error> {
+    encode_leaf(
+        phys_fb,
+        BAR1_USERD_PAGE_BYTES,
+        LeafAperture::Video,
+        false,
+        true,
+    )
 }
 
 /// Writes one Pascal v2 CPU page-table update for a 47-bit four-level WDDM

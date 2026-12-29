@@ -413,3 +413,131 @@ fn channel_root_tables_and_slot_ptes_use_pascal_v2_encodings() {
         Err(Error::Bounds)
     );
 }
+
+#[test]
+fn bar1_host_aperture_and_plan_cover_host_range_and_userd_slot() {
+    assert_eq!(BAR1_HOST_PAGE_BYTES, 0x1_0000);
+    assert_eq!(BAR1_USERD_PAGE_BYTES, 0x1000);
+    let host = bar1_host_aperture(0x5000_0000, 256 << 20).unwrap();
+    assert_eq!(
+        host,
+        HostAperture {
+            physical: 0x5000_0000,
+            pages: 0xE00,
+        }
+    );
+    assert_eq!(bar1_host_aperture(0, 256 << 20), None);
+    for size in [0, 16 << 20, 32 << 20] {
+        assert_eq!(bar1_host_aperture(0x5000_0000, size), None, "size {size}");
+    }
+
+    let plan = bar1_plan(256 << 20, Some(host)).unwrap();
+    assert_eq!(plan.span, 256 << 20);
+    assert_eq!(plan.aperture_bytes, 224 << 20);
+    assert_eq!(plan.userd_va, 224 << 20);
+    assert_eq!(plan.chunks, 1);
+    assert_eq!(plan.table_bytes, 0x20000);
+    assert_eq!(plan.small_table_offset(), 0x20000);
+    assert_eq!(plan.instance_offset(), 0x21000);
+    assert_eq!(plan.allocation_bytes(), 0x22000);
+    assert_eq!(plan.userd_pde0_chunk(), 0);
+    assert_eq!(plan.userd_pde0_index(), 112);
+    assert_eq!(plan.userd_pte_index(), 0);
+    assert!(!plan.is_empty());
+    assert_eq!(Bar1Plan::EMPTY, Bar1Plan::default());
+    assert!(Bar1Plan::EMPTY.is_empty());
+
+    // Without a host aperture the USERD page falls back to 2 MiB.
+    let fallback = bar1_plan(16 << 20, None).unwrap();
+    assert_eq!(fallback.aperture_bytes, 0);
+    assert_eq!(fallback.userd_va, BAR1_USERD_FALLBACK_VA);
+    assert_eq!(fallback.userd_pde0_index(), 1);
+    assert_eq!(fallback.chunks, 1);
+
+    // 16 GiB BAR1 spans 32 512 MiB chunks.
+    let big_host = bar1_host_aperture(0x1000_0000, 16 << 30).unwrap();
+    assert_eq!(
+        u64::from(big_host.pages),
+        ((16u64 << 30) - (32 << 20)) >> 16
+    );
+    let big = bar1_plan(16 << 30, Some(big_host)).unwrap();
+    assert_eq!(big.chunks, 32);
+    assert_eq!(big.table_bytes, 0x23_0000);
+    // The host aperture stays below the span and the USERD slot starts at it.
+    assert_eq!(big.aperture_bytes, (16u64 << 30) - (32 << 20));
+    assert_eq!(big.userd_va, big.aperture_bytes);
+
+    // Rejections: unaligned host aperture, host beyond span, zero physical.
+    assert_eq!(
+        bar1_plan(
+            256 << 20,
+            Some(HostAperture {
+                physical: 0x5000_0000,
+                pages: 0x201,
+            })
+        ),
+        None
+    );
+    assert_eq!(
+        bar1_plan(
+            256 << 20,
+            Some(HostAperture {
+                physical: 0x5000_0000,
+                pages: 0x1000,
+            })
+        ),
+        None
+    );
+    assert_eq!(
+        bar1_plan(
+            256 << 20,
+            Some(HostAperture {
+                physical: 0,
+                pages: 0x200,
+            })
+        ),
+        None
+    );
+    assert_eq!(bar1_plan(0, None), None);
+    assert_eq!(bar1_plan(2 << 20, None), None);
+}
+
+#[test]
+fn bar1_v2_entries_and_pte_addresses_match_the_table_layout() {
+    assert_eq!(bar1_pde3_entry(0xE000_1000), Ok(0x0E00_0102));
+    assert_eq!(bar1_pde2_entry(0xE000_2000), Ok(0x0E00_0202));
+    assert_eq!(bar1_pde1_entry(0xE000_3000), Ok(0x0E00_0302));
+    assert_eq!(bar1_pde0_big_entry(0xE001_0000), Ok(0x0E00_1002));
+    assert_eq!(bar1_pde0_small_entry(0xE002_0000), Ok(0x0E00_2002));
+    assert_eq!(bar1_pde0_big_entry(0), Err(Error::Bounds));
+    assert_eq!(bar1_pde0_big_entry(0xE001_0001), Err(Error::Bounds));
+    assert_eq!(bar1_pde0_big_entry(1u64 << 37), Err(Error::Bounds));
+    assert_eq!(bar1_pde0_small_entry(0xE002_0001), Err(Error::Bounds));
+    assert_eq!(bar1_pte_64k(0xE001_0000), Ok(0x0E00_1081));
+    assert_eq!(bar1_pte_4k(0xE002_0000), Ok(0x0E00_2081));
+    assert_eq!(bar1_pte_64k(0xE001_0001), Err(Error::Bounds));
+    assert_eq!(bar1_pte_4k(0xE002_0001), Err(Error::Bounds));
+    assert_eq!(bar1_pte_64k(1u64 << 37), Err(Error::Bounds));
+
+    // 64 KiB big-table PTE address for VA 0 and 224 MiB in a 64 KiB-aligned
+    // table block at 0xE000_0000 (PD3/PD2/PD1/PD0 at +0/+0x1000/+0x2000/
+    // +0x3000, big table at +0x10000, small table at +0x20000, instance at
+    // +0x21000).
+    assert_eq!(bar1_pte64k_address(0xE000_0000, 1, 0), Some(0xE001_0000));
+    assert_eq!(
+        bar1_pte64k_address(0xE000_0000, 1, 224 << 20),
+        Some(0xE001_7000)
+    );
+    assert_eq!(bar1_pte64k_address(0xE000_0000, 1, 0x1000), None);
+    assert_eq!(bar1_pte64k_address(0xE000_1000, 1, 0), None);
+    assert_eq!(bar1_pte64k_address(0xE000_0000, 0, 0), None);
+
+    let plan = bar1_plan(256 << 20, None).unwrap();
+    assert_eq!(plan.small_table_fb(0xE000_0000), 0xE002_0000);
+    assert_eq!(plan.instance_fb(0xE000_0000), 0xE002_1000);
+    // The USERD 2 MiB slot has no big half and points its small half at the
+    // small table; PTE index 0 maps the 4 KiB pool page (matches Bar1VramSpan).
+    assert_eq!(plan.userd_pde0_index(), 1);
+    assert_eq!(plan.userd_pte_index(), 0);
+    assert_eq!(bar1_pte_4k(0xE000_7000), Ok(0x0E00_0781));
+}

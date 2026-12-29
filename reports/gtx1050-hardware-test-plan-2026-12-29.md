@@ -190,10 +190,13 @@ performs the reversible VPR/WPR selector probe.
 
 The Stage F publication gate `Trial\PreGspPublish` is present in the driver but
 must not be enabled in Phase 2 or Phase 3 yet. With it, StartDevice builds
-`PublicationPlan` from the POSTed probe and reversible VRAM discovery (4 GiB
-board -> 3840 MiB local after the 256 MiB GP107 reserve; no BAR1 host aperture
-until a Pascal BAR1 owner exists), retains the `FbOwner` and reserves a 4 KiB
-PDE3 root-shim page in the driver VRAM window, sets identity/VRAM/
+`PublicationPlan` from the POSTed probe, reversible VRAM discovery (4 GiB
+board -> 3840 MiB local after the 256 MiB GP107 reserve) and the Pascal BAR1
+host aperture (`pascal_wddm::bar1_host_aperture`: top 32 MiB of BAR1 reserved,
+so a 256 MiB BAR1 publishes a 224 MiB / 0xE00-page CPU host aperture in the
+Modern local-segment descriptor and sets the 0x2000 local flag), retains the
+`FbOwner` and reserves a 4 KiB PDE3 root-shim page plus the Pascal BAR1
+host-aperture/USERD table block in the driver VRAM window, sets identity/VRAM/
 system-memory/preemption, routes segment/paging budgets through the plan,
 starts a pre-GSP fence-completion poller instead of the GSP poller, and
 programs Pascal page-table encodings on CPU UpdatePageTable, per-root Pascal
@@ -202,10 +205,20 @@ PDE1/PDE0/PTE table sets installed at WDDM root PDE2 index 3
 root-shim/instance/RAMFC, GPFIFO ring, PTE and USERD-slot uploads on
 SetRootPageTable, CCSR channel bind + enable (polling enabled), disable +
 unbind on DestroyContext (with shared-root PTE clearing or root PDE2/PDE
-release), and global MMIO TLB invalidates on FlushTlb. Publication also binds
-the Pascal BAR1 USERD region (`BAR1_BLOCK` 0x1704, 5-page VRAM table +
-instance, HUB_ONLY PDB invalidate, `BAR1_USERD_BASE` 0x2254 = 2 MiB, BAR1
-window mapped at 2 MiB) and stop restores the previous registers.
+release), and global MMIO TLB invalidates on FlushTlb. Publication fills the
+Pascal v2 BAR1 table block (PD3/PD2/PD1/PD0, one 64 KiB big-page table per
+512 MiB chunk, a 4 KiB small table and a 4 KiB instance block; the USERD 4 KiB
+page maps at the 2 MiB-aligned aperture end, 224 MiB for a 256 MiB BAR1, or at
+2 MiB without a host aperture), writes the instance PDB and whole-span VA
+limit, binds `BAR1_BLOCK` (0x1704), invalidates the BAR1 PDB HUB_ONLY, maps the
+USERD window at `bar1_pa + userd_va` and publishes `BAR1_USERD_BASE` (0x2254);
+stop/unpublish restores the previous registers and unmaps the window.
+`DxgkDdiMapCpuHostAperture`/`DxgkDdiUnmapCpuHostAperture` on a published
+pre-GSP adapter validate each run against the host aperture and local-segment
+budget, map/clear 64 KiB video PTEs in the big-page tables through PRAMIN,
+invalidate the BAR1 PDB once per map (unmap deferred to the next map as on
+stock), update `wddm_state` CPU-aperture counters, and log `HostApMap`/
+`HostApUnmap` (first 24 calls) plus `HostApMapErr`/`HostApUnmapErr`.
 SetRootPageTable publishes bound channels on runlist 0 as single-channel
 Pascal TSGs (`0x2270`/`0x2274`, `0x2284` pending poll) and DestroyContext
 removes them before unbinding. `DxgkDdiSubmitCommand` for a published pre-GSP
@@ -216,11 +229,14 @@ queues the fence; the pre-GSP poller reads `GP_GET` via PRAMIN and delivers
 hardware interrupts are still not programmed, so submitted work is not
 expected to execute on silicon yet; pushbuffer VAs must be below 1 TiB (higher
 VAs fail closed as faulted fences); all PRAMIN/CCSR/MMIO/runlist/root-page/BAR1
-writes are host-mocked only. Expected records: `PreGspIntr`, `PreGspVram`,
-`PreGspPub` tag 1 `[fb_bytes, local_bytes, aperture_bytes]`, `PreGspBar1`
-(`[1, userd_pool_fb, 0x200000, table_fb]` or failure), `PreGspRoot`,
-`PreGspRunlist` (tag 1 `[entries, runlist_fb, 0, 0]` or failure), `PreGspSub`
-(tag 1 `[fence<<32|channel, put, va]`, tag 2 zero-length, tag 0 failure), and
+writes, the BAR1 table owner and the host-aperture DDIs are host-mocked only.
+Expected records: `PreGspIntr`, `PreGspVram`, `PreGspPub` tag 1 `[fb_bytes,
+local_bytes, aperture_bytes]`, `PreGspBar1` (`[1, userd_pool_fb, userd_va,
+table_fb]`, with `userd_va` = 224 MiB for a 256 MiB host-aperture BAR1 or
+0x200000 without a host aperture, or failure), `HostApMap`/`HostApUnmap` on
+the first host-aperture DDI calls, `PreGspRoot`, `PreGspRunlist` (tag 1
+`[entries, runlist_fb, 0, 0]` or failure), `PreGspSub` (tag 1
+`[fence<<32|channel, put, va]`, tag 2 zero-length, tag 0 failure), and
 `PreGspChan` on SetRootPageTable/DestroyContext, `PreGspTlb` on an invalidate
 failure, and `PreGspUnpub` on stop; a failed precondition logs `PreGspPub`
 tag 0 and still returns Code 43.
@@ -243,8 +259,8 @@ Stop immediately and roll back if: bugcheck, GPU Code 43 persists after
 removing trial values, dock link does not recover after cable/PSU power-cycle,
 klog shows `PreGspStop` with `FirmwareRole`/`FirmwareFormat`/`InputsUnreadable`
 or an unexpected `PreGspUpload` failure, any unexpected `PreGspPub` success
-record, unexpected `PreGspRoot`/`PreGspChan`/`PreGspTlb` failure records, or any
-unexpected register/FB write
+record, unexpected `PreGspRoot`/`PreGspChan`/`PreGspTlb`/`HostApMapErr`/`HostApUnmapErr`
+failure records, or any unexpected register/FB write
 occurs. Rollback order: delete trial values -> `install_driver.ps1 -Uninstall`
 or switch back to stock 582.78 -> verify stock binding -> disable testsigning
 -> restore VBS/HVCI and Secure Boot -> reboot -> verify security state. If

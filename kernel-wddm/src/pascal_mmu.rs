@@ -1,7 +1,7 @@
 //! Pascal GMMU v2 kernel helpers for the pre-GSP WDDM publication path:
 //! PRAMIN upload of the PDE3 root shim, per-root channel page tables, channel
-//! instance/RAMFC/GPFIFO/USERD images, BAR1 USERD binding and doorbell writes,
-//! CCSR channel enable/disable and global TLB invalidation.
+//! instance/RAMFC/GPFIFO/USERD images, the BAR1 host-aperture/USERD table
+//! owner, CCSR channel enable/disable and global TLB invalidation.
 //!
 //! Called only while `PreGspRuntime::published` is set by the explicit
 //! `Trial\PreGspPublish` gate. Failures are reported to the caller; no helper
@@ -15,11 +15,14 @@ use nv_win_abi::NvStatus;
 use nv_win_core::fifo::load::BAR1_USERD_BASE;
 use nv_win_core::fifo::pascal_channel::{self, Channel as PascalChannel};
 use nv_win_core::gpu::legacy_hal::fifo;
-use nv_win_core::gpu::legacy_hal::mmu_v2_pascal::{self, Bar1VramSpan};
+use nv_win_core::gpu::legacy_hal::mmu_v2_pascal;
 use nv_win_core::gpu::legacy_hal::MmioOp;
 use nv_win_core::gpu::MmioAccess;
+use nv_win_core::mmu::bar1::{
+    self as bar1_fmt, slot as bar1_slot, Tables as Bar1Tables, BIG_PAGE as BAR1_BIG_PAGE,
+};
 use nv_win_core::mmu::bar1_setup::{BAR1_BLOCK, BAR1_BLOCK_ENABLE, BIND_STATUS};
-use nv_win_core::mmu::pascal_wddm;
+use nv_win_core::mmu::pascal_wddm::{self, Bar1Plan};
 use nv_win_core::mmu::pramin::{self, Window};
 use nv_win_core::mmu::ramin::{self, BaseFeatures, RootDescriptor, Target};
 
@@ -32,10 +35,6 @@ const BUS_FLUSH: u32 = 0x0007_0000;
 const BAR1_USERD_ENABLE: u32 = 1 << 28;
 /// One contiguous 4 KiB USERD pool page (eight 512-byte channel slots).
 pub(crate) const USERD_POOL_BYTES: u64 = pascal_channel::USERD_PAGE_BYTES;
-/// BAR1 USERD table (5 pages) plus its instance block page.
-pub(crate) const BAR1_USERD_BIND_BYTES: u64 = Bar1VramSpan::TABLE_BYTES + Bar1VramSpan::PAGE;
-/// GPU BAR1 virtual address of the USERD pool programmed at `0x2254`.
-pub(crate) const USERD_BAR1_VA: u64 = Bar1VramSpan::VA;
 
 /// Serializes the shared BAR0 PRAMIN window between PASSIVE-level channel
 /// setup and DISPATCH-level submissions/completion polling.
@@ -519,8 +518,8 @@ pub(crate) fn flush_all(bar0: &mut impl MmioAccess) -> Result<(), NvStatus> {
     Ok(())
 }
 
-/// Host-CPU mapping of the BAR1 USERD window (`[USERD_BAR1_VA, +bytes)`). The
-/// WDDM `MmMapIoSpace` mapping is owned by `PreGspRuntime` and released on
+/// Host-CPU mapping of the BAR1 USERD window (`[plan.userd_va, +pool_bytes)`).
+/// The WDDM `MmMapIoSpace` mapping is owned by `PreGspRuntime` and released on
 /// unpublish.
 pub(crate) struct Bar1Window {
     base: *mut u8,
@@ -659,8 +658,8 @@ fn write_bar1_registers(
     flush_bus(bar0).map_err(|_| StageFError::Bar1(5))
 }
 
-/// Restores the BAR1 block and USERD base registers saved by
-/// [`bind_userd_bar1`] and waits for the BAR1 bind to drain.
+/// Restores the BAR1 block and USERD base registers saved by [`bind_bar1`]
+/// and waits for the BAR1 bind to drain.
 pub(crate) fn restore_userd_bar1(
     bar0: &mut impl MmioAccess,
     previous_block: u32,
@@ -672,7 +671,14 @@ pub(crate) fn restore_userd_bar1(
     write_bar1_registers(bar0, previous_block, previous_userd)
 }
 
-fn invalidate_bar1_pdb(bar0: &mut MappedBar0, table_fb: u64) -> Result<(), StageFError> {
+/// Invalidates the Pascal BAR1 PDB rooted at `table_fb` after a table or
+/// instance update: waits for PRI FIFO space, writes the PDB address and
+/// trigger with HUB_ONLY, polls the FIFO empty bit, and drains posted writes.
+#[inline(never)]
+pub(crate) fn invalidate_bar1_pdb(bar0: &mut MappedBar0, table_fb: u64) -> Result<(), StageFError> {
+    if table_fb == 0 || table_fb & 0xfff != 0 {
+        return Err(StageFError::Bar1(2));
+    }
     let mut space = false;
     for _ in 0..TLB_POLL_LIMIT {
         let ctrl = bar0.read32(mmu_v2_pascal::NV_PFB_PRI_MMU_CTRL);
@@ -720,52 +726,57 @@ fn invalidate_bar1_pdb(bar0: &mut MappedBar0, table_fb: u64) -> Result<(), Stage
     flush_bus(bar0).map_err(|_| StageFError::Bar1(5))
 }
 
-/// Binds the Pascal BAR1 USERD region: builds the 5-page BAR1 VRAM page table
-/// plus its instance block at `region_fb` mapping the `pool_bytes` USERD pool
-/// at `pool_fb` into BAR1 VA [`USERD_BAR1_VA`], binds `0x1704`, invalidates
-/// the BAR1 PDB, maps the BAR1 window at `bar1_pa + USERD_BAR1_VA`, and
-/// publishes `0x2254 = (1 << 28) | (USERD_BAR1_VA >> 12)`.
-///
-/// Refuses a missing/short BAR1, unreadable or already-enabled BAR1/USERD
-/// registers, a busy bind, and rolls the registers back on any later failure.
+fn write_u64_locked<R: pramin::Registers>(
+    window: &mut Window,
+    bus: &mut R,
+    address: u64,
+    value: u64,
+) -> Result<(), ()> {
+    window
+        .write(bus, address, &value.to_le_bytes())
+        .map_err(|_| ())
+}
+
+fn write_u32_locked<R: pramin::Registers>(
+    window: &mut Window,
+    bus: &mut R,
+    address: u64,
+    value: u32,
+) -> Result<(), ()> {
+    window
+        .write(bus, address, &value.to_le_bytes())
+        .map_err(|_| ())
+}
+
+/// Fills a zeroed Pascal BAR1 table block (PD3/PD2/PD1/PD0 pages and one
+/// 64 KiB big-page table per chunk), the 4 KiB USERD small-page table and the
+/// BAR1 instance block. The caller holds `PRAMIN_LOCK` and has zeroed
+/// `[tables_fb, tables_fb + plan.allocation_bytes())`.
 #[inline(never)]
-pub(crate) fn bind_userd_bar1(
-    bar0: &mut MappedBar0,
-    bar1_pa: u64,
-    bar1_size: u64,
-    region_fb: u64,
+fn fill_bar1_tables<R: pramin::Registers>(
+    window: &mut Window,
+    bus: &mut R,
+    plan: &Bar1Plan,
+    tables_fb: u64,
     pool_fb: u64,
     pool_bytes: u64,
-) -> Result<(Bar1UserdBinding, Bar1Window), StageFError> {
-    let required = USERD_BAR1_VA
-        .checked_add(pool_bytes)
-        .ok_or(StageFError::Bar1(2))?;
-    if bar1_pa == 0
-        || bar1_size < required
-        || bar1_pa.checked_add(bar1_size).is_none()
+) -> Result<(), StageFError> {
+    let tables = Bar1Tables::new(tables_fb, plan.chunks).ok_or(StageFError::Bar1(2))?;
+    let pages = pool_bytes / pascal_wddm::BAR1_USERD_PAGE_BYTES;
+    if plan.is_empty()
+        || tables.bytes() != plan.table_bytes
         || pool_bytes == 0
-        || pool_bytes > USERD_BAR1_VA
-        || pool_bytes % Bar1VramSpan::PAGE != 0
+        || pool_bytes % pascal_wddm::BAR1_USERD_PAGE_BYTES != 0
+        || plan.userd_pde0_chunk() >= plan.chunks
+        || plan.userd_pte_index() as u64 + pages > 512
     {
         return Err(StageFError::Bar1(2));
     }
-    let layout = Bar1VramSpan::new(region_fb, pool_fb, pool_bytes).ok_or(StageFError::Bar1(2))?;
-    let instance_fb = region_fb
-        .checked_add(Bar1VramSpan::TABLE_BYTES)
-        .ok_or(StageFError::Bar1(2))?;
-    let previous_block = bar0.read32(BAR1_BLOCK);
-    let previous_userd = bar0.read32(BAR1_USERD_BASE);
-    if !readable(previous_block)
-        || !readable(previous_userd)
-        || previous_block & BAR1_BLOCK_ENABLE != 0
-        || previous_userd & BAR1_USERD_ENABLE != 0
-        || !wait_bar1_idle(bar0)
-    {
-        return Err(StageFError::Bar1(1));
-    }
+    let small_fb = plan.small_table_fb(tables_fb);
+    let instance_fb = plan.instance_fb(tables_fb);
     let pdb = ramin::encode_pdb(
         Some(RootDescriptor {
-            dma_address: region_fb,
+            dma_address: tables_fb,
             aperture: ramin::Aperture::Video,
             volatile: false,
         }),
@@ -777,44 +788,261 @@ pub(crate) fn bind_userd_bar1(
         },
     )
     .map_err(|_| StageFError::Bar1(2))?;
-    zero_page(
-        bar0,
-        region_fb,
-        Bar1VramSpan::TABLE_BYTES + Bar1VramSpan::PAGE,
-    )
-    .map_err(|_| StageFError::Bar1(3))?;
-    for (offset, word) in layout.directories() {
-        write_u64(bar0, region_fb + offset, word).map_err(|_| StageFError::Bar1(3))?;
+    let pde3 = pascal_wddm::bar1_pde3_entry(tables.pd2()).map_err(|_| StageFError::Bar1(2))?;
+    let pde2 = pascal_wddm::bar1_pde2_entry(tables.pd1()).map_err(|_| StageFError::Bar1(2))?;
+    let small_entry =
+        pascal_wddm::bar1_pde0_small_entry(small_fb).map_err(|_| StageFError::Bar1(2))?;
+    write_u64_locked(window, bus, tables.pd3(), pde3).map_err(|_| StageFError::Bar1(3))?;
+    write_u64_locked(window, bus, tables.pd2(), pde2).map_err(|_| StageFError::Bar1(3))?;
+    for chunk in 0..plan.chunks {
+        let pde1 =
+            pascal_wddm::bar1_pde1_entry(tables.pd0(chunk)).map_err(|_| StageFError::Bar1(2))?;
+        let entry_address = tables.pd1() + (chunk as u64) * 8;
+        write_u64_locked(window, bus, entry_address, pde1).map_err(|_| StageFError::Bar1(3))?;
+        let mut group = [0u8; 128];
+        let mut base_index = 0usize;
+        while base_index < 256 {
+            for lane in 0..8 {
+                let index = base_index + lane;
+                let (big, small) =
+                    if chunk == plan.userd_pde0_chunk() && index == plan.userd_pde0_index() {
+                        (0u64, small_entry)
+                    } else {
+                        let slice = tables.big(chunk) + (index as u64) * 256;
+                        let big = pascal_wddm::bar1_pde0_big_entry(slice)
+                            .map_err(|_| StageFError::Bar1(2))?;
+                        (big, 0u64)
+                    };
+                group[lane * 16..lane * 16 + 8].copy_from_slice(&big.to_le_bytes());
+                group[lane * 16 + 8..lane * 16 + 16].copy_from_slice(&small.to_le_bytes());
+            }
+            let address = tables.pd0(chunk) + (base_index as u64) * 16;
+            window
+                .write(bus, address, &group)
+                .map_err(|_| StageFError::Bar1(3))?;
+            base_index += 8;
+        }
     }
-    let pages = pool_bytes / Bar1VramSpan::PAGE;
-    for page in 0..pages as u16 {
-        let (offset, word) = layout.pte(page).ok_or(StageFError::Bar1(2))?;
-        write_u64(bar0, region_fb + offset, word).map_err(|_| StageFError::Bar1(3))?;
+    for page in 0..pages {
+        let phys = pool_fb
+            .checked_add(page * pascal_wddm::BAR1_USERD_PAGE_BYTES)
+            .ok_or(StageFError::Bar1(2))?;
+        let word = pascal_wddm::bar1_pte_4k(phys).map_err(|_| StageFError::Bar1(2))?;
+        let address = small_fb + (plan.userd_pte_index() as u64 + page) * 8;
+        write_u64_locked(window, bus, address, word).map_err(|_| StageFError::Bar1(3))?;
     }
-    write_u32(bar0, instance_fb + u64::from(pdb.low.offset), pdb.low.value)
+    let low_address = instance_fb + u64::from(pdb.low.offset);
+    let high_address = instance_fb + u64::from(pdb.high.offset);
+    write_u32_locked(window, bus, low_address, pdb.low.value).map_err(|_| StageFError::Bar1(3))?;
+    write_u32_locked(window, bus, high_address, pdb.high.value)
         .map_err(|_| StageFError::Bar1(3))?;
-    write_u32(
-        bar0,
-        instance_fb + u64::from(pdb.high.offset),
-        pdb.high.value,
-    )
-    .map_err(|_| StageFError::Bar1(3))?;
-    write_u64(bar0, instance_fb + 0x208, USERD_BAR1_VA + pool_bytes - 1)
+    // The BAR1 instance covers the whole span (host aperture and USERD window).
+    write_u64_locked(window, bus, instance_fb + 0x208, plan.span - 1)
         .map_err(|_| StageFError::Bar1(3))?;
-    flush_bus(bar0).map_err(|_| StageFError::Bar1(3))?;
+    Ok(())
+}
 
+/// Zeroes and fills the Pascal BAR1 address space at `tables_fb` for `plan`:
+/// `[0, aperture)` is the 64 KiB big-page host aperture, the driver USERD pool
+/// at `plan.userd_va` maps through the 4 KiB small table, and the instance
+/// block at `plan.instance_fb(tables_fb)` names the PDE3 root `tables_fb`.
+#[inline(never)]
+pub(crate) fn write_bar1_tables(
+    bar0: &mut MappedBar0,
+    plan: &Bar1Plan,
+    tables_fb: u64,
+    pool_fb: u64,
+    pool_bytes: u64,
+) -> Result<(), StageFError> {
+    let pages = pool_bytes / pascal_wddm::BAR1_USERD_PAGE_BYTES;
+    if plan.is_empty()
+        || tables_fb == 0
+        || tables_fb & (BAR1_BIG_PAGE - 1) != 0
+        || pool_fb == 0
+        || pool_fb & 0xfff != 0
+        || pool_bytes == 0
+        || pool_bytes % pascal_wddm::BAR1_USERD_PAGE_BYTES != 0
+        || pages == 0
+        || plan.userd_pte_index() as u64 + pages > 512
+    {
+        return Err(StageFError::Bar1(2));
+    }
+    let Some(tables_end) = tables_fb
+        .checked_add(plan.allocation_bytes())
+        .filter(|&end| end <= 1u64 << 37)
+    else {
+        return Err(StageFError::Bar1(2));
+    };
+    let Some(pool_end) = pool_fb
+        .checked_add(pool_bytes)
+        .filter(|&end| end <= 1u64 << 37)
+    else {
+        return Err(StageFError::Bar1(2));
+    };
+    if pool_fb < tables_end && tables_fb < pool_end {
+        return Err(StageFError::Bar1(2));
+    }
+    zero_page(bar0, tables_fb, plan.allocation_bytes()).map_err(|_| StageFError::Bar1(3))?;
+    let _guard = unsafe { PRAMIN_LOCK.lock_raise_to_dpc() };
+    let mut window = Window::new();
+    let mut bus = PraminBar(bar0);
+    let result = fill_bar1_tables(&mut window, &mut bus, plan, tables_fb, pool_fb, pool_bytes);
+    if result.is_err() {
+        let _ = window.recover(&mut bus);
+    }
+    result
+}
+
+/// Writes or clears `pages` 64 KiB big-page PTEs at BAR1 VA `va` in the table
+/// block at `tables_fb` through PRAMIN. `fb` maps each page to contiguous
+/// video memory at `fb + k * 64 KiB`; `None` writes invalid entries. All
+/// bounds are validated before the first PTE is written.
+#[inline(never)]
+fn write_bar1_ptes64k_locked<R: pramin::Registers>(
+    window: &mut Window,
+    bus: &mut R,
+    plan: &Bar1Plan,
+    tables_fb: u64,
+    va: u64,
+    pages: u32,
+    fb: Option<u64>,
+) -> Result<(), StageFError> {
+    let tables = Bar1Tables::new(tables_fb, plan.chunks).ok_or(StageFError::Bar1(2))?;
+    let bytes = u64::from(pages)
+        .checked_mul(pascal_wddm::BAR1_HOST_PAGE_BYTES)
+        .ok_or(StageFError::Bar1(2))?;
+    if plan.is_empty()
+        || tables.bytes() != plan.table_bytes
+        || pages == 0
+        || va & (pascal_wddm::BAR1_HOST_PAGE_BYTES - 1) != 0
+        || va.checked_add(bytes).is_none_or(|end| end > plan.span)
+    {
+        return Err(StageFError::Bar1(2));
+    }
+    if let Some(base) = fb {
+        if base & (pascal_wddm::BAR1_HOST_PAGE_BYTES - 1) != 0
+            || base.checked_add(bytes).is_none_or(|end| end > 1u64 << 37)
+        {
+            return Err(StageFError::Bar1(2));
+        }
+        // Validate every encoded PTE before writing any of them.
+        for page in 0..u64::from(pages) {
+            pascal_wddm::bar1_pte_64k(base + page * pascal_wddm::BAR1_HOST_PAGE_BYTES)
+                .map_err(|_| StageFError::Bar1(2))?;
+        }
+    }
+    let entries_per_chunk = (bar1_fmt::BIG_TABLE_BYTES / 8) as u64;
+    let total = u64::from(pages);
+    let mut done = 0u64;
+    let mut buffer = [0u8; 128];
+    while done < total {
+        let current = va + done * pascal_wddm::BAR1_HOST_PAGE_BYTES;
+        let slot = bar1_slot(current).ok_or(StageFError::Bar1(2))?;
+        if slot.chunk >= plan.chunks || slot.entry as u64 >= entries_per_chunk {
+            return Err(StageFError::Bar1(2));
+        }
+        let room = entries_per_chunk - slot.entry as u64;
+        let count = (total - done).min(room).min(16) as usize;
+        let address = tables.entry(slot).ok_or(StageFError::Bar1(2))?;
+        if let Some(base) = fb {
+            for i in 0..count {
+                let phys = base + (done + i as u64) * pascal_wddm::BAR1_HOST_PAGE_BYTES;
+                let word = pascal_wddm::bar1_pte_64k(phys).map_err(|_| StageFError::Bar1(2))?;
+                buffer[i * 8..i * 8 + 8].copy_from_slice(&word.to_le_bytes());
+            }
+        }
+        window
+            .write(bus, address, &buffer[..count * 8])
+            .map_err(|_| StageFError::Bar1(3))?;
+        done += count as u64;
+    }
+    Ok(())
+}
+
+/// Writes (`fb = Some`) or clears (`fb = None`) 64 KiB host-aperture PTEs in
+/// the Pascal BAR1 table block under `PRAMIN_LOCK`.
+#[inline(never)]
+pub(crate) fn write_bar1_ptes64k(
+    bar0: &mut MappedBar0,
+    plan: &Bar1Plan,
+    tables_fb: u64,
+    va: u64,
+    pages: u32,
+    fb: Option<u64>,
+) -> Result<(), StageFError> {
+    if tables_fb == 0 || tables_fb & (BAR1_BIG_PAGE - 1) != 0 {
+        return Err(StageFError::Bar1(2));
+    }
+    let _guard = unsafe { PRAMIN_LOCK.lock_raise_to_dpc() };
+    let mut window = Window::new();
+    let mut bus = PraminBar(bar0);
+    let result = write_bar1_ptes64k_locked(&mut window, &mut bus, plan, tables_fb, va, pages, fb);
+    if result.is_err() {
+        let _ = window.recover(&mut bus);
+    }
+    result
+}
+
+/// Binds the Pascal BAR1 address space described by `plan` (host aperture big
+/// pages and driver USERD small page) using the table block at `tables_fb`:
+/// writes the tables, publishes `0x1704`, invalidates the BAR1 PDB, maps the
+/// BAR1 USERD window at `bar1_pa + plan.userd_va`, and publishes
+/// `0x2254 = (1 << 28) | (plan.userd_va >> 12)`.
+///
+/// Refuses a missing/short BAR1, unreadable or already-enabled BAR1/USERD
+/// registers, a busy bind, and rolls the registers back on any later failure.
+#[inline(never)]
+pub(crate) fn bind_bar1(
+    bar0: &mut MappedBar0,
+    bar1_pa: u64,
+    bar1_size: u64,
+    plan: &Bar1Plan,
+    tables_fb: u64,
+    pool_fb: u64,
+    pool_bytes: u64,
+) -> Result<(Bar1UserdBinding, Bar1Window), StageFError> {
+    let userd_end = plan
+        .userd_va
+        .checked_add(pool_bytes)
+        .ok_or(StageFError::Bar1(2))?;
+    let pages = pool_bytes / pascal_wddm::BAR1_USERD_PAGE_BYTES;
+    if bar1_pa == 0
+        || plan.is_empty()
+        || bar1_size < plan.span
+        || bar1_pa.checked_add(plan.span).is_none()
+        || plan.userd_va & 0xfff != 0
+        || userd_end > plan.span
+        || pool_bytes == 0
+        || pool_bytes % pascal_wddm::BAR1_USERD_PAGE_BYTES != 0
+        || plan.userd_pte_index() as u64 + pages > 512
+    {
+        return Err(StageFError::Bar1(2));
+    }
+    let previous_block = bar0.read32(BAR1_BLOCK);
+    let previous_userd = bar0.read32(BAR1_USERD_BASE);
+    if !readable(previous_block)
+        || !readable(previous_userd)
+        || previous_block & BAR1_BLOCK_ENABLE != 0
+        || previous_userd & BAR1_USERD_ENABLE != 0
+        || !wait_bar1_idle(bar0)
+    {
+        return Err(StageFError::Bar1(1));
+    }
+    write_bar1_tables(bar0, plan, tables_fb, pool_fb, pool_bytes)?;
+    flush_bus(bar0).map_err(|_| StageFError::Bar1(3))?;
+    let instance_fb = plan.instance_fb(tables_fb);
     let binding = BAR1_BLOCK_ENABLE | ((instance_fb >> 12) as u32 & 0x0fff_ffff);
-    let userd_word = BAR1_USERD_ENABLE | ((USERD_BAR1_VA >> 12) as u32 & 0x0fff_ffff);
+    let userd_word = BAR1_USERD_ENABLE | ((plan.userd_va >> 12) as u32 & 0x0fff_ffff);
     bar0.write32(BAR1_BLOCK, binding);
     if !wait_bar1_idle(bar0) || bar0.read32(BAR1_BLOCK) != binding {
         let _ = restore_userd_bar1(bar0, previous_block, previous_userd);
         return Err(StageFError::Bar1(4));
     }
-    if let Err(error) = invalidate_bar1_pdb(bar0, region_fb) {
+    if let Err(error) = invalidate_bar1_pdb(bar0, tables_fb) {
         let _ = restore_userd_bar1(bar0, previous_block, previous_userd);
         return Err(error);
     }
-    let mut window = match unsafe { Bar1Window::map(bar1_pa, USERD_BAR1_VA, pool_bytes) } {
+    let mut window = match unsafe { Bar1Window::map(bar1_pa, plan.userd_va, pool_bytes) } {
         Some(window) => window,
         None => {
             let _ = restore_userd_bar1(bar0, previous_block, previous_userd);

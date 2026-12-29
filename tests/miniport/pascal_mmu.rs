@@ -345,48 +345,302 @@ fn write_gpfifo_entry_programs_the_ring_word_and_rejects_bad_offsets() {
     unsafe { mapped.unmap() };
 }
 
+/// Full-address PRAMIN mock for table layout verification (the shared BAR0
+/// fixture aliases PRAMIN accesses by low 16 bits, which cannot represent the
+/// 128 KiB+ BAR1 big-page table block). Models the 0x1700 window selector and
+/// the 1 MiB PRAMIN payload window.
+struct RecordingPramin {
+    window: u32,
+    words: std::collections::BTreeMap<u64, u32>,
+}
+
+impl RecordingPramin {
+    fn new() -> Self {
+        Self {
+            window: 0,
+            words: std::collections::BTreeMap::new(),
+        }
+    }
+    fn address(&self, offset: u32) -> Option<u64> {
+        (offset >= 0x0070_0000).then(|| {
+            let base = u64::from(self.window & 0x00ff_ffff) << 16;
+            base + u64::from(offset - 0x0070_0000)
+        })
+    }
+    fn word(&self, address: u64) -> u32 {
+        *self.words.get(&(address & !3)).unwrap_or(&0)
+    }
+    fn qword(&self, address: u64) -> u64 {
+        u64::from(self.word(address)) | (u64::from(self.word(address + 4)) << 32)
+    }
+}
+
+impl nv_win_core::mmu::pramin::Registers for RecordingPramin {
+    fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        if offset == nv_win_core::mmu::pramin::WINDOW {
+            return Ok(self.window);
+        }
+        Ok(self.address(offset).map_or(0, |a| self.word(a)))
+    }
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+        if offset == nv_win_core::mmu::pramin::WINDOW {
+            self.window = value;
+        } else if let Some(address) = self.address(offset) {
+            self.words.insert(address & !3, value);
+        }
+        Ok(())
+    }
+}
+
+fn bar1_host_plan() -> nv_win_core::mmu::pascal_wddm::Bar1Plan {
+    use nv_win_core::mmu::pascal_wddm;
+    use nv_win_core::segments::HostAperture;
+    let host = HostAperture {
+        physical: 0x5000_0000,
+        pages: 0xE00,
+    };
+    pascal_wddm::bar1_plan(256 << 20, Some(host)).expect("256 MiB BAR1 host plan")
+}
+
 #[test]
-fn bind_userd_bar1_programs_tables_instance_invalidate_and_restores() {
+fn fill_bar1_tables_builds_host_aperture_userd_and_instance() {
+    use nv_win_core::mmu::pascal_wddm;
+    use nv_win_core::mmu::pramin::Window;
+    const TABLES: u64 = 0xE000_0000;
+    const POOL: u64 = 0xE010_0000;
+    let plan = bar1_host_plan();
+    let mut io = RecordingPramin::new();
+    let mut window = Window::new();
+    crate::pascal_mmu::fill_bar1_tables(&mut window, &mut io, &plan, TABLES, POOL, 4096).unwrap();
+
+    // Directories: PD3[0] -> PD2, PD2[0] -> PD1, PD1[0] -> PD0 page 0.
+    assert_eq!(
+        io.qword(TABLES),
+        pascal_wddm::bar1_pde3_entry(TABLES + 0x1000).unwrap()
+    );
+    assert_eq!(
+        io.qword(TABLES + 0x1000),
+        pascal_wddm::bar1_pde2_entry(TABLES + 0x2000).unwrap()
+    );
+    assert_eq!(
+        io.qword(TABLES + 0x2000),
+        pascal_wddm::bar1_pde1_entry(TABLES + 0x3000).unwrap()
+    );
+    // PD0[0]: big half -> first 64 KiB big-table slice, small half invalid.
+    assert_eq!(
+        io.qword(TABLES + 0x3000),
+        pascal_wddm::bar1_pde0_big_entry(TABLES + 0x10000).unwrap()
+    );
+    assert_eq!(io.qword(TABLES + 0x3008), 0);
+    // PD0[1] (2 MiB): big half -> second 32-entry big-table slice, small
+    // half invalid.
+    assert_eq!(
+        io.qword(TABLES + 0x3010),
+        pascal_wddm::bar1_pde0_big_entry(TABLES + 0x10000 + 256).unwrap()
+    );
+    assert_eq!(io.qword(TABLES + 0x3018), 0);
+    let small = pascal_wddm::bar1_pde0_small_entry(TABLES + 0x20000).unwrap();
+    // PD0[112] (USERD at 224 MiB): big half invalid, small half -> small table.
+    let userd_slot = TABLES + 0x3000 + 112 * 16;
+    assert_eq!(plan.userd_pde0_index(), 112);
+    assert_eq!(io.qword(userd_slot), 0);
+    assert_eq!(io.qword(userd_slot + 8), small);
+    // The remaining PD0 entries point at their 32-entry big-table slices.
+    for index in [2usize, 111, 113, 255] {
+        assert_eq!(
+            io.qword(TABLES + 0x3000 + (index as u64) * 16),
+            pascal_wddm::bar1_pde0_big_entry(TABLES + 0x10000 + (index as u64) * 256).unwrap(),
+            "PD0 slot {index}"
+        );
+        assert_eq!(io.qword(TABLES + 0x3000 + (index as u64) * 16 + 8), 0);
+    }
+    // Small table PTE[0] maps the 4 KiB pool through the video aperture.
+    assert_eq!(
+        io.qword(TABLES + 0x20000),
+        pascal_wddm::bar1_pte_4k(POOL).unwrap()
+    );
+    assert_eq!(io.qword(TABLES + 0x20008), 0);
+    // Instance block at +0x21000: PDB words (video, VER2 + 64K bits) and a
+    // whole-span VA limit.
+    let instance = TABLES + plan.instance_offset();
+    assert_eq!(plan.instance_offset(), 0x21000);
+    let pdb = nv_win_core::mmu::ramin::encode_pdb(
+        Some(nv_win_core::mmu::ramin::RootDescriptor {
+            dma_address: TABLES,
+            aperture: nv_win_core::mmu::ramin::Aperture::Video,
+            volatile: false,
+        }),
+        nv_win_core::mmu::ramin::Target::Base,
+        false,
+        nv_win_core::mmu::ramin::BaseFeatures {
+            version2: true,
+            big_page_64k: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(io.word(instance + 0x200), pdb.low.value);
+    assert_eq!(io.word(instance + 0x204), pdb.high.value);
+    assert_eq!(io.word(instance + 0x200), 0xE000_0C00);
+    assert_eq!(io.qword(instance + 0x208), (256u64 << 20) - 1);
+    assert_eq!(io.window, 0, "PRAMIN selector must be restored");
+
+    // Invalid geometry is refused before touching the PRAMIN window.
+    let mut untouched = RecordingPramin::new();
+    assert_eq!(
+        crate::pascal_mmu::fill_bar1_tables(
+            &mut window,
+            &mut untouched,
+            &plan,
+            TABLES + 0x1000,
+            POOL,
+            4096
+        ),
+        Err(StageFError::Bar1(2))
+    );
+    assert_eq!(
+        crate::pascal_mmu::fill_bar1_tables(
+            &mut window,
+            &mut untouched,
+            &plan,
+            TABLES,
+            POOL,
+            4096 + 1
+        ),
+        Err(StageFError::Bar1(2))
+    );
+    assert!(untouched.words.is_empty());
+}
+
+#[test]
+fn write_bar1_tables_checks_geometry_before_zeroing() {
+    use nv_win_core::mmu::pascal_wddm;
+    let mut mapped = unsafe { MappedBar0::map(test_bar()) }.expect("mock MmMapIoSpace allocates");
+    const TABLES: u64 = 0xE000_0000;
+    const POOL: u64 = 0xE010_0000;
+    let plan = bar1_host_plan();
+    assert_eq!(
+        crate::pascal_mmu::write_bar1_tables(&mut mapped, &plan, TABLES, POOL, 4096),
+        Ok(())
+    );
+    assert_eq!(MmioAccess::read32(&mapped, 0x0000_1700), 0);
+    for (table, pool, bytes, detail) in [
+        (TABLES + 0x1000, POOL, 4096, 2),
+        (TABLES, TABLES, 4096, 2),
+        (TABLES, POOL, 4096 + 1, 2),
+        (TABLES, POOL + 1, 4096, 2),
+        (TABLES, POOL, 0, 2),
+        (0, POOL, 4096, 2),
+        (TABLES, 0, 4096, 2),
+    ] {
+        assert_eq!(
+            crate::pascal_mmu::write_bar1_tables(&mut mapped, &plan, table, pool, bytes),
+            Err(StageFError::Bar1(detail)),
+            "table {table:#x} pool {pool:#x} bytes {bytes}"
+        );
+    }
+    let empty = pascal_wddm::Bar1Plan::EMPTY;
+    assert_eq!(
+        crate::pascal_mmu::write_bar1_tables(&mut mapped, &empty, TABLES, POOL, 4096),
+        Err(StageFError::Bar1(2))
+    );
+    let mut unmapped = MappedBar0::unmapped();
+    assert_eq!(
+        crate::pascal_mmu::write_bar1_tables(&mut unmapped, &plan, TABLES, POOL, 4096),
+        Err(StageFError::Bar1(3))
+    );
+    unsafe { mapped.unmap() };
+}
+
+#[test]
+fn write_bar1_ptes64k_maps_and_clears_big_pages_through_pramin() {
+    use nv_win_core::mmu::pascal_wddm;
+    let mut mapped = unsafe { MappedBar0::map(test_bar()) }.expect("mock MmMapIoSpace allocates");
+    const TABLES: u64 = 0xE000_0000;
+    let plan = bar1_host_plan();
+    let pte = |va: u64| pascal_wddm::bar1_pte64k_address(TABLES, plan.chunks, va).unwrap();
+
+    let va = 2u64 << 16;
+    crate::pascal_mmu::write_bar1_ptes64k(&mut mapped, &plan, TABLES, va, 2, Some(10 << 16))
+        .unwrap();
+    assert_eq!(read_u64(&mapped, pte(va)), 0xA081);
+    assert_eq!(read_u64(&mapped, pte(va + 0x1_0000)), 0xB081);
+
+    // Invalid update leaves the earlier PTEs untouched (validated up front).
+    assert_eq!(
+        crate::pascal_mmu::write_bar1_ptes64k(&mut mapped, &plan, TABLES, va, 2, Some(1 << 12)),
+        Err(StageFError::Bar1(2))
+    );
+    assert_eq!(read_u64(&mapped, pte(va)), 0xA081);
+
+    // Clearing writes invalid (zero) PTEs.
+    crate::pascal_mmu::write_bar1_ptes64k(&mut mapped, &plan, TABLES, va, 2, None).unwrap();
+    assert_eq!(read_u64(&mapped, pte(va)), 0);
+    assert_eq!(read_u64(&mapped, pte(va + 0x1_0000)), 0);
+
+    // Range, alignment and table validation.
+    for (tables, va, pages, fb) in [
+        (TABLES, 0x1000, 1, Some(0)),
+        (TABLES, 0, 0, Some(0)),
+        (TABLES, plan.span, 1, Some(0)),
+        (TABLES, plan.span - 0x1_0000, 2, Some(0)),
+        (TABLES, 0, 1, Some(0x1000)),
+        (TABLES, 0, 1, Some(1u64 << 37)),
+        (TABLES + 0x1000, 0, 1, Some(0)),
+        (0, 0, 1, Some(0)),
+    ] {
+        assert_eq!(
+            crate::pascal_mmu::write_bar1_ptes64k(&mut mapped, &plan, tables, va, pages, fb),
+            Err(StageFError::Bar1(2)),
+            "tables {tables:#x} va {va:#x} pages {pages} fb {fb:?}"
+        );
+    }
+    let empty = pascal_wddm::Bar1Plan::EMPTY;
+    assert_eq!(
+        crate::pascal_mmu::write_bar1_ptes64k(&mut mapped, &empty, TABLES, 0, 1, Some(0)),
+        Err(StageFError::Bar1(2))
+    );
+    let mut unmapped = MappedBar0::unmapped();
+    assert_eq!(
+        crate::pascal_mmu::write_bar1_ptes64k(&mut unmapped, &plan, TABLES, 0, 1, Some(0)),
+        Err(StageFError::Bar1(3))
+    );
+    unsafe { mapped.unmap() };
+}
+
+#[test]
+fn bind_bar1_programs_tables_instance_invalidate_and_restores() {
     let mut mapped = unsafe { MappedBar0::map(test_bar()) }.expect("mock MmMapIoSpace allocates");
     MmioAccess::write32(&mut mapped, mmu_v2_pascal::NV_PFB_PRI_MMU_CTRL, 0x0020_8001);
-    const REGION: u64 = 0xE000_1000;
-    const POOL: u64 = 0xE000_7000;
-    const INSTANCE: u64 = REGION + Bar1VramSpan::TABLE_BYTES;
-    let (binding, mut window) = crate::pascal_mmu::bind_userd_bar1(
+    const TABLES: u64 = 0xE000_0000;
+    const POOL: u64 = 0xE010_0000;
+    let plan = bar1_host_plan();
+    let instance = plan.instance_fb(TABLES);
+    let (binding, mut window) = crate::pascal_mmu::bind_bar1(
         &mut mapped,
-        0x3000_0000,
-        0x0100_0000,
-        REGION,
+        0x5000_0000,
+        256 << 20,
+        &plan,
+        TABLES,
         POOL,
         4096,
     )
-    .expect("BAR1 USERD binds");
+    .expect("BAR1 binds");
     assert_eq!(binding.previous_block, 0);
     assert_eq!(binding.previous_userd, 0);
-    assert_eq!(binding.binding, (1 << 31) | ((INSTANCE >> 12) as u32));
-    assert_eq!(binding.userd, (1 << 28) | 0x200);
+    assert_eq!(
+        binding.binding,
+        (1 << 31) | (((instance >> 12) as u32) & 0x0fff_ffff)
+    );
+    assert_eq!(binding.userd, (1 << 28) | 0xE000);
     assert_eq!(MmioAccess::read32(&mapped, BAR1_BLOCK), binding.binding);
     assert_eq!(
         MmioAccess::read32(&mapped, nv_win_core::fifo::load::BAR1_USERD_BASE),
         binding.userd
     );
-
-    // BAR1 page tables: root PDE3[0] -> PDE2[0] -> PDE1[0] -> PDE0[1].small -> PTE.
-    assert_eq!(read_u64(&mapped, REGION), 0x0e00_0202);
-    assert_eq!(read_u64(&mapped, REGION + 0x1000), 0x0e00_0302);
-    assert_eq!(read_u64(&mapped, REGION + 0x2000), 0x0e00_0402);
-    assert_eq!(read_u64(&mapped, REGION + 0x3018), 0x0e00_0502);
-    assert_eq!(read_u64(&mapped, REGION + 0x4000), 0x0e00_0781);
-    // Instance block: PDB at 0x200/0x204 (video, VER2, 64K) and 2 MiB VA limit.
-    let at = |offset: u32| MmioAccess::read32(&mapped, pramin(INSTANCE) + offset);
-    assert_eq!(at(0x200), (REGION as u32 & 0xffff_f000) | 0xc00);
-    assert_eq!(at(0x204), 0);
-    assert_eq!(at(0x208), 0x0020_0fff);
-    assert_eq!(at(0x20c), 0);
-    // BAR1 PDB invalidation: all-VA, sys_membar, ack=1, HUB_ONLY | TRIGGER.
+    // PDB invalidation: all-VA, sys_membar, ack=1, HUB_ONLY | TRIGGER.
     assert_eq!(
         MmioAccess::read32(&mapped, mmu_v2_pascal::NV_PFB_PRI_MMU_INVALIDATE_PDB),
-        ((REGION >> 12) as u32) << 4
+        ((TABLES >> 12) as u32) << 4
     );
     assert_eq!(
         MmioAccess::read32(&mapped, mmu_v2_pascal::NV_PFB_PRI_MMU_INVALIDATE_UPPER_PDB),
@@ -415,15 +669,26 @@ fn bind_userd_bar1_programs_tables_instance_invalidate_and_restores() {
         MmioAccess::read32(&mapped, nv_win_core::fifo::load::BAR1_USERD_BASE),
         0
     );
+    // Standalone BAR1 PDB invalidation validates its root.
+    assert_eq!(
+        crate::pascal_mmu::invalidate_bar1_pdb(&mut mapped, 0),
+        Err(StageFError::Bar1(2))
+    );
+    assert_eq!(
+        crate::pascal_mmu::invalidate_bar1_pdb(&mut mapped, TABLES),
+        Ok(())
+    );
     unsafe { mapped.unmap() };
 }
 
 #[test]
-fn bind_userd_bar1_refuses_bad_state_and_rolls_back() {
-    let bar1_pa = 0x3000_0000;
-    let bar1_size = 0x0100_0000;
-    const REGION: u64 = 0xE000_1000;
-    const POOL: u64 = 0xE000_7000;
+fn bind_bar1_refuses_bad_state_and_rolls_back() {
+    use nv_win_core::mmu::pascal_wddm;
+    let bar1_pa = 0x5000_0000;
+    let bar1_size = 256 << 20;
+    const TABLES: u64 = 0x2000_0000;
+    const POOL: u64 = 0x2010_0000;
+    let plan = bar1_host_plan();
 
     // Already enabled BAR1 block or USERD base is refused before writes.
     for (block, userd) in [(0x8000_0000u32, 0u32), (0, 0x1000_0000u32)] {
@@ -432,11 +697,12 @@ fn bind_userd_bar1_refuses_bad_state_and_rolls_back() {
         MmioAccess::write32(&mut mapped, BAR1_BLOCK, block);
         MmioAccess::write32(&mut mapped, nv_win_core::fifo::load::BAR1_USERD_BASE, userd);
         assert_eq!(
-            crate::pascal_mmu::bind_userd_bar1(
+            crate::pascal_mmu::bind_bar1(
                 &mut mapped,
                 bar1_pa,
                 bar1_size,
-                REGION,
+                &plan,
+                TABLES,
                 POOL,
                 4096,
             )
@@ -454,15 +720,21 @@ fn bind_userd_bar1_refuses_bad_state_and_rolls_back() {
     let mut mapped = unsafe { MappedBar0::map(test_bar()) }.expect("mock MmMapIoSpace allocates");
     // Geometry/address validation.
     assert_eq!(
-        crate::pascal_mmu::bind_userd_bar1(&mut mapped, 0, bar1_size, REGION, POOL, 4096).err(),
+        crate::pascal_mmu::bind_bar1(&mut mapped, 0, bar1_size, &plan, TABLES, POOL, 4096).err(),
         Some(StageFError::Bar1(2))
     );
     assert_eq!(
-        crate::pascal_mmu::bind_userd_bar1(
+        crate::pascal_mmu::bind_bar1(&mut mapped, bar1_pa, 16 << 20, &plan, TABLES, POOL, 4096)
+            .err(),
+        Some(StageFError::Bar1(2))
+    );
+    assert_eq!(
+        crate::pascal_mmu::bind_bar1(
             &mut mapped,
             bar1_pa,
-            Bar1VramSpan::VA + 4095,
-            REGION,
+            bar1_size,
+            &plan,
+            TABLES + 0x1000,
             POOL,
             4096
         )
@@ -470,14 +742,25 @@ fn bind_userd_bar1_refuses_bad_state_and_rolls_back() {
         Some(StageFError::Bar1(2))
     );
     assert_eq!(
-        crate::pascal_mmu::bind_userd_bar1(&mut mapped, bar1_pa, bar1_size, REGION, REGION, 4096)
+        crate::pascal_mmu::bind_bar1(&mut mapped, bar1_pa, bar1_size, &plan, TABLES, TABLES, 4096)
+            .err(),
+        Some(StageFError::Bar1(2))
+    );
+    assert_eq!(
+        crate::pascal_mmu::bind_bar1(&mut mapped, bar1_pa, bar1_size, &plan, TABLES, POOL, 4095)
+            .err(),
+        Some(StageFError::Bar1(2))
+    );
+    let empty = pascal_wddm::Bar1Plan::EMPTY;
+    assert_eq!(
+        crate::pascal_mmu::bind_bar1(&mut mapped, bar1_pa, bar1_size, &empty, TABLES, POOL, 4096)
             .err(),
         Some(StageFError::Bar1(2))
     );
     // Busy BAR1 bind is refused before writes.
     MmioAccess::write32(&mut mapped, BIND_STATUS, 3);
     assert_eq!(
-        crate::pascal_mmu::bind_userd_bar1(&mut mapped, bar1_pa, bar1_size, REGION, POOL, 4096)
+        crate::pascal_mmu::bind_bar1(&mut mapped, bar1_pa, bar1_size, &plan, TABLES, POOL, 4096)
             .err(),
         Some(StageFError::Bar1(1))
     );
@@ -485,7 +768,7 @@ fn bind_userd_bar1_refuses_bad_state_and_rolls_back() {
     // No PRI FIFO space: invalidation fails and the BAR1 block rolls back.
     MmioAccess::write32(&mut mapped, mmu_v2_pascal::NV_PFB_PRI_MMU_CTRL, 0);
     assert_eq!(
-        crate::pascal_mmu::bind_userd_bar1(&mut mapped, bar1_pa, bar1_size, REGION, POOL, 4096)
+        crate::pascal_mmu::bind_bar1(&mut mapped, bar1_pa, bar1_size, &plan, TABLES, POOL, 4096)
             .err(),
         Some(StageFError::Bar1(5))
     );
@@ -497,11 +780,17 @@ fn bind_userd_bar1_refuses_bad_state_and_rolls_back() {
     // Unreadable BAR1 block is refused.
     MmioAccess::write32(&mut mapped, BAR1_BLOCK, u32::MAX);
     assert_eq!(
-        crate::pascal_mmu::bind_userd_bar1(&mut mapped, bar1_pa, bar1_size, REGION, POOL, 4096)
+        crate::pascal_mmu::bind_bar1(&mut mapped, bar1_pa, bar1_size, &plan, TABLES, POOL, 4096)
             .err(),
         Some(StageFError::Bar1(1))
     );
     unsafe { mapped.unmap() };
+    let mut unmapped = MappedBar0::unmapped();
+    assert_eq!(
+        crate::pascal_mmu::bind_bar1(&mut unmapped, bar1_pa, bar1_size, &plan, TABLES, POOL, 4096)
+            .err(),
+        Some(StageFError::Bar1(1))
+    );
 }
 
 #[test]

@@ -2997,7 +2997,11 @@ unsafe fn start_runtime(
         // Diagnostic-only read-only Stage F scaffolding: logs the VRAM/BAR1 based
         // WDDM memory accounting without publishing or changing the adapter.
         if unsafe { driver_settings::trial_dword("PreGspStageF") }.is_some() {
-            crate::pregsp::stage_f_report(&ctx.bar0_map, ctx.bar1_size, ctx.bar1.host_aperture());
+            crate::pregsp::stage_f_report(
+                &ctx.bar0_map,
+                ctx.bar1_size,
+                nv_win_core::mmu::pascal_wddm::bar1_host_aperture(ctx.bar1_pa, ctx.bar1_size),
+            );
         }
         // Stage F publication gate. Absent on an installed system; when present
         // the pre-GSP publication plan is built and applied behind fail-closed
@@ -4096,7 +4100,9 @@ unsafe fn pre_gsp_publish(
         return NtStatus::NOT_SUPPORTED.raw();
     }
     let reserved = nv_win_core::gpu::pre_gsp::wddm_plan::GP107_RESERVED_BYTES;
-    let host = ctx.bar1.host_aperture();
+    // The pre-GSP Pascal BAR1 owner publishes `[0, aperture)` of BAR1 as the
+    // local segment CPU host aperture; the GSP `ctx.bar1` owner is unbound.
+    let host = nv_win_core::mmu::pascal_wddm::bar1_host_aperture(ctx.bar1_pa, ctx.bar1_size);
     let (plan, owner) = match crate::stage_f::PreGspRuntime::prepare_owned(
         &mut ctx.bar0_map,
         ctx.bar1_size,
@@ -4165,7 +4171,7 @@ unsafe fn pre_gsp_publish(
     }
     if let Err(error) = ctx
         .pre_gsp
-        .bind_userd_bar1(&mut ctx.bar0_map, ctx.bar1_pa, ctx.bar1_size)
+        .bind_bar1(&mut ctx.bar0_map, ctx.bar1_pa, ctx.bar1_size)
     {
         klog::record(
             b"PreGspBar1",
@@ -4188,7 +4194,7 @@ unsafe fn pre_gsp_publish(
         b"PreGspBar1",
         u64::from(1u32),
         ctx.pre_gsp.userd_pool_fb(),
-        crate::pascal_mmu::USERD_BAR1_VA,
+        ctx.pre_gsp.bar1_userd_va(),
         ctx.pre_gsp.bar1_fb(),
     );
     if let Some(shim) = ctx.pre_gsp.root_shim(true, 0) {
@@ -6824,6 +6830,52 @@ unsafe extern "system" fn dxgk_ddi_map_cpu_host_aperture(
             u64::from(arg.segment_id),
         );
     }
+    if unsafe { (&raw const (*ctx).pre_gsp.published).read() } {
+        // Pre-GSP Pascal BAR1 host-aperture owner: map 64 KiB big pages and
+        // invalidate the BAR1 PDB (HUB_ONLY) once after the runs.
+        let pre = unsafe { &mut *(&raw mut (*ctx).pre_gsp) };
+        let bar0 = unsafe { &mut *(&raw mut (*ctx).bar0_map) };
+        let limit = unsafe { raw_local_segment_budget(ctx) };
+        let mut bytes = 0u64;
+        let mut ok = true;
+        for run in map_runs(aperture, segment) {
+            if pre
+                .map_cpu_host_aperture(bar0, run.aperture_page, run.segment_page, run.pages, limit)
+                .is_err()
+            {
+                klog::record(
+                    b"HostApMapErr",
+                    u64::from(run.aperture_page),
+                    run.segment_page,
+                    u64::from(run.pages),
+                    limit,
+                );
+                ok = false;
+                break;
+            }
+            bytes += u64::from(run.pages) << 16;
+        }
+        if let Err(error) = pre.invalidate_bar1(bar0) {
+            klog::record(
+                b"HostApMapErr",
+                u64::from(error.code()),
+                u64::from(error.detail()),
+                0,
+                0,
+            );
+            ok = false;
+        }
+        {
+            // SAFETY: `wddm_state` is only reached under `state_lock`.
+            let _state = unsafe { (*(&raw const (*ctx).state_lock)).lock_raise_to_dpc() };
+            unsafe { (*(&raw mut (*ctx).wddm_state)).add_cpu_aperture_bytes(bytes) };
+        }
+        return if ok {
+            NtStatus::SUCCESS.raw()
+        } else {
+            NtStatus::UNSUCCESSFUL.raw()
+        };
+    }
     // Only the fields this DDI uses are borrowed; other DDIs run on the
     // rest of the context at the same time. `bar1` belongs to the mutex
     // held here. The register mapping is read by value: its base and
@@ -6920,24 +6972,55 @@ unsafe extern "system" fn dxgk_ddi_unmap_cpu_host_aperture(
             0,
         );
     }
-    // Field borrows as in the map DDI.
-    // SAFETY: Dxgkrnl keeps the context alive across the call.
-    let bar1 = unsafe { &mut *(&raw mut (*ctx).bar1) };
-    let mut bar0 = unsafe { crate::pci::RawBar0::of(&raw const (*ctx).bar0_map) };
-    let mut ok = true;
-    for run in unmap_runs(aperture) {
-        ok &= bar1.unmap(&mut bar0, run.aperture_page, run.pages);
-    }
-    crate::hw_exec::mark_pt_dirty();
-    if ok {
-        // SAFETY: `wddm_state` is only reached under `state_lock`.
-        let _state = unsafe { (*(&raw const (*ctx).state_lock)).lock_raise_to_dpc() };
-        unsafe {
-            (*(&raw mut (*ctx).wddm_state)).sub_cpu_aperture_bytes(arg.number_of_pages << 16)
-        };
-        NtStatus::SUCCESS.raw()
+    if unsafe { (&raw const (*ctx).pre_gsp.published).read() } {
+        // Pre-GSP Pascal BAR1 owner: clear the PTEs; the TLB invalidate stays
+        // deferred to the next map call as on stock.
+        let pre = unsafe { &mut *(&raw mut (*ctx).pre_gsp) };
+        let bar0 = unsafe { &mut *(&raw mut (*ctx).bar0_map) };
+        let mut ok = true;
+        for run in unmap_runs(aperture) {
+            if let Err(error) = pre.unmap_cpu_host_aperture(bar0, run.aperture_page, run.pages) {
+                klog::record(
+                    b"HostApUnmapErr",
+                    u64::from(run.aperture_page),
+                    u64::from(run.pages),
+                    u64::from(error.code()),
+                    u64::from(error.detail()),
+                );
+                ok = false;
+            }
+        }
+        crate::hw_exec::mark_pt_dirty();
+        if ok {
+            // SAFETY: `wddm_state` is only reached under `state_lock`.
+            let _state = unsafe { (*(&raw const (*ctx).state_lock)).lock_raise_to_dpc() };
+            unsafe {
+                (*(&raw mut (*ctx).wddm_state)).sub_cpu_aperture_bytes(arg.number_of_pages << 16)
+            };
+            NtStatus::SUCCESS.raw()
+        } else {
+            NtStatus::UNSUCCESSFUL.raw()
+        }
     } else {
-        NtStatus::UNSUCCESSFUL.raw()
+        // Field borrows as in the map DDI.
+        // SAFETY: Dxgkrnl keeps the context alive across the call.
+        let bar1 = unsafe { &mut *(&raw mut (*ctx).bar1) };
+        let mut bar0 = unsafe { crate::pci::RawBar0::of(&raw const (*ctx).bar0_map) };
+        let mut ok = true;
+        for run in unmap_runs(aperture) {
+            ok &= bar1.unmap(&mut bar0, run.aperture_page, run.pages);
+        }
+        crate::hw_exec::mark_pt_dirty();
+        if ok {
+            // SAFETY: `wddm_state` is only reached under `state_lock`.
+            let _state = unsafe { (*(&raw const (*ctx).state_lock)).lock_raise_to_dpc() };
+            unsafe {
+                (*(&raw mut (*ctx).wddm_state)).sub_cpu_aperture_bytes(arg.number_of_pages << 16)
+            };
+            NtStatus::SUCCESS.raw()
+        } else {
+            NtStatus::UNSUCCESSFUL.raw()
+        }
     }
 }
 

@@ -25,11 +25,13 @@ fn with_adapter(f: impl FnOnce(&mut WddmAdapterContext) + Send) {
                     (&raw mut (*p).device_group).write(rm_pool::DeviceGroup::default());
                     (&raw mut (*p).wddm_state).write(WddmState::new());
                     (&raw mut (*p).display).write(DisplayEngine::new());
+                    (&raw mut (*p).bar1).write(crate::bar1::Bar1::new());
                     storage.assume_init()
                 };
                 unsafe {
                     ctx.dispatch_mutex.init();
                     ctx.paging_mutex.init();
+                    ctx.bar1_mutex.init();
                     ctx.paging_events.init()
                 };
                 // Most contracts exercise callbacks after negotiation. Tests of
@@ -1322,7 +1324,7 @@ fn pre_gsp_submit_command_rings_doorbell_publishes_runlist_and_completes_fences(
         ctx.bar0_map = unsafe { MappedBar0::map(bar) }.expect("mock BAR0");
         MmioAccess::write32(&mut ctx.bar0_map, 0x0010_0c80, 0x0020_8001);
         ctx.pre_gsp
-            .bind_userd_bar1(&mut ctx.bar0_map, 0x5000_0000, 256 << 20)
+            .bind_bar1(&mut ctx.bar0_map, 0x5000_0000, 256 << 20)
             .unwrap();
         let mut trace = InterruptTrace::default();
         set_trace(ctx, &mut trace);
@@ -1457,6 +1459,162 @@ fn pre_gsp_submit_command_rings_doorbell_publishes_runlist_and_completes_fences(
         assert_eq!(unsafe { dxgk_ddi_destroy_context(raw.cast()) }, 0);
         assert_eq!(ctx.pre_gsp.runlist_entries(), 2);
         assert_eq!(MmioAccess::read32(&ctx.bar0_map, 0x2274) & 0xfffff, 2);
+        unsafe { ctx.bar0_map.unmap() };
+    });
+}
+
+#[test]
+fn pre_gsp_map_and_unmap_cpu_host_aperture_program_pascal_bar1_ptes() {
+    use nv_win_core::gpu::legacy_hal::mmu_v2_pascal;
+    use nv_win_core::gpu::MmioAccess;
+    use nv_win_core::mmu::pascal_wddm;
+    with_adapter(|ctx| {
+        const BAR1_PA: u64 = 0x5000_0000;
+        const BAR1_SIZE: u64 = 256 << 20;
+        let host = pascal_wddm::bar1_host_aperture(BAR1_PA, BAR1_SIZE).unwrap();
+        assert_eq!(host.physical, BAR1_PA);
+        assert_eq!(host.pages, 0xE00);
+        publish_pre_gsp_for_test(ctx, Some(host), 16 << 30);
+        assert_eq!(ctx.pre_gsp.plan.segments.host_aperture, Some(host));
+        assert_eq!(ctx.pre_gsp.plan.segments.local_bytes, 3840 << 20);
+        ctx.access.bind();
+        let bar = nv_win_abi::wddm::PciResourceBar {
+            bar_index: 0,
+            flags: 0,
+            physical_address: 0x3000_0000,
+            size: 0x0080_0000,
+        };
+        ctx.bar0_map = unsafe { MappedBar0::map(bar) }.expect("mock BAR0");
+        MmioAccess::write32(
+            &mut ctx.bar0_map,
+            mmu_v2_pascal::NV_PFB_PRI_MMU_CTRL,
+            0x0020_8001,
+        );
+        ctx.pre_gsp
+            .bind_bar1(&mut ctx.bar0_map, BAR1_PA, BAR1_SIZE)
+            .unwrap();
+        let bar1 = ctx.pre_gsp.bar1_plan();
+        assert_eq!(bar1.aperture_bytes, 224 << 20);
+        assert_eq!(bar1.userd_va, 224 << 20);
+
+        // The published local segment advertises the BAR1 host aperture.
+        let mut header = [0u8; 0x28];
+        let mut table = [0x55u8; 0x58 * 2];
+        header[..4].copy_from_slice(&2u32.to_le_bytes());
+        header[8..16].copy_from_slice(&(table.as_mut_ptr() as usize).to_le_bytes());
+        header[0x20..].copy_from_slice(&0x58u64.to_le_bytes());
+        assert_eq!(segment_query(ctx, 11, &mut header), 0);
+        let local_desc = &table[0x58..];
+        assert_eq!(
+            u32::from_le_bytes(local_desc[..4].try_into().unwrap()) & 0x2000,
+            0x2000
+        );
+        assert_eq!(
+            u64::from_le_bytes(local_desc[0x28..0x30].try_into().unwrap()),
+            BAR1_PA
+        );
+        assert_eq!(
+            u32::from_le_bytes(local_desc[0x30..0x34].try_into().unwrap()),
+            0xE00
+        );
+
+        // Two runs: aperture [2,3] -> segment [10,11] and aperture [7] -> [20].
+        let aperture = [2u32, 3, 7];
+        let segment = [10u64, 11, 20];
+        let mut map: DxgkArgMapCpuHostAperture = unsafe { core::mem::zeroed() };
+        map.segment_id = nv_win_core::segments::LOCAL as u16;
+        map.number_of_pages = aperture.len() as u64;
+        map.p_cpu_host_aperture_pages = aperture.as_ptr();
+        map.p_memory_segment_pages = segment.as_ptr();
+        assert_eq!(
+            unsafe { dxgk_ddi_map_cpu_host_aperture(from_mut(ctx).cast(), &map) },
+            NtStatus::SUCCESS.raw()
+        );
+        assert_eq!(ctx.wddm_state.cpu_aperture_mapped_bytes(), 3 << 16);
+        let pramin = |address: u64| 0x0070_0000u32 + (address & 0xffff) as u32;
+        let read_pte = |ctx: &WddmAdapterContext, va: u64| {
+            let addr =
+                pascal_wddm::bar1_pte64k_address(ctx.pre_gsp.bar1_fb(), bar1.chunks, va).unwrap();
+            u64::from(MmioAccess::read32(&ctx.bar0_map, pramin(addr)))
+                | (u64::from(MmioAccess::read32(&ctx.bar0_map, pramin(addr) + 4)) << 32)
+        };
+        assert_eq!(
+            read_pte(ctx, 2 << 16),
+            pascal_wddm::bar1_pte_64k(10 << 16).unwrap()
+        );
+        assert_eq!(
+            read_pte(ctx, 3 << 16),
+            pascal_wddm::bar1_pte_64k(11 << 16).unwrap()
+        );
+        assert_eq!(
+            read_pte(ctx, 7 << 16),
+            pascal_wddm::bar1_pte_64k(20 << 16).unwrap()
+        );
+        // The map invalidated the BAR1 PDB with HUB_ONLY.
+        let tables_fb = ctx.pre_gsp.bar1_fb();
+        assert_eq!(
+            MmioAccess::read32(&ctx.bar0_map, mmu_v2_pascal::NV_PFB_PRI_MMU_INVALIDATE_PDB),
+            ((tables_fb >> 12) as u32) << 4
+        );
+        assert_eq!(
+            MmioAccess::read32(&ctx.bar0_map, mmu_v2_pascal::NV_PFB_PRI_MMU_INVALIDATE),
+            0x8000_00c5
+        );
+
+        // Out-of-aperture and out-of-segment runs return UNSUCCESSFUL and add
+        // no bytes.
+        let bad_aperture = [0xE00u32];
+        let zero_segment = [0u64];
+        map.number_of_pages = 1;
+        map.p_cpu_host_aperture_pages = bad_aperture.as_ptr();
+        map.p_memory_segment_pages = zero_segment.as_ptr();
+        assert_eq!(
+            unsafe { dxgk_ddi_map_cpu_host_aperture(from_mut(ctx).cast(), &map) },
+            NtStatus::UNSUCCESSFUL.raw()
+        );
+        assert_eq!(ctx.wddm_state.cpu_aperture_mapped_bytes(), 3 << 16);
+        let good_aperture = [4u32];
+        let over_budget_segment = [ctx.pre_gsp.plan.segments.local_bytes >> 16];
+        map.p_cpu_host_aperture_pages = good_aperture.as_ptr();
+        map.p_memory_segment_pages = over_budget_segment.as_ptr();
+        assert_eq!(
+            unsafe { dxgk_ddi_map_cpu_host_aperture(from_mut(ctx).cast(), &map) },
+            NtStatus::UNSUCCESSFUL.raw()
+        );
+        assert_eq!(ctx.wddm_state.cpu_aperture_mapped_bytes(), 3 << 16);
+
+        // Unmap clears all programmed pages and subtracts the mapped bytes.
+        let mut unmap: DxgkArgUnmapCpuHostAperture = unsafe { core::mem::zeroed() };
+        unmap.segment_id = nv_win_core::segments::LOCAL as u16;
+        unmap.number_of_pages = aperture.len() as u64;
+        unmap.p_cpu_host_aperture_pages = aperture.as_ptr();
+        assert_eq!(
+            unsafe { dxgk_ddi_unmap_cpu_host_aperture(from_mut(ctx).cast(), &unmap) },
+            NtStatus::SUCCESS.raw()
+        );
+        assert_eq!(ctx.wddm_state.cpu_aperture_mapped_bytes(), 0);
+        assert_eq!(read_pte(ctx, 2 << 16), 0);
+        assert_eq!(read_pte(ctx, 3 << 16), 0);
+        assert_eq!(read_pte(ctx, 7 << 16), 0);
+        // A failed unmap run reports UNSUCCESSFUL and changes no counter.
+        unmap.number_of_pages = 1;
+        unmap.p_cpu_host_aperture_pages = bad_aperture.as_ptr();
+        assert_eq!(
+            unsafe { dxgk_ddi_unmap_cpu_host_aperture(from_mut(ctx).cast(), &unmap) },
+            NtStatus::UNSUCCESSFUL.raw()
+        );
+        assert_eq!(ctx.wddm_state.cpu_aperture_mapped_bytes(), 0);
+        // Non-local segment ids remain invalid parameters.
+        unmap.segment_id = nv_win_core::segments::APERTURE as u16;
+        assert_eq!(
+            unsafe { dxgk_ddi_unmap_cpu_host_aperture(from_mut(ctx).cast(), &unmap) },
+            NtStatus::INVALID_PARAMETER.raw()
+        );
+        // A published adapter without a host aperture refuses map/unmap.
+        ctx.pre_gsp.unpublish(&mut ctx.bar0_map);
+        assert!(ctx.pre_gsp.is_empty());
+        assert_eq!(MmioAccess::read32(&ctx.bar0_map, 0x1704), 0);
+        assert_eq!(MmioAccess::read32(&ctx.bar0_map, 0x2254), 0);
         unsafe { ctx.bar0_map.unmap() };
     });
 }

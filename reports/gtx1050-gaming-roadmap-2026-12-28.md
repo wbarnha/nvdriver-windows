@@ -152,11 +152,23 @@ returns `STATUS_NOT_SUPPORTED` (Code 43). Everything below M0 is planned work.
   each WDDM root gets a shared 3-page Pascal PDE1/PDE0/PTE table set installed at root PDE2
   index 3 (preserved against WDDM level-3 updates); the channel GPFIFO ring and USERD page are
   mapped at `0xFF_E000_0000 + 0x2000*channel` (within the 40-bit RAMFC/GP-entry address limit)
-  and RAMFC `0x48`/`0x4c` holds that GPU VA. `PreGspPublish` binds the Pascal BAR1 USERD region
-  (`0x1704`, 5-page VRAM table + instance, HUB_ONLY PDB invalidate, `0x2254` = 2 MiB, BAR1
-  window mapped) and `submit_gpfifo` writes a GPFIFO entry through PRAMIN, flushes posted
-  writes and rings the doorbell by writing `GP_PUT` through the BAR1 USERD window (not yet
-  called by `DxgkDdiSubmitCommand`).
+  and RAMFC `0x48`/`0x4c` holds that GPU VA. `submit_gpfifo` writes a GPFIFO entry through
+  PRAMIN, flushes posted writes and rings the doorbell by writing `GP_PUT` through the BAR1
+  USERD window (now called from `DxgkDdiSubmitCommand`).
+- Pascal BAR1 host-aperture table owner landed host-tested: `pascal_wddm::bar1_host_aperture`
+  reserves the top 32 MiB of BAR1 (256 MiB BAR1 -> 224 MiB, 0xE00 64 KiB pages published as
+  `DXGK_CPUHOSTAPERTURE` in the Modern local-segment descriptor) and `bar1_plan` lays out the
+  Pascal v2 table block (PDE3/PD2/PD1/PD0, one 64 KiB big-page table per 512 MiB chunk, a 4 KiB
+  small table and instance block), with the driver's 4 KiB USERD page at a 2 MiB-aligned
+  boundary inside the reserve (`aperture_bytes`, or 2 MiB fallback without a host aperture).
+  Activation reserves the table block from the persistent VRAM owner; `PreGspPublish` fills it
+  through PRAMIN, writes the instance PDB + whole-span VA limit, binds `0x1704`, invalidates
+  the BAR1 PDB HUB_ONLY, maps the USERD window at `bar1_pa + userd_va` and publishes `0x2254`.
+  `DxgkDdiMapCpuHostAperture`/`UnmapCpuHostAperture` pre-GSP branches validate
+  aperture/segment/budget ranges, map/clear 64 KiB video PTEs in the big-page tables through
+  PRAMIN, invalidate the BAR1 PDB once per map (unmap deferred as on stock), update the
+  WDDM host-aperture counters and log `HostApMap`/`HostApUnmap`/failure tags; stop/unpublish
+  restores the previous registers and unmaps the BAR1 window.
 - Pre-GSP `DxgkDdiSubmitCommand` + fence/runlist plumbing landed host-tested: published
   channels are added to runlist 0 as single-channel Pascal TSGs (`0x2270`/`0x2274`,
   `0x2284` pending poll); `SubmitCommand` writes the GPFIFO entry, rings the BAR1 USERD
@@ -169,10 +181,10 @@ returns `STATUS_NOT_SUPPORTED` (Code 43). Everything below M0 is planned work.
   Remaining blockers for a real published Pascal adapter: engine/FIFO/GR bring-up and
   hardware interrupts (channels sit on runlist 0 and complete only from `GP_GET` polling;
   submitted work is not expected to execute on silicon yet), per-PDB targeted TLB
-  invalidation, 2 MiB pages, excluding WPR/display ranges from the Windows segment, a Pascal
-  BAR1 host-aperture table owner for the WDDM local segment (currently `None`), non-zero GPU
-  UUID, and live validation under the hardware test plan. `Trial\PreGspPublish` must not be
-  enabled on the dock yet.
+  invalidation for the WDDM channels, 2 MiB pages, excluding WPR/display ranges from the
+  Windows segment, non-zero GPU UUID, and live validation of the BAR1 host-aperture table
+  owner / host-aperture DDIs and all other Stage F paths (host-mocked only so far) under the
+  hardware test plan. `Trial\PreGspPublish` must not be enabled on the dock yet.
 
 ### M4 — Compute/graphics engine + user-mode interface
 - FIFO channel/runlist, GR context, compute and 3D classes, engine discovery for WDDM.
