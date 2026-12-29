@@ -843,7 +843,7 @@ pub(crate) mod tests {
         specs
     }
 
-    fn synthetic_gp10x() -> Vec<u8> {
+    pub(crate) fn synthetic_gp10x() -> Vec<u8> {
         synthetic(&gp10x_specs())
     }
 

@@ -95,6 +95,31 @@ only the current selector). WPR1 locking uses `NV_PFB_PRI_MMU_WPR1_ADDR_LO/HI`
   tracked and freed in the error path; `finish_start` -> `stop_runtime` is the single
   failed-start unwind. Never require a reboot to recover from a failed StartDevice.
 
+**Offline groundwork landed (`src/nvidia/src/gpu/pre_gsp/pascal_images.rs`, `[V]`):**
+host-side composition from the staged 43-role container using the existing
+`gp106_acr` / `gp106_wpr` / `wpr_blob` ports. `sizes(pack)` returns the required caller
+buffer sizes and requires all 22 GP10x roles plus `Gp102Role::AcrBlCode`/`AcrBlHeader`
+(the tagged `0x11401d8` SEC2 loader pair, which the staging tool takes from
+`gp102-r580-l2`). `compose` produces, into caller-owned buffers and without any register
+write:
+
+- ACR HS load image via `gp106_acr::prepare` (two `0x10ac08` fuse reads through the
+  caller's `RegisterIo`) followed by `gp106_acr::patch_wpr` with the final primary/shadow
+  region (`allocation_bytes`, attributes from the WPR request);
+- SEC2 HS bootloader via `gp106_acr::prepare_loader`;
+- PMU + SEC2 WPR shadow via `gp106_wpr::request` + `gp106_wpr::compose_into`.
+
+Measured on the real 582.78 container (`NV_WIN_PASCAL_FIRMWARE=target\pascal-fw\pascal_gp10x.bin`,
+debug word `0` and `1<<20`, `hwcfg` `0x400e0100`/`0x20420100`): ACR image 17,152 bytes,
+layout `[0, 256, 11008, 4096, 1, 256, 10752, 256, 0]`; SEC2 loader 512 bytes, entry
+`0xfd`; WPR request logical `0x82000`, allocation `0xa0000`, alignment `0x20000`,
+attributes `[12, 12]`, total `0x82000`, clients PMU (`0`) and SEC2 (`7`). The two-client
+set is the subset `gp106_wpr` supports; the full GP107 client set
+(FECS/GPCCS from the netlist, DPU, NVDEC) still needs a GP102/GP10x record table through
+`wpr_blob::compose` and is the next offline piece. Hardware `hwcfg` values must be read
+from `0x10a108`/`0x87108` on the live card; the composed image contents do not depend on
+the WPR1/protected-range reads that remain Stage A/B work.
+
 ### Stage C - SEC2/ACR (signed HS ucode)
 1. Compose the WPR shadow image in host memory from the role records (existing offline
    composer: `gp106_wpr.rs` + `wpr_blob.rs` + `lsf_*`/`firmware_unpack`; GP107-specific

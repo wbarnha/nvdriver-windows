@@ -49,6 +49,36 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
   - `tools\validate_all.ps1` with `C:\Program Files\LLVM\bin` on `PATH`: **ALL 6/6 GATES PASSED** (exit 0): fmt (workspace + kernel-wddm), clippy `-D warnings`, `cargo test --workspace` + examples + miniport fixture tests (443 passed in the miniport callbacks binary) + Python gate tests, `check_wddm_callbacks.py`, release `.sys` build (`LNK4216` exported `DriverEntry` warning only), PE gate `passed: true` with 644,096 bytes, largest stack 888 B, 0 SIMD, 0 errors, imports 70 `ntoskrnl.exe` + 2 `HAL.dll`.
   - Targeted: `gpu::firmware_pack` 10/10 passed (with `NV_WIN_PASCAL_FIRMWARE=target\pascal-fw\pascal_gp10x.bin`: 43 records, source SHA-256 prefix `ae938460`), `gpu::pre_gsp::start` 7/7 passed, `gpu::start_gate` 13/13 passed, miniport `firmware::tests::pascal_container_loader_reads_the_staged_driver_store_file` passed.
 
+## Stage B offline groundwork landed 2026-12-28 (branch `feat/gp107-pregsp`)
+
+- New `src/nvidia/src/gpu/pre_gsp/pascal_images.rs`: host-side composition of the GP10x
+  image set from the staged container, with no register writes and caller-owned buffers.
+  - `sizes(pack)`: requires all 22 GP10x roles plus `Gp102Role::AcrBlCode`/`AcrBlHeader`
+    (the tagged `0x11401d8` SEC2 loader pair from the `gp102-r580-l2` pack) and returns
+    `Sizes { acr_bytes, loader_bytes, wpr_scratch_bytes }`.
+  - `request(pack, workspace, scratch)`: `gp106_wpr::request` for the PMU + SEC2 clients.
+  - `compose(io, pack, inputs, acr, loader, wpr, scratch, workspace)`: `gp106_acr::prepare`
+    (two `0x10ac08` fuse reads via caller `RegisterIo`) + `gp106_acr::patch_wpr` with the
+    final WPR region, `gp106_acr::prepare_loader`, and `gp106_wpr::compose_into` for the
+    PMU + SEC2 shadow image. Checks all buffer lengths before the first register read.
+- Tests (`[V]`): synthetic pack missing `AcrBlCode` → `MissingRole(Gp102(AcrBlCode))`;
+  buffer-too-small checks return `Buffer(...)` with zero fuse reads; real 582.78 container
+  (`NV_WIN_PASCAL_FIRMWARE=target\pascal-fw\pascal_gp10x.bin`): for `debug_word` `0` and
+  `1<<20` with `hwcfg` `0x400e0100`/`0x20420100` → ACR image 17,152 bytes with layout
+  `[0, 256, 11008, 4096, 1, 256, 10752, 256, 0]`, SEC2 loader 512 bytes / entry `0xfd`,
+  WPR request `0x82000` logical / `0xa0000` allocation / `0x20000` alignment / attributes
+  `[12, 12]`, composed total `0x82000`, clients PMU (`0`) then SEC2 (`7`), all trailing
+  sentinels untouched.
+- Gap: only PMU + SEC2 clients; FECS/GPCCS from the netlist, DPU and NVDEC still need a
+  GP102/GP10x record table through `wpr_blob::compose` (Stage B next piece), then kernel
+  DMA/IOMMU + BAR2/PRAMIN services and WPR bounds reads.
+- Validation after Stage B (`[V]`, `target\validate-after-stageb-final.log`):
+  `tools\validate_all.ps1` with LLVM on `PATH` **ALL 6/6 GATES PASSED** (fmt, clippy
+  `-D warnings`, workspace + miniport 443 tests + Python gate tests, release `.sys`
+  644,096 bytes, PE gate `passed: true`, largest stack 888 B, 0 SIMD);
+  `gpu::pre_gsp::pascal_images` 3/3 passed with `NV_WIN_PASCAL_FIRMWARE` pointing at the
+  staged container (and the two synthetic tests pass without it).
+
 ## Work plan
 
 - **P0 — admit GP107M in the offline tables.** *(done, see above.)*
