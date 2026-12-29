@@ -101,6 +101,17 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
   instance/space/pinned/mapped and restores IRQ mask `0x200`, writes boot0 `0x137000a1` to
   `BASE+0x84`; re-submission is `Error::State` with no IO; `map_image` failure keeps
   ownership and `finish()` retires it. Test passed with `NV_WIN_PASCAL_FIRMWARE`.
+- Kernel Stage C adapters (`kernel-wddm/src/pci.rs`, `kernel-wddm/src/pregsp.rs`):
+  `MappedBar0: RegisterIo` (range-checked reads/writes), `AlignedDma` over `DmaAllocation`
+  with pure `align_within`, and read-only `stage_c_prepare` (DMA-backed temp WPR compose ->
+  exact 128 KiB-aligned primary/shadow, ACR HS image + `patch_wpr`, SEC2 loader, 6 page
+  tables, HS image, `Mapping`/descriptor, validated loader; workspace in zero-filled pool
+  memory). `Trial\PreGspStageC` gates `run_stage_c_entry` in StartDevice: logs
+  `PreGspStageC`, performs no register write/upload/start, still returns Code 43.
+  Host-mock tests (`tests/miniport/pregsp.rs`, `use_distinct_phys` helper): `RegisterIo`
+  bounds/round-trip, `align_within`, `AlignedDma` alignment/pool balance, and full
+  real-container preparation (WPR `0xe0000`, 5 clients `0xc6000`, ACR 17,152 B, loader
+  512 B/entry `0xfd`, descriptor `0x20==1`, disjoint spans, pool balanced).
 - Gap: DPU is not in `wpr_blob` (Linux GP107 loads it as a PMU ACR auxiliary client via
   `gp107_wpr::compose_pmu_clients`; needs its own REA-informed port); kernel DMA/IOMMU +
   BAR2/PRAMIN services and WPR bounds reads remain too.
@@ -135,6 +146,12 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
   `-D warnings`, workspace + miniport 443 tests + Python gate tests, release `.sys`
   645,120 bytes, PE gate `passed: true`, largest stack 888 B, 0 SIMD);
   `gp106_sec2_run::tests::staged_gp10x_container_runs_mapped_sec2_hs_runner_with_mock_bus`
+  passed with `NV_WIN_PASCAL_FIRMWARE=target\pascal-fw\pascal_gp10x.bin`.
+- Validation after kernel Stage C adapters (`[V]`,
+  `target\validate-after-kernel-stagec-final.log`): `tools\validate_all.ps1` with LLVM on
+  `PATH` **ALL 6/6 GATES PASSED** (fmt, clippy `-D warnings`, workspace + miniport 447
+  tests incl. 4 new `pregsp::tests` + Python gate tests, release `.sys` 689,152 bytes, PE
+  gate `passed: true`, largest stack 952 B, 0 SIMD); `pregsp::tests::stage_c_prepare_composes_with_kernel_adapters_and_host_mocks`
   passed with `NV_WIN_PASCAL_FIRMWARE=target\pascal-fw\pascal_gp10x.bin`.
 
 ## Work plan

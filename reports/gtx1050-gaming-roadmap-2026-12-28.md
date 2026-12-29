@@ -18,8 +18,16 @@ returns `STATUS_NOT_SUPPORTED` (Code 43). Everything below M0 is planned work.
   WPR patch, SEC2 bootloader, PMU+SEC2 WPR shadow, tested on the real 582.78 container.
 - `a95faeb` — `wpr_blob::Firmware::Gp102`: full five-client WPR shadow (NVDEC, GPCCS,
   FECS, PMU, SEC2) from the staged container; 4-client compute image without NVDEC.
-- `wpr_blob::stage_gp102` — primary/shadow WPR region reservations from
-  `mmu::placement::InternalHeap` with rollback on failure (landed in the next commit).
+- `d12bd1c` — `wpr_blob::stage_gp102`: primary/shadow WPR region reservations from
+  `mmu::placement::InternalHeap` with rollback on failure.
+- `cff6768` — preflight reads `PreGspCfg` inputs (`0x10ac08`/`0x10a108`/`0x87108`/`0x21644`)
+  and stops `InputsUnreadable`; real-container Stage C PRAMIN upload verified with the
+  shared mock framebuffer; TB link-drop investigation plan added.
+- `38dcbed` — real-container ACR loader/descriptor driven through `gp106_sec2_run::run`
+  with the mock Bus (success, re-submit refusal, map-failure recovery).
+- kernel Stage C adapters (`kernel-wddm/src/pregsp.rs`, landed in the follow-up commit):
+  `MappedBar0: RegisterIo`, `AlignedDma`, read-only DMA-backed `stage_c_prepare` behind
+  `Trial\PreGspStageC` logging `PreGspStageC`; still Code 43, no register writes/uploads.
 - Ported but not wired to StartDevice: `gp106_acr`, `gp106_wpr`, `wpr_blob`,
   `gp106_sec2_boot/control/run`, `gp106_upload`, `acr_load`, `gp104_pmu_init`,
   `gp104_sec2`, `gp106_gr_init`, `gr_fecs_start`, `gr_golden`, etc. (offline/unit-tested).

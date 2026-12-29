@@ -58,6 +58,17 @@ std::thread_local! {
     static TEST_IRQL: core::cell::Cell<Kirql> = const {core::cell::Cell::new(0)};
     static FAIL_AT: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
     static BALANCE: core::cell::Cell<isize> = const { core::cell::Cell::new(0) };
+    static DISTINCT_PHYS: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+    static NEXT_PHYS: core::cell::Cell<u64> = const { core::cell::Cell::new(0x1000_0000) };
+}
+
+/// Test-only DMA physical address mode: when enabled, each `MmGetPhysicalAddress`
+/// call returns a fresh 1 MiB-aligned address starting at `0x1000_0000` instead of
+/// the fixed `0x1000`. Used by tests that need distinct, aligned framebuffer
+/// allocations (WPR primary/shadow, HS pages/image).
+pub fn use_distinct_phys(on: bool) {
+    DISTINCT_PHYS.set(on);
+    NEXT_PHYS.set(0x1000_0000);
 }
 
 pub fn set_ticks(value: i64) {
@@ -260,7 +271,13 @@ unsafe extern "system" fn MmFreeContiguousMemorySpecifyCache(
 
 #[unsafe(no_mangle)]
 extern "system" fn MmGetPhysicalAddress(_: crate::nt::Pvoid) -> u64 {
-    0x1000
+    if DISTINCT_PHYS.get() {
+        let phys = NEXT_PHYS.get();
+        NEXT_PHYS.set(phys + 0x10_0000);
+        phys
+    } else {
+        0x1000
+    }
 }
 
 #[unsafe(no_mangle)]

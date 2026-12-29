@@ -1,0 +1,154 @@
+//! Host-mock tests for the kernel Stage C adapters: BAR0 RegisterIo, aligned
+//! non-paged DMA buffers, and read-only Stage C preparation from the staged
+//! container. No device or real BAR is touched.
+use super::*;
+use crate::host;
+use nv_win_abi::wddm::PciResourceBar;
+use nv_win_abi::NvStatus;
+use nv_win_core::gpu::pre_gsp::start::{
+    REG_FUSE_10AC08, REG_NVDEC_SELECT_21644, REG_PMU_HWCFG_10A108, REG_SEC2_HWCFG_87108,
+};
+use nv_win_core::gpu::registers::RegisterIo;
+use nv_win_core::mmu::gp106_sec2::PAGES;
+
+fn test_bar() -> PciResourceBar {
+    PciResourceBar {
+        bar_index: 0,
+        flags: 0,
+        physical_address: 0x2000_0000,
+        size: 0x0011_0000,
+    }
+}
+
+#[test]
+fn bar0_register_io_roundtrips_and_rejects_out_of_range() {
+    let mut mapped = unsafe { MappedBar0::map(test_bar()) }.expect("mock MmMapIoSpace allocates");
+    mapped.write32(0x0010_ac08, 0x1234_5678).unwrap();
+    assert_eq!(mapped.read32(0x0010_ac08), Ok(0x1234_5678));
+    assert_eq!(mapped.read32(0x0000_0000), Ok(0));
+    assert_eq!(mapped.read32(0x0000_0002), Ok(0));
+    assert_eq!(mapped.read32(0x0011_0000), Err(NvStatus::INVALID_ARGUMENT));
+    assert_eq!(
+        mapped.write32(0x0011_0000, 1),
+        Err(NvStatus::INVALID_ARGUMENT)
+    );
+    assert_eq!(mapped.read32(0xffff_fffc), Err(NvStatus::INVALID_ARGUMENT));
+    unsafe { mapped.unmap() };
+}
+
+#[test]
+fn align_within_handles_alignment_and_bounds() {
+    assert_eq!(
+        align_within(0x1000, 0x21000, 0x1000, 0x20000),
+        Some(0x1f000)
+    );
+    assert_eq!(align_within(0x1000_0000, 0x21000, 0x1000, 0x20000), Some(0));
+    assert_eq!(
+        align_within(0x1f000, 0x20000, 0x1000, 0x20000),
+        Some(0x1000)
+    );
+    assert_eq!(
+        align_within(0x1000, 0x20000, 0x1000, 0x20000),
+        Some(0x1f000)
+    );
+    assert_eq!(align_within(0x1000, 0x1f000, 0x1000, 0x20000), None);
+    assert_eq!(align_within(0, 0x1000, 0, 0x1000), None);
+    assert_eq!(align_within(0, 0x1000, 0x1000, 3), None);
+    assert_eq!(align_within(0, usize::MAX, 0x1000, 0x1000), Some(0));
+    assert_eq!(align_within(u64::MAX, 0x2000, 0x1000, 0x1000), None);
+}
+
+#[test]
+fn aligned_dma_allocates_distinct_aligned_buffers_and_returns_pool() {
+    let before = host::pool_balance();
+    host::use_distinct_phys(true);
+    let mut first = unsafe { AlignedDma::alloc(0x4000, 0x20000, FB_MAX_PHYS) }.unwrap();
+    let second = unsafe { AlignedDma::alloc(0x1000, 4096, FB_MAX_PHYS) }.unwrap();
+    assert_eq!(first.as_slice().len(), 0x4000);
+    assert_eq!(second.as_slice().len(), 0x1000);
+    assert_eq!(first.phys_addr() % 0x20000, 0);
+    assert_eq!(second.phys_addr() % 4096, 0);
+    assert_ne!(first.phys_addr(), second.phys_addr());
+    first.as_mut_slice().fill(0x5a);
+    assert!(first.as_slice().iter().all(|&byte| byte == 0x5a));
+    assert!(second.as_slice().iter().all(|&byte| byte == 0));
+    drop(first);
+    drop(second);
+    host::use_distinct_phys(false);
+    assert_eq!(host::pool_balance(), before);
+}
+
+/// Composes the Stage C image set from the real staged container using the
+/// host DMA/BAR mocks: distinct aligned physical addresses, 128 KiB-aligned WPR
+/// regions, five clients, the patched ACR image, loader, page tables and
+/// descriptor, with every allocation released before return.
+#[test]
+fn stage_c_prepare_composes_with_kernel_adapters_and_host_mocks() {
+    let Some(path) = std::env::var_os("NV_WIN_PASCAL_FIRMWARE") else {
+        std::eprintln!("NV_WIN_PASCAL_FIRMWARE unset; skipping");
+        return;
+    };
+    let bytes = std::fs::read(path).unwrap();
+    let pack = Pack::parse(&bytes).unwrap();
+    let before = host::pool_balance();
+    host::use_distinct_phys(true);
+    let mut mapped = unsafe { MappedBar0::map(test_bar()) }.expect("mock MmMapIoSpace allocates");
+    mapped.write32(REG_FUSE_10AC08, 0).unwrap();
+    mapped.write32(REG_PMU_HWCFG_10A108, 0x400e_0100).unwrap();
+    mapped.write32(REG_SEC2_HWCFG_87108, 0x2042_0100).unwrap();
+    mapped.write32(REG_NVDEC_SELECT_21644, 1).unwrap();
+    let config = PreGspConfig::read(&mapped);
+    assert_eq!(
+        config,
+        PreGspConfig {
+            debug_word: 0,
+            pmu_hwcfg: 0x400e_0100,
+            sec2_hwcfg: 0x2042_0100,
+            nvdec_select: 1,
+        }
+    );
+
+    let prepared = stage_c_prepare(&mut mapped, &pack, 0x137, &config)
+        .expect("Stage C preparation must pass on the real container");
+    assert_eq!(prepared.wpr_region.bytes, 0xe0000);
+    assert_eq!(prepared.wpr_region.attributes, [12, 12]);
+    assert_eq!(prepared.wpr_region.primary % 0x20000, 0);
+    assert_eq!(prepared.wpr_region.shadow % 0x20000, 0);
+    assert_ne!(prepared.wpr_region.primary, prepared.wpr_region.shadow);
+    assert_eq!(prepared.wpr_total_bytes, 0xc6000);
+    assert_eq!(prepared.wpr_clients, 5);
+    assert_eq!(prepared.acr_image_bytes, 17152);
+    assert_eq!(prepared.loader_bytes, 512);
+    assert_eq!(prepared.loader_entry, 0xfd);
+    assert_eq!(prepared.mapping.image_bytes(), 17152);
+    assert_eq!(prepared.mapping.image(), prepared.hs_image.phys_addr());
+    assert_eq!(prepared.descriptor[0x20..0x24], 1u32.to_le_bytes());
+    for index in 0..PAGES {
+        assert_eq!(
+            prepared.mapping.address(index),
+            prepared.pages.phys_addr() + (index as u64) * 4096
+        );
+    }
+    // WPR primary/shadow, page table, HS image and CPU images do not overlap.
+    let spans = [
+        (prepared.wpr_region.primary, 0xe0000u64),
+        (prepared.wpr_region.shadow, 0xe0000u64),
+        (prepared.pages.phys_addr(), STORAGE_BYTES as u64),
+        (prepared.hs_image.phys_addr(), 0x5000),
+    ];
+    for i in 0..spans.len() {
+        for j in (i + 1)..spans.len() {
+            let (a, alen) = spans[i];
+            let (b, blen) = spans[j];
+            assert!(
+                a + alen <= b || b + blen <= a,
+                "{a:#x}+{alen:#x} overlaps {b:#x}+{blen:#x}"
+            );
+        }
+    }
+
+    drop(prepared);
+    unsafe { mapped.unmap() };
+    host::use_distinct_phys(false);
+    assert_eq!(host::pool_balance(), before);
+}

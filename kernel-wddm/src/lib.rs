@@ -15,6 +15,7 @@ mod intrinsics;
 pub mod klog;
 pub mod nt;
 pub mod pci;
+pub mod pregsp;
 pub mod process_exit;
 pub mod sync;
 

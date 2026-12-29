@@ -1,0 +1,422 @@
+//! Kernel-side Stage C adapters for pre-GSP Pascal bring-up.
+//!
+//! Provides the Windows-facing pieces for the offline-verified GP10x Stage C
+//! image set: aligned non-paged coherent DMA regions (`AlignedDma`) for the WPR
+//! primary/shadow, ACR/loader CPU images and the SEC2 page tables/HS image, and
+//! `stage_c_prepare`, which composes the five-client WPR shadow, patches the
+//! ACR HS image for the granted WPR region, prepares the SEC2 loader and builds
+//! the page tables/DMA descriptor from the staged `pascal_gp10x.bin` container.
+//!
+//! `run_stage_c_entry` is the StartDevice hook; it is behind the
+//! `Trial\PreGspStageC` registry value and is read-only: it reads BAR0 inputs
+//! and the ACR fuse twice, allocates/composes buffers and logs `PreGspStageC`,
+//! but issues no register write, PRAMIN upload or Falcon start. StartDevice
+//! still returns `STATUS_NOT_SUPPORTED` (Code 43) with or without the hook.
+
+use crate::dma::{DmaAllocation, DEFAULT_DMA_MAX_PHYS};
+use crate::klog;
+use crate::pci::MappedBar0;
+use core::mem::size_of;
+use nv_win_core::gpu::firmware_pack::Pack;
+use nv_win_core::gpu::firmware_unpack::Workspace;
+use nv_win_core::gpu::gp106_acr::{self, WprRegion};
+use nv_win_core::gpu::gp106_sec2_boot;
+use nv_win_core::gpu::lsf_entry::AllocationRequest;
+use nv_win_core::gpu::nvdec_hs_run as hs;
+use nv_win_core::gpu::pre_gsp::pascal_images;
+use nv_win_core::gpu::pre_gsp::start::PreGspConfig;
+use nv_win_core::gpu::wpr_blob::{self, Composed, Firmware as WprFirmware, Inputs as WprInputs};
+use nv_win_core::gpu::ProbedIdentity;
+use nv_win_core::mmu::gp106_sec2::{Mapping, STORAGE_BYTES};
+
+/// Highest framebuffer physical address accepted by the GP107 WPR/SEC2 path (`1 << 37`).
+pub(crate) const FB_MAX_PHYS: u64 = 0x1f_ffff_ffff;
+/// CPU staging bound used to learn the WPR allocation request from the container.
+const WPR_COMPOSE_BOUND: usize = 0x10_0000;
+/// SEC2 IMEM word budget floor (2 KiB) when the hwcfg field is small.
+const SEC2_MIN_IMEM_WORDS: u32 = 0x200;
+
+/// Stable `PreGspStageC` error code/detail pair.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StageCError {
+    pub code: u32,
+    pub detail: u32,
+}
+
+impl StageCError {
+    const fn new(code: u32, detail: u32) -> Self {
+        Self { code, detail }
+    }
+}
+
+const ERR_ROLE: u32 = 1;
+const ERR_CONFIG: u32 = 2;
+const ERR_ALLOC: u32 = 3;
+const ERR_WPR: u32 = 4;
+const ERR_ACR: u32 = 5;
+const ERR_STATUS: u32 = 6;
+const ERR_MAPPING: u32 = 7;
+const ERR_LOADER: u32 = 8;
+
+const fn wpr_error_detail(error: wpr_blob::Error) -> u32 {
+    match error {
+        wpr_blob::Error::Entry(_) => 1,
+        wpr_blob::Error::Placement(_) => 2,
+        wpr_blob::Error::Image(_) => 3,
+        wpr_blob::Error::Images(_) => 4,
+        wpr_blob::Error::Netlist(_) => 5,
+        wpr_blob::Error::Unpack(_) => 6,
+        wpr_blob::Error::Record(_) => 7,
+        wpr_blob::Error::RecordSize(_) => 8,
+        wpr_blob::Error::Clients => 9,
+        wpr_blob::Error::Output => 10,
+        wpr_blob::Error::Scratch => 11,
+        wpr_blob::Error::ImageBytes(_) => 12,
+        wpr_blob::Error::Unsigned(_) => 13,
+        wpr_blob::Error::Unsupported(_) => 14,
+        wpr_blob::Error::Layout(_) => 15,
+    }
+}
+
+const fn hs_error_detail(error: &hs::Error) -> u32 {
+    match error {
+        hs::Error::Provider(status) => status.0,
+        hs::Error::Unsupported => 1,
+        hs::Error::Buffer => 2,
+        hs::Error::Layout => 3,
+        hs::Error::MissingObject => 4,
+        hs::Error::Unpack(_) => 5,
+        hs::Error::Signature(_) => 6,
+        hs::Error::Imem(_) => 7,
+        hs::Error::VprIndex => 8,
+    }
+}
+
+/// Offset inside a contiguous physical allocation of `alloc_len` bytes at
+/// `phys` at which `size` bytes remain and the start is `alignment`-aligned.
+pub(crate) const fn align_within(
+    phys: u64,
+    alloc_len: usize,
+    size: usize,
+    alignment: usize,
+) -> Option<usize> {
+    if size == 0 || alignment < 4 || (alignment & (alignment - 1)) != 0 {
+        return None;
+    }
+    let rem = phys % alignment as u64;
+    let add = if rem == 0 { 0 } else { alignment as u64 - rem };
+    if add > usize::MAX as u64 || phys.checked_add(add).is_none() {
+        return None;
+    }
+    let offset = add as usize;
+    match offset.checked_add(size) {
+        Some(end) if end <= alloc_len => Some(offset),
+        _ => None,
+    }
+}
+
+/// Physically contiguous cached DMA allocation plus an aligned sub-range.
+/// The whole allocation is released when this value drops.
+pub(crate) struct AlignedDma {
+    allocation: DmaAllocation,
+    offset: usize,
+    len: usize,
+}
+
+impl AlignedDma {
+    /// # Safety
+    /// Must be called at `IRQL <= APC_LEVEL` on a Windows x64 kernel thread
+    /// (see [`DmaAllocation::alloc_coherent`]).
+    pub(crate) unsafe fn alloc(size: usize, alignment: usize, max_phys: u64) -> Option<Self> {
+        if alignment < 4 || (alignment & (alignment - 1)) != 0 {
+            return None;
+        }
+        let alloc_len = size.checked_add(alignment - 1)?;
+        let allocation = unsafe { DmaAllocation::alloc_coherent(alloc_len, max_phys) }?;
+        let offset = align_within(allocation.phys_addr(), allocation.size(), size, alignment)?;
+        Some(Self {
+            allocation,
+            offset,
+            len: size,
+        })
+    }
+
+    /// GPU-visible physical address of the aligned sub-range.
+    pub(crate) const fn phys_addr(&self) -> u64 {
+        self.allocation.phys_addr() + self.offset as u64
+    }
+
+    /// CPU view of the sub-range. No GPU engine or DMA may access it concurrently.
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        let bytes = unsafe { self.allocation.as_bytes() };
+        &bytes[self.offset..self.offset + self.len]
+    }
+
+    /// Mutable CPU view of the sub-range. Caller guarantees exclusive access.
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [u8] {
+        let bytes = unsafe { self.allocation.as_bytes_mut() };
+        &mut bytes[self.offset..self.offset + self.len]
+    }
+}
+
+/// Host-composed Stage C images and their DMA backing. No register write or
+/// upload has happened; dropping this value frees every allocation. Some fields
+/// are consumed by the next upload step and by host tests, hence the dead-code
+/// allowance for the read-only prepare hook.
+#[allow(dead_code)]
+pub(crate) struct StageCPrepared {
+    pub wpr_region: WprRegion,
+    pub wpr_total_bytes: u32,
+    pub wpr_clients: usize,
+    pub acr_layout: hs::Layout,
+    pub acr_image_bytes: usize,
+    pub loader_entry: u32,
+    pub loader_bytes: usize,
+    pub mapping: Mapping,
+    pub descriptor: [u8; 0x54],
+    pub wpr_primary: AlignedDma,
+    pub wpr_shadow: AlignedDma,
+    pub acr: AlignedDma,
+    pub loader: AlignedDma,
+    pub pages: AlignedDma,
+    pub hs_image: AlignedDma,
+}
+
+/// Learns the WPR allocation request by composing into a CPU staging buffer.
+#[inline(never)]
+fn wpr_request(
+    pack: &Pack<'_>,
+    inputs: &WprInputs,
+    workspace: &mut Workspace,
+    scratch: &mut [u8],
+) -> Result<AllocationRequest, StageCError> {
+    let mut temp =
+        unsafe { DmaAllocation::alloc_coherent(WPR_COMPOSE_BOUND, DEFAULT_DMA_MAX_PHYS) }
+            .ok_or(StageCError::new(ERR_ALLOC, 3))?;
+    let mut composed = Composed::EMPTY;
+    WprFirmware::Gp102
+        .compose_into(
+            pack,
+            inputs,
+            workspace,
+            scratch,
+            unsafe { temp.as_bytes_mut() },
+            &mut composed,
+        )
+        .map_err(|error| StageCError::new(ERR_WPR, wpr_error_detail(error)))?;
+    Ok(composed.request)
+}
+
+/// Composes the full GP102/GP10x WPR shadow into `output` at `inputs.region_base`
+/// and returns the request, total bytes and client count (keeps `Composed` out of
+/// the caller's stack frame).
+#[inline(never)]
+fn wpr_compose_at(
+    pack: &Pack<'_>,
+    inputs: &WprInputs,
+    workspace: &mut Workspace,
+    scratch: &mut [u8],
+    output: &mut [u8],
+) -> Result<(AllocationRequest, u32, usize), StageCError> {
+    let mut composed = Composed::EMPTY;
+    WprFirmware::Gp102
+        .compose_into(pack, inputs, workspace, scratch, output, &mut composed)
+        .map_err(|error| StageCError::new(ERR_WPR, wpr_error_detail(error)))?;
+    Ok((composed.request, composed.total_bytes, composed.count))
+}
+
+/// Allocates the DMA regions and composes the Stage C image set from `pack`.
+/// Only reads BAR0 (two ACR fuse reads via `bar0` and the caller-read config).
+/// No register write, PRAMIN upload or Falcon start is issued.
+#[inline(never)]
+pub(crate) fn stage_c_prepare(
+    bar0: &mut MappedBar0,
+    pack: &Pack<'_>,
+    chip_id: u32,
+    config: &PreGspConfig,
+) -> Result<StageCPrepared, StageCError> {
+    if let Some(register) = config.first_unreadable() {
+        return Err(StageCError::new(ERR_CONFIG, register));
+    }
+    pack.validate_for_chip(chip_id)
+        .map_err(|role| StageCError::new(ERR_ROLE, role.code()))?;
+    let sizes = pascal_images::sizes(pack).map_err(|error| match error {
+        pascal_images::Error::MissingRole(role) => StageCError::new(ERR_ROLE, role.code()),
+        _ => StageCError::new(ERR_STATUS, 0),
+    })?;
+
+    // All-zero Workspace is valid by its contract; keep it off the kernel stack.
+    let mut workspace_alloc =
+        unsafe { DmaAllocation::alloc_coherent(size_of::<Workspace>(), DEFAULT_DMA_MAX_PHYS) }
+            .ok_or(StageCError::new(ERR_ALLOC, 1))?;
+    let workspace: &mut Workspace =
+        unsafe { &mut *workspace_alloc.as_mut_ptr().cast::<Workspace>() };
+
+    let nvdec = (config.nvdec_select & 1 != 0).then_some(1u32);
+    let mut wpr_inputs = WprInputs {
+        region_base: 0,
+        pmu_debug_word: config.debug_word,
+        nvdec_select_word: nvdec,
+        pmu_hwcfg: config.pmu_hwcfg,
+        sec2_hwcfg: config.sec2_hwcfg,
+    };
+    let scratch_bytes = WprFirmware::Gp102
+        .scratch_bytes(pack, nvdec)
+        .map_err(|error| StageCError::new(ERR_WPR, wpr_error_detail(error)))?;
+    let mut scratch = unsafe { AlignedDma::alloc(scratch_bytes, 4, DEFAULT_DMA_MAX_PHYS) }
+        .ok_or(StageCError::new(ERR_ALLOC, 2))?;
+
+    // First composition only learns the exact WPR allocation request.
+    let request = wpr_request(pack, &wpr_inputs, workspace, scratch.as_mut_slice())?;
+    let allocation_bytes = request.allocation_bytes as usize;
+    let alignment = request.alignment as usize;
+    let logical_bytes = request.logical_bytes as usize;
+    if allocation_bytes == 0 || logical_bytes == 0 || logical_bytes > allocation_bytes {
+        return Err(StageCError::new(ERR_WPR, 16));
+    }
+    let mut wpr_primary = unsafe { AlignedDma::alloc(allocation_bytes, alignment, FB_MAX_PHYS) }
+        .ok_or(StageCError::new(ERR_ALLOC, 4))?;
+    let wpr_shadow = unsafe { AlignedDma::alloc(allocation_bytes, alignment, FB_MAX_PHYS) }
+        .ok_or(StageCError::new(ERR_ALLOC, 5))?;
+
+    // Compose the real image at the granted primary physical address.
+    wpr_inputs.region_base = wpr_primary.phys_addr();
+    let (got_request, wpr_total_bytes, wpr_clients) = wpr_compose_at(
+        pack,
+        &wpr_inputs,
+        workspace,
+        scratch.as_mut_slice(),
+        &mut wpr_primary.as_mut_slice()[..logical_bytes],
+    )?;
+    if got_request != request || wpr_total_bytes != request.logical_bytes {
+        return Err(StageCError::new(ERR_WPR, 17));
+    }
+    let region = WprRegion {
+        primary: wpr_primary.phys_addr(),
+        shadow: wpr_shadow.phys_addr(),
+        bytes: request.allocation_bytes,
+        attributes: request.attributes,
+    };
+
+    // ACR HS load image, patched with the final WPR placement.
+    let mut acr = unsafe { AlignedDma::alloc(sizes.acr_bytes, 4, DEFAULT_DMA_MAX_PHYS) }
+        .ok_or(StageCError::new(ERR_ALLOC, 6))?;
+    let (acr_layout, acr_image_bytes) = {
+        let image = gp106_acr::prepare(bar0, pack, workspace, acr.as_mut_slice())
+            .map_err(|error| StageCError::new(ERR_ACR, hs_error_detail(&error)))?
+            .map_err(|status| StageCError::new(ERR_STATUS, status.0))?;
+        gp106_acr::patch_wpr(image.bytes, image.layout, region)
+            .map_err(|error| StageCError::new(ERR_ACR, hs_error_detail(&error)))?;
+        (image.layout, image.bytes.len())
+    };
+
+    // SEC2 HS loader, validated by the same leaf the runner uses.
+    let configured_words = (config.sec2_hwcfg & 0x1ff) << 6;
+    let max_words = if configured_words < SEC2_MIN_IMEM_WORDS {
+        SEC2_MIN_IMEM_WORDS
+    } else {
+        configured_words
+    };
+    let mut loader = unsafe { AlignedDma::alloc(sizes.loader_bytes, 4, DEFAULT_DMA_MAX_PHYS) }
+        .ok_or(StageCError::new(ERR_ALLOC, 7))?;
+    let (loader_entry, loader_bytes) = {
+        let code = gp106_acr::prepare_loader(pack, workspace, loader.as_mut_slice(), max_words)
+            .map_err(|error| StageCError::new(ERR_ACR, hs_error_detail(&error)))?
+            .map_err(|status| StageCError::new(ERR_STATUS, status.0))?;
+        let entry = code.entry;
+        let bytes = code.code.len();
+        drop(code);
+        gp106_sec2_boot::Loader::new(&loader.as_slice()[..bytes], entry, max_words)
+            .map_err(|_| StageCError::new(ERR_LOADER, 0))?;
+        (entry, bytes)
+    };
+
+    // SEC2 address space: six 4 KiB pages plus the page-aligned HS image.
+    let mut pages = unsafe { AlignedDma::alloc(STORAGE_BYTES, 4096, FB_MAX_PHYS) }
+        .ok_or(StageCError::new(ERR_ALLOC, 8))?;
+    let hs_bytes = acr_image_bytes
+        .checked_next_multiple_of(4096)
+        .ok_or(StageCError::new(ERR_MAPPING, 4))?;
+    let hs_image = unsafe { AlignedDma::alloc(hs_bytes, 4096, FB_MAX_PHYS) }
+        .ok_or(StageCError::new(ERR_ALLOC, 9))?;
+    let page_addresses = core::array::from_fn(|i| pages.phys_addr() + (i as u64) * 4096);
+    let mapping = Mapping::new(page_addresses, hs_image.phys_addr(), acr_image_bytes as u32)
+        .map_err(|_| StageCError::new(ERR_MAPPING, 1))?;
+    mapping
+        .prepare(pages.as_mut_slice())
+        .map_err(|_| StageCError::new(ERR_MAPPING, 2))?;
+    let descriptor = mapping
+        .dma_descriptor(acr_layout)
+        .map_err(|_| StageCError::new(ERR_MAPPING, 3))?;
+
+    Ok(StageCPrepared {
+        wpr_region: region,
+        wpr_total_bytes,
+        wpr_clients,
+        acr_layout,
+        acr_image_bytes,
+        loader_entry,
+        loader_bytes,
+        mapping,
+        descriptor,
+        wpr_primary,
+        wpr_shadow,
+        acr,
+        loader,
+        pages,
+        hs_image,
+    })
+}
+
+/// StartDevice hook for the read-only Stage C preparation. Called only when
+/// `Trial\PreGspStageC` is present; logs `PreGspStageC` with a result code,
+/// WPR addresses and total/clients (success) or error code/detail (failure).
+///
+/// # Safety
+/// Must be called at `PASSIVE_LEVEL` from StartDevice with a live BAR0 mapping.
+#[inline(never)]
+pub(crate) unsafe fn run_stage_c_entry(identity: &ProbedIdentity, bar0: &mut MappedBar0) {
+    let firmware = match unsafe { crate::firmware::load_driver_store_pascal_fw() } {
+        Ok(firmware) => firmware,
+        Err(status) => {
+            klog::record(b"PreGspStageC", 0, status.raw() as u32 as u64, 0, 0);
+            return;
+        }
+    };
+    let pack = match Pack::parse(firmware.as_slice()) {
+        Ok(pack) => pack,
+        Err(error) => {
+            klog::record(b"PreGspStageC", 1, u64::from(error.code()), 0, 0);
+            return;
+        }
+    };
+    let config = PreGspConfig::read(bar0);
+    match stage_c_prepare(bar0, &pack, identity.boot_id.chip_id, &config) {
+        Ok(prepared) => {
+            let region = prepared.wpr_region;
+            let total_and_clients =
+                u64::from(prepared.wpr_total_bytes) | ((prepared.wpr_clients as u64) << 32);
+            klog::record(
+                b"PreGspStageC",
+                2,
+                region.primary,
+                region.shadow,
+                total_and_clients,
+            );
+            drop(prepared);
+        }
+        Err(error) => {
+            klog::record(
+                b"PreGspStageC",
+                3,
+                u64::from(error.code),
+                u64::from(error.detail),
+                0,
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "../../tests/miniport/pregsp.rs"]
+mod tests;

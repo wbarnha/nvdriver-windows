@@ -4,6 +4,8 @@ pub(crate) mod bus;
 pub(crate) mod resources;
 use crate::nt::{MmMapIoSpace, MmUnmapIoSpace, Pvoid};
 use nv_win_abi::wddm::PciResourceBar;
+use nv_win_abi::NvStatus;
+use nv_win_core::gpu::registers::RegisterIo;
 use nv_win_core::gpu::MmioAccess;
 
 /// Uncached BAR0 MMIO mapping owned by `WddmAdapterContext`.
@@ -199,5 +201,28 @@ impl MmioAccess for MappedBar0 {
             return;
         }
         unsafe { core::ptr::write_volatile(self.base.add(off).cast::<u32>(), value) }
+    }
+}
+
+/// Fallible BAR0 register access for the hardware-core state machines
+/// (`acr_load`, `gp106_acr`, `wpr_blob`, `gp106_upload`, ...). Offsets outside
+/// the mapped BAR0 range fail with `NV_ERR_INVALID_ARGUMENT` instead of reading
+/// or writing outside the mapping; in-range values are passed through unchanged
+/// (unreadable hardware words such as `0xffffffff`/`0xbadf....` are the
+/// caller's to interpret).
+impl RegisterIo for MappedBar0 {
+    fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        if !self.contains32(offset) {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        Ok(MmioAccess::read32(self, offset))
+    }
+
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+        if !self.contains32(offset) {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        MmioAccess::write32(self, offset, value);
+        Ok(())
     }
 }

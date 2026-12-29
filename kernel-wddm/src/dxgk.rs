@@ -2941,11 +2941,21 @@ unsafe fn start_runtime(
     // register, issues no GSP/FLR command and returns STATUS_NOT_SUPPORTED, which unwinds
     // through finish_start -> stop_runtime exactly like the old refusal (Code 43).
     if identity.arch_family == nv_win_core::gpu::chip_arch::ArchFamily::Pascal {
-        let mut ops = KernelPreGspStart {
-            bar0: &ctx.bar0_map,
-            firmware: None,
+        let status = {
+            let mut ops = KernelPreGspStart {
+                bar0: &ctx.bar0_map,
+                firmware: None,
+            };
+            nv_win_core::gpu::pre_gsp::start::attempt_start(&identity, &mut ops)
         };
-        let status = nv_win_core::gpu::pre_gsp::start::attempt_start(&identity, &mut ops);
+        // Diagnostic-only read-only Stage C preparation gate. The registry value is absent
+        // on an installed system; when present it logs `PreGspStageC` from DMA-backed,
+        // freshly composed WPR/ACR/loader buffers (allocations released before return) and
+        // still returns the preflight status unchanged. No register write, upload or Falcon
+        // start is issued.
+        if unsafe { driver_settings::trial_dword("PreGspStageC") }.is_some() {
+            unsafe { crate::pregsp::run_stage_c_entry(&identity, &mut ctx.bar0_map) };
+        }
         return status.raw();
     }
     ctx.adapter.probe_vbios_version(&ctx.bar0_map);

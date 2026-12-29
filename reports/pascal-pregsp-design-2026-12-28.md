@@ -181,6 +181,26 @@ implementations before this path may write hardware.
    retry loops). Later teardown must run the ACR unload image on PMU/SEC2 to clear WPR1
    (`acr_unload.rs`, `pmu_unload.rs`).
 
+**Kernel adapters landed (`kernel-wddm/src/pci.rs`, `kernel-wddm/src/pregsp.rs`, `[V]`):**
+`MappedBar0` now implements `RegisterIo` (range-checked fallible reads/writes, out-of-range
+`NV_ERR_INVALID_ARGUMENT`). `pregsp::AlignedDma` wraps `DmaAllocation` (`MmAllocateContiguousMemorySpecifyCache`
++ `MmGetPhysicalAddress`) and aligns a sub-range inside a contiguous DMA allocation via the
+pure `align_within` helper (WPR primary/shadow at the request's 128 KiB alignment below
+`1<<37`). `pregsp::stage_c_prepare` allocates all buffers in DMA memory (`WprFirmware::Gp102`
+compose request temp -> exact primary/shadow, ACR HS image, SEC2 loader, 6 page-table pages,
+page-aligned HS image, workspace in zeroed pool-backed memory), reads the ACR fuse through
+`MappedBar0`'s `RegisterIo`, composes five clients at the granted primary address, patches
+the HS image, builds the SEC2 `Mapping` page tables and descriptor and validates the loader
+with `gp106_sec2_boot::Loader::new`. It performs no register write, PRAMIN upload or Falcon
+start. StartDevice calls `run_stage_c_entry` only when the `Trial\PreGspStageC` value is
+present (absent on an installed system); it logs `PreGspStageC` (result code, primary/shadow
+physical addresses, total bytes/clients, or error code/detail) and frees every allocation
+before returning. Host-mock tests (`tests/miniport/pregsp.rs`) cover `RegisterIo` round-trip
+and bounds, `align_within`, `AlignedDma` alignment/distinctness/pool balance, and full
+preparation on the real 582.78 container: WPR `0xe0000` region at 128 KiB-aligned distinct
+addresses, 5 clients / `0xc6000` bytes, ACR 17,152 bytes, loader 512 bytes / entry `0xfd`,
+descriptor `0x20 == 1`, six page addresses, no overlapping spans, heap/pool returned.
+
 ### Stage D - PMU LS start
 1. Build the PMU LS image from `PmuLsLayout/Image/Sig` in the WPR region.
 2. Load LS PMU DMEM/surface, start PMU (non-halting start), write the PMU INIT message/queues
