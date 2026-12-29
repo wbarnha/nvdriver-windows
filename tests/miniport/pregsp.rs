@@ -643,12 +643,25 @@ fn stage_e_prepare_decodes_netlist_and_reserves_gr_vram() {
     assert_eq!(prepared.plan.bundle_bytes, 0x3000);
     assert_eq!(prepared.plan.pagepool_bytes, 0x2_0000);
     assert_eq!(prepared.plan.attrib_bytes, 0x20_7c00);
-    assert_eq!(prepared.plan.total_bytes, 0x22_bc00);
+    assert_eq!(prepared.plan.total_bytes, 0x26_c000);
+    assert_eq!(prepared.plan.page_table_bytes(), Some(0x6000));
     assert_eq!(prepared.plan.netlist_bytes, 90_504);
     assert_eq!(prepared.lengths, [2472, 7680, 6216, 12288]);
     assert_eq!(prepared.vram.address() % 0x1000, 0);
     assert!(prepared.vram.bytes() >= prepared.plan.total_bytes);
+    assert_eq!(prepared.table_vram.address() % 0x1000, 0);
+    assert!(prepared.table_vram.bytes() >= 0x6000);
     assert!(prepared.vram.address() >= 0x40000);
+    assert!(!overlaps(
+        (
+            prepared.vram.address(),
+            prepared.vram.address() + prepared.vram.bytes()
+        ),
+        (
+            prepared.table_vram.address(),
+            prepared.table_vram.address() + prepared.table_vram.bytes()
+        )
+    ));
     prepared.release_vram(&mut fb);
     assert_eq!(fb.free_ranges(), &vr_before[..]);
     drop(prepared);

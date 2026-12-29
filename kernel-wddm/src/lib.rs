@@ -9,6 +9,7 @@ pub mod dma;
 pub mod dxgk;
 pub mod fb;
 pub mod firmware;
+pub mod gr;
 pub mod gsp_session;
 pub mod hw_exec;
 #[cfg(not(test))]

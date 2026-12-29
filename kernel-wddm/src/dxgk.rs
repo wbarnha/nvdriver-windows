@@ -2972,12 +2972,20 @@ unsafe fn start_runtime(
         // preflight status unchanged. With `Trial\PreGspStageCUpload` also present it copies
         // those buffers through the PRAMIN window (framebuffer writes only, `PreGspUpload`);
         // no WPR1/engine register is written and no Falcon is started.
-        if unsafe { driver_settings::trial_dword("PreGspStageC") }.is_some() {
-            let upload = unsafe { driver_settings::trial_dword("PreGspStageCUpload") }.is_some();
-            let run_sec2 =
-                upload && unsafe { driver_settings::trial_dword("PreGspStageCRun") }.is_some();
-            let run_pmu =
-                run_sec2 && unsafe { driver_settings::trial_dword("PreGspStageDRun") }.is_some();
+        let stage_c = unsafe { driver_settings::trial_dword("PreGspStageC") }.is_some();
+        let upload =
+            stage_c && unsafe { driver_settings::trial_dword("PreGspStageCUpload") }.is_some();
+        let run_sec2 =
+            upload && unsafe { driver_settings::trial_dword("PreGspStageCRun") }.is_some();
+        let run_pmu =
+            run_sec2 && unsafe { driver_settings::trial_dword("PreGspStageDRun") }.is_some();
+        let stage_e = unsafe { driver_settings::trial_dword("PreGspStageE") }.is_some();
+        // The engine-writing Stage E run is reachable only when every prerequisite
+        // on the verified SEC2 -> PMU -> GR chain is explicitly enabled.
+        let run_gr = stage_e
+            && run_pmu
+            && unsafe { driver_settings::trial_dword("PreGspStageERun") }.is_some();
+        if stage_c {
             unsafe {
                 crate::pregsp::run_stage_c_entry(
                     &identity,
@@ -2985,6 +2993,7 @@ unsafe fn start_runtime(
                     upload,
                     run_sec2,
                     run_pmu,
+                    run_gr,
                 )
             };
         }
@@ -2996,8 +3005,10 @@ unsafe fn start_runtime(
         }
         // Diagnostic-only Stage E GR plan: validates the GP10x GR roles and
         // FECS/GPCCS records, decodes the netlist and reserves the GR staging
-        // VRAM range; no engine register write or GR start.
-        if unsafe { driver_settings::trial_dword("PreGspStageE") }.is_some() {
+        // VRAM range plus its page-table block; no engine register write or GR
+        // start. When the full chained run gate is present, the engine-writing
+        // run already happened inside `run_stage_c_entry`.
+        if stage_e && !run_gr {
             unsafe { crate::pregsp::run_stage_e_entry(&identity, &mut ctx.bar0_map) };
         }
         // Diagnostic-only read-only Stage F scaffolding: logs the VRAM/BAR1 based

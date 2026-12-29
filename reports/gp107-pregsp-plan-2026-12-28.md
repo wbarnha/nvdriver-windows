@@ -460,6 +460,38 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
       prepare (init lists 2,472/7,680/6,216/12,288 B; lease release). All host-mocked only:
       no FECS/GPCCS bootstrap/start, PGRAPH init/golden-context run or hardware interrupts yet;
       `Trial\PreGspStageE` is read-only diagnostic and `Trial\PreGspPublish` remains disabled.
+  - Thirteenth follow-up (GP10x FECS/GPCCS start + PGRAPH init/golden context over mapped
+    GR page tables, `[V]` host-mocked):
+    - Core `gr_plan`: appended two 0x20000 hub MMU debug buffers (`mmu_write_offset
+      0x22c000`, `mmu_read_offset 0x24c000`, `total_bytes 0x26c000`) and added
+      `build_page_tables` (4 KiB instance page with Pascal v2 PDB at `+0x200` + 49-bit VA
+      limit at `+0x208`, 6-page block: PDE3 root -> PDE2[3] -> PDE1[384] -> dual PDE0 slots
+      0/1 small halves -> two 4 KiB PTE pages) mapping `GR_STAGING_VA_BASE..+total` to
+      staging VRAM; `page_table_bytes = 0x6000`.
+    - Core `gr_boot`: `start_fecs_gpccs` (clear `FECS_CTXSW_CONTROL` bit 31, clear mailbox 0,
+      GPCCS then FECS start via CPUCTL/alias, mailbox-0 readiness, mailbox-6 `0x16..=0x18`
+      rejection, watchdog `0x21=0x7fffffff`, host interrupt `0xe0002`, methods
+      `0x10/0x16/0x25/0x1a` validated `4 KiB..=12 MiB`); `run_gr` also cycles GR+PFIFO in
+      `PMC_ENABLE`, programs hub MMU debug buffers/copies, runs `gp106_gr_init::init` over
+      `sw_nonctx`, then `gp104_gr_boot::create_golden` (bind/replay/save/unload/idle) over
+      the instance page; `save_mmu_state`/`restore_gr_state` snapshot and restore PMC, hub
+      words and copies while resetting GR+PFIFO.
+    - Kernel: new `kernel-wddm/src/gr.rs` (`GrIo` BAR0 `gr_golden::Io` adapter with latched
+      I/O errors); `stage_e_prepare` now reserves the 0x26c000 staging lease + 0x6000 table
+      lease; `stage_e_upload` builds/uploads instance + page tables through PRAMIN after
+      zeroing (flush posted writes); `stage_e_bringup` snapshots, runs `run_gr`, always
+      attempts cleanup; `run_stage_c_entry` keeps the Stage D PMU lease held across a chained
+      Stage E run under `Trial\PreGspStageERun` (requires Stage C+CUpload+CRun+DRun+Stage E+
+      ERun) and logs `PreGspGrRun` tag 1 (sizes + geometry), tag 2 (golden diagnostics), tag 3
+      (`ERR_GR_RUN = 17` setup/run), tag 4 (cleanup; leases left unreleased on failure).
+    - Host tests: core `gr_boot` 5 (mock GP107 full bring-up, invalid inputs, mailbox-6/size
+      rejection, real-container netlist, MMU snapshot/restore) + `gr_plan` 3 (incl.
+      page-table builder); miniport `pregsp` 11 (prepare with table lease); miniport 485
+      total. Still host-mocked
+      only: no hardware interrupt path, golden-context persistence into a live WDDM channel or
+      silicon verification; diagnostic cleanup resets GR and discards the golden context.
+      `Trial\PreGspStageERun`, `Trial\PreGspStageE` and `Trial\PreGspPublish` remain disabled
+      on the dock.
 - Gap: the six-client PMU ACR shadow, SEC2 runner/PMU start and VRAM owner are staged/wired
   offline, but live hardware readiness still needs exclusive framebuffer ownership/display
   reservation policy, kernel DMA/IOMMU + BAR2/PRAMIN ownership, and hardware verification of
@@ -634,6 +666,16 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
   largest stack 888 B, 0 SIMD, 0 errors; kernel build has only the pre-existing LNK4216
   linker-info warning). `Trial\PreGspPublish` and `Trial\PreGspStageE` remain host-tested only
   and are not enabled on the dock.
+- Validation after GP10x FECS/GPCCS start + PGRAPH init/golden context (`[V]`,
+  `target\validate-after-pascal-gr-bringup.log`): `tools\validate_all.ps1` with LLVM on
+  `PATH` **ALL 6/6 GATES PASSED** (fmt, clippy `-D warnings`, workspace lib 6128 passed / 164
+  ignored incl. 5 `gr_boot` + 3 `gr_plan` tests, miniport 485 tests incl. real-container
+  `stage_e_prepare` with staging + page-table leases, Python gate tests, release `.sys`
+  832,000 bytes SHA-256
+  `51df19a0e7bfd68e618f1a877cb5ba70836aac420e33e04bb609de75ac4e7191`, PE gate `passed: true`,
+  largest stack 888 B, 0 SIMD, 0 errors; kernel build has only the pre-existing LNK4216
+  linker-info warning). `Trial\PreGspStageERun`, `Trial\PreGspStageE` and
+  `Trial\PreGspPublish` remain host-tested only and are not enabled on the dock.
 
 ## Work plan
 

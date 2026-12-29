@@ -38,6 +38,7 @@ use nv_win_core::gpu::lsf_entry::AllocationRequest;
 use nv_win_core::gpu::nvdec_hs_run as hs;
 use nv_win_core::gpu::pmu_fbq;
 use nv_win_core::gpu::pre_gsp::engine_plan;
+use nv_win_core::gpu::pre_gsp::gr_boot;
 use nv_win_core::gpu::pre_gsp::gr_plan;
 use nv_win_core::gpu::pre_gsp::pascal_images;
 use nv_win_core::gpu::pre_gsp::pmu_acr;
@@ -91,6 +92,7 @@ const ERR_PMU_START: u32 = 13;
 const ERR_FB: u32 = 14;
 const ERR_ENGINE: u32 = 15;
 const ERR_GR: u32 = 16;
+const ERR_GR_RUN: u32 = 17;
 
 fn fb_error(error: FbError) -> StageCError {
     let detail = match error {
@@ -148,6 +150,7 @@ fn gr_error(error: gr_plan::Error) -> StageCError {
         gr_plan::Error::Unpack(_) => 2,
         gr_plan::Error::Netlist(_) => 3,
         gr_plan::Error::Buffer => 4,
+        gr_plan::Error::PageTable => 7,
     };
     StageCError::new(ERR_GR, detail)
 }
@@ -630,26 +633,30 @@ pub(crate) fn pre_gsp_engine_discovery(
 }
 
 /// Prepared Stage E GP10x GR configuration: validated plan, decoded netlist
-/// scratch (kept for `NetlistInitLists`), init-list lengths and one contiguous
-/// VRAM lease holding the instance block and global context buffers.
+/// scratch (kept for `NetlistInitLists`), init-list lengths, one contiguous
+/// VRAM lease holding the instance block, global context buffers and hub MMU
+/// debug buffers, and one VRAM lease for the GR staging page tables.
 #[allow(dead_code)]
 pub(crate) struct StageEPrepared {
     pub plan: gr_plan::GrPlan,
     pub netlist: AlignedDma,
     pub lengths: [usize; 4],
     pub vram: FbAllocation,
+    pub table_vram: FbAllocation,
 }
 
 impl StageEPrepared {
     pub(crate) fn release_vram(&mut self, fb: &mut FbOwner) {
+        let _ = fb.release(&mut self.table_vram);
         let _ = fb.release(&mut self.vram);
     }
 }
 
 /// Validates the GP10x GR roles/FECS/GPCCS/netlist, decodes the netlist into a
-/// DMA scratch buffer and reserves the contiguous GR VE range (instance page
-/// plus bundle/pagepool/attribute global context buffers) from `fb`. No
-/// register write or upload is issued.
+/// DMA scratch buffer and reserves the GR staging VRAM range (instance page,
+/// bundle/pagepool/attribute global context buffers and the two hub MMU debug
+/// buffers) plus the separate Pascal page-table block from `fb`. No register
+/// write or upload is issued.
 #[inline(never)]
 pub(crate) fn stage_e_prepare(
     pack: &Pack<'_>,
@@ -677,6 +684,7 @@ pub(crate) fn stage_e_prepare(
     if lengths.iter().any(|&length| length == 0) {
         return Err(StageCError::new(ERR_GR, 5));
     }
+    let table_bytes = plan.page_table_bytes().ok_or(StageCError::new(ERR_GR, 8))?;
     let mut vram = match fb.allocate(plan.total_bytes, 0x1000) {
         Ok(vram) => vram,
         Err(error) => return Err(fb_error(error)),
@@ -685,21 +693,249 @@ pub(crate) fn stage_e_prepare(
         let _ = fb.release(&mut vram);
         return Err(StageCError::new(ERR_GR, 6));
     }
+    let mut table_vram = match fb.allocate(table_bytes, 0x1000) {
+        Ok(table) => table,
+        Err(error) => {
+            let _ = fb.release(&mut vram);
+            return Err(fb_error(error));
+        }
+    };
+    if table_vram.bytes() < table_bytes {
+        let _ = fb.release(&mut vram);
+        let _ = fb.release(&mut table_vram);
+        return Err(StageCError::new(ERR_GR, 9));
+    }
     Ok(StageEPrepared {
         plan,
         netlist,
         lengths,
         vram,
+        table_vram,
     })
+}
+
+/// Result of a gated Stage E GR run: the core report or error, plus any
+/// cleanup/restore failure (when set, the staging VRAM lease is not released).
+struct StageERunOutcome {
+    report: Result<gr_boot::GrRunReport, StageCError>,
+    cleanup_error: Option<u32>,
+}
+
+/// Builds the GR instance page and Pascal page-table block into a DMA scratch
+/// buffer, zeroes the staging and table VRAM ranges through PRAMIN, uploads the
+/// instance page and tables, and flushes posted writes before any engine start.
+#[inline(never)]
+fn stage_e_upload(prepared: &StageEPrepared, bar0: &mut MappedBar0) -> Result<(), StageCError> {
+    let plan = prepared.plan;
+    let table_bytes = plan
+        .page_table_bytes()
+        .ok_or(StageCError::new(ERR_GR_RUN, 0x10))? as usize;
+    let buffer_bytes = 0x1000usize
+        .checked_add(table_bytes)
+        .ok_or(StageCError::new(ERR_GR_RUN, 0x11))?;
+    let mut pages = unsafe { AlignedDma::alloc(buffer_bytes, 4, DEFAULT_DMA_MAX_PHYS) }
+        .ok_or(StageCError::new(ERR_ALLOC, 32))?;
+    {
+        let (instance_page, tables) = pages.as_mut_slice().split_at_mut(0x1000);
+        gr_plan::build_page_tables(
+            prepared.vram.address(),
+            prepared.vram.address(),
+            prepared.table_vram.address(),
+            plan.total_bytes,
+            instance_page,
+            tables,
+        )
+        .map_err(|_| StageCError::new(ERR_GR_RUN, 0x12))?;
+    }
+    zero_fb_bytes(bar0, prepared.vram.address(), prepared.vram.bytes())
+        .map_err(|_| StageCError::new(ERR_GR_RUN, 0x13))?;
+    zero_fb_bytes(
+        bar0,
+        prepared.table_vram.address(),
+        prepared.table_vram.bytes(),
+    )
+    .map_err(|_| StageCError::new(ERR_GR_RUN, 0x14))?;
+    let bytes = pages.as_slice();
+    write_fb_bytes(bar0, prepared.vram.address(), &bytes[..0x1000])
+        .map_err(|_| StageCError::new(ERR_GR_RUN, 0x15))?;
+    write_fb_bytes(bar0, prepared.table_vram.address(), &bytes[0x1000..])
+        .map_err(|_| StageCError::new(ERR_GR_RUN, 0x16))?;
+    if !crate::pascal_mmu::flush_posted_writes(bar0) {
+        return Err(StageCError::new(ERR_GR_RUN, 0x17));
+    }
+    Ok(())
+}
+
+/// Runs the core GP10x FECS/GPCCS/PGRAPH/golden-context sequence over the
+/// uploaded stage, then always attempts to quiesce and restore the MMU/PMC
+/// state. The caller must keep FECS from using the staging pages before
+/// releasing the leases; a failed restore reports `cleanup_error`.
+#[inline(never)]
+fn stage_e_bringup(prepared: &mut StageEPrepared, bar0: &mut MappedBar0) -> StageERunOutcome {
+    let lists =
+        match nv_win_core::gpu::gp104_gr_boot::NetlistInitLists::parse(prepared.netlist.as_slice())
+        {
+            Ok(lists) => lists,
+            Err(_) => {
+                return StageERunOutcome {
+                    report: Err(StageCError::new(ERR_GR_RUN, 0x20)),
+                    cleanup_error: None,
+                }
+            }
+        };
+    if let Err(error) = stage_e_upload(prepared, bar0) {
+        return StageERunOutcome {
+            report: Err(error),
+            cleanup_error: None,
+        };
+    }
+    let plan = prepared.plan;
+    let instance_fb = prepared.vram.address();
+    let state = {
+        let mut io = crate::gr::GrIo::new(bar0);
+        match gr_boot::save_mmu_state(&mut io) {
+            Ok(state) => state,
+            Err(error) => {
+                let detail = match io.error() {
+                    Some(status) => 0x1_0000 | status.0,
+                    None => 0x100 | error.detail(),
+                };
+                return StageERunOutcome {
+                    report: Err(StageCError::new(ERR_GR_RUN, detail)),
+                    cleanup_error: None,
+                };
+            }
+        }
+    };
+    let report = {
+        let mut io = crate::gr::GrIo::new(bar0);
+        let result = gr_boot::run_gr(
+            &mut io,
+            &lists,
+            &plan.global_ctx_buffers(),
+            instance_fb,
+            instance_fb + plan.mmu_write_offset,
+            instance_fb + plan.mmu_read_offset,
+        );
+        let latched = io.error();
+        match (result, latched) {
+            (Ok(report), None) => Ok(report),
+            (Ok(_), Some(status)) => Err(StageCError::new(ERR_GR_RUN, 0x1_0000 | status.0)),
+            (Err(error), Some(status)) => Err(StageCError::new(
+                ERR_GR_RUN,
+                error.detail() | (1 << 31) | (status.0 & 0x7fff),
+            )),
+            (Err(error), None) => Err(StageCError::new(ERR_GR_RUN, error.detail())),
+        }
+    };
+    let cleanup_error = {
+        let mut io = crate::gr::GrIo::new(bar0);
+        let cleanup = gr_boot::restore_gr_state(&mut io, &state);
+        match (cleanup, io.error()) {
+            (Ok(()), None) => None,
+            (Err(error), _) => Some(0x100 | error.detail()),
+            (Ok(()), Some(status)) => Some(0x1_0000 | status.0),
+        }
+    };
+    StageERunOutcome {
+        report,
+        cleanup_error,
+    }
+}
+
+/// Runs Stage E preparation and, when `run` is true and the Stage C/D chain
+/// has handed over a live heap, the full FECS/GPCCS/PGRAPH/golden-context
+/// bring-up over the same `FbOwner`. Logs `PreGspGr` (plan) and
+/// `PreGspGrRun` (tag 1 success, tag 2 golden failure, tag 3 setup/run error,
+/// tag 4 cleanup/restore error). Returns `true` when all leases were released.
+#[inline(never)]
+fn run_stage_e_with_fb(
+    pack: &Pack<'_>,
+    chip_id: u32,
+    bar0: &mut MappedBar0,
+    fb: &mut FbOwner,
+    run: bool,
+) -> bool {
+    match stage_e_prepare(pack, chip_id, fb) {
+        Ok(mut prepared) => {
+            let sizes = u64::from(prepared.plan.bundle_bytes)
+                | (u64::from(prepared.plan.attrib_bytes) << 32);
+            klog::record(
+                b"PreGspGr",
+                2,
+                prepared.vram.address(),
+                prepared.plan.total_bytes,
+                sizes,
+            );
+            let mut release = true;
+            if run {
+                let outcome = stage_e_bringup(&mut prepared, bar0);
+                match outcome.report {
+                    Ok(report) if report.ok() => {
+                        let sizes_lo = u64::from(report.context.main)
+                            | (u64::from(report.context.zcull) << 32);
+                        let sizes_hi = u64::from(report.context.pm)
+                            | (u64::from(report.context.preempt) << 32);
+                        let geometry = u64::from(report.golden.step)
+                            | (u64::from(report.topology.gpc_count) << 8)
+                            | (u64::from(report.topology.tpc_count) << 16)
+                            | (u64::from(report.topology.rop_count) << 24);
+                        klog::record(b"PreGspGrRun", 1, sizes_lo, sizes_hi, geometry);
+                    }
+                    Ok(report) => {
+                        let outcome_word = u64::from(report.golden.status.0)
+                            | (u64::from(report.golden.step) << 32);
+                        let diagnostics = u64::from(report.golden.fecs_mailbox0)
+                            | (u64::from(report.golden.gr_status) << 32);
+                        klog::record(
+                            b"PreGspGrRun",
+                            2,
+                            outcome_word,
+                            diagnostics,
+                            u64::from(report.golden.unload_failed),
+                        );
+                    }
+                    Err(error) => klog::record(
+                        b"PreGspGrRun",
+                        3,
+                        u64::from(error.code),
+                        u64::from(error.detail),
+                        0,
+                    ),
+                }
+                if let Some(detail) = outcome.cleanup_error {
+                    klog::record(b"PreGspGrRun", 4, u64::from(detail), 0, 0);
+                    release = false;
+                }
+            }
+            if release {
+                prepared.release_vram(fb);
+            }
+            drop(prepared);
+            release
+        }
+        Err(error) => {
+            klog::record(
+                b"PreGspGr",
+                3,
+                u64::from(error.code),
+                u64::from(error.detail),
+                0,
+            );
+            true
+        }
+    }
 }
 
 /// Gated `Trial\PreGspStageE` read-only diagnostic hook: loads the staged
 /// container, runs the reversible VRAM/WPR selector discovery, validates the
 /// GP10x GR roles/FECS/GPCCS records, decodes the netlist and reserves the GR
-/// staging VRAM range. Logs `PreGspGr` tag 2 `[vram_address, total_bytes,
-/// bundle_bytes | attrib_bytes << 32]` or tag 3 `[code, detail, 0]` (tag 0 load
-/// status, tag 1 parse error). No engine register write, upload or GR/FECS
-/// start occurs; StartDevice stays Code 43.
+/// staging VRAM range plus its page-table block. Logs `PreGspGr` tag 2
+/// `[vram_address, total_bytes, bundle_bytes | attrib_bytes << 32]` or tag 3
+/// `[code, detail, 0]` (tag 0 load status, tag 1 parse error). No engine
+/// register write, upload or GR/FECS start occurs; StartDevice stays Code 43.
+/// The full engine-writing sequence is reachable only through the chained
+/// `Trial\PreGspStageERun` gate inside `run_stage_c_entry`.
 ///
 /// # Safety
 /// Must be called at `PASSIVE_LEVEL` from StartDevice.
@@ -733,28 +969,7 @@ pub(crate) unsafe fn run_stage_e_entry(identity: &ProbedIdentity, bar0: &mut Map
             return;
         }
     };
-    match stage_e_prepare(&pack, identity.boot_id.chip_id, &mut fb) {
-        Ok(mut prepared) => {
-            let sizes = u64::from(prepared.plan.bundle_bytes)
-                | (u64::from(prepared.plan.attrib_bytes) << 32);
-            klog::record(
-                b"PreGspGr",
-                2,
-                prepared.vram.address(),
-                prepared.plan.total_bytes,
-                sizes,
-            );
-            prepared.release_vram(&mut fb);
-            drop(prepared);
-        }
-        Err(error) => klog::record(
-            b"PreGspGr",
-            3,
-            u64::from(error.code),
-            u64::from(error.detail),
-            0,
-        ),
-    }
+    let _ = run_stage_e_with_fb(&pack, identity.boot_id.chip_id, bar0, &mut fb, false);
 }
 
 /// Learns the WPR allocation request by composing into a CPU staging buffer.
@@ -1244,12 +1459,12 @@ impl nv_win_core::mmu::pramin::Registers for PraminBar<'_> {
     }
 }
 
-/// Zeroes a 4 KiB-aligned VRAM range through the PRAMIN window (the PMU
-/// instance/surface must be clean before `gp104_pmu_init::start`).
+/// Zeroes a 4-byte-aligned VRAM range through the PRAMIN window. On a failed
+/// window transfer the window state is recovered before returning.
 #[inline(never)]
-fn zero_fb_range(bar0: &mut MappedBar0, address: u64, bytes: u64) -> Result<(), StageCError> {
-    if address & 3 != 0 || bytes & 3 != 0 {
-        return Err(StageCError::new(ERR_PMU_START, 0x102));
+fn zero_fb_bytes(bar0: &mut MappedBar0, address: u64, bytes: u64) -> Result<(), ()> {
+    if address & 3 != 0 || bytes & 3 != 0 || address.checked_add(bytes).is_none() {
+        return Err(());
     }
     let zeros = [0u8; 256];
     let mut window = Window::new();
@@ -1257,12 +1472,42 @@ fn zero_fb_range(bar0: &mut MappedBar0, address: u64, bytes: u64) -> Result<(), 
     let mut bus = PraminBar(bar0);
     while done < bytes {
         let chunk = (bytes - done).min(256) as usize;
-        window
+        if window
             .write(&mut bus, address + done, &zeros[..chunk])
-            .map_err(|_| StageCError::new(ERR_PMU_START, 0x101))?;
+            .is_err()
+        {
+            let _ = window.recover(&mut bus);
+            return Err(());
+        }
         done += chunk as u64;
     }
     Ok(())
+}
+
+/// Writes `bytes` to a VRAM address through the PRAMIN window, recovering the
+/// window on a transfer failure.
+#[inline(never)]
+fn write_fb_bytes(bar0: &mut MappedBar0, address: u64, bytes: &[u8]) -> Result<(), ()> {
+    if bytes.is_empty() || address & 3 != 0 || bytes.len() & 3 != 0 {
+        return Err(());
+    }
+    let mut window = Window::new();
+    let mut bus = PraminBar(bar0);
+    if window.write(&mut bus, address, bytes).is_err() {
+        let _ = window.recover(&mut bus);
+        return Err(());
+    }
+    Ok(())
+}
+
+/// Zeroes a 4 KiB-aligned VRAM range through the PRAMIN window (the PMU
+/// instance/surface must be clean before `gp104_pmu_init::start`).
+#[inline(never)]
+fn zero_fb_range(bar0: &mut MappedBar0, address: u64, bytes: u64) -> Result<(), StageCError> {
+    if address & 3 != 0 || bytes & 3 != 0 {
+        return Err(StageCError::new(ERR_PMU_START, 0x102));
+    }
+    zero_fb_bytes(bar0, address, bytes).map_err(|_| StageCError::new(ERR_PMU_START, 0x101))
 }
 
 /// Drives `gp104_pmu_init::start` with the Stage D VRAM plan, a Pascal
@@ -1300,7 +1545,10 @@ fn pmu_start_with(
 
 /// Stage D PMU start, called only after a verified SEC2 receipt. Allocates the
 /// Stage D instance/surface VRAM lease and CPU table image, drives
-/// `pmu_start_with`, then releases the VRAM lease.
+/// `pmu_start_with`, and returns the still-held prepared set so a chained
+/// Stage E run can allocate the GR staging range without reusing the live PMU
+/// surface. The caller releases the VRAM lease after any chained Stage E run;
+/// on failure the lease is released here.
 #[inline(never)]
 fn run_stage_d_pmu_start(
     bar0: &mut MappedBar0,
@@ -1308,14 +1556,18 @@ fn run_stage_d_pmu_start(
     chip_id: u32,
     config: &PreGspConfig,
     fb: &mut FbOwner,
-) -> Result<(u16, u32), StageCError> {
+) -> Result<(StageDPrepared, u16, u32), StageCError> {
     if let Some(register) = config.first_unreadable() {
         return Err(StageCError::new(ERR_PMU_START, register));
     }
     let mut prepared = stage_d_prepare(pack, chip_id, fb)?;
-    let result = pmu_start_with(bar0, &prepared.plan, prepared.tables.as_slice());
-    prepared.release_vram(fb);
-    result
+    match pmu_start_with(bar0, &prepared.plan, prepared.tables.as_slice()) {
+        Ok((falcon, frequency)) => Ok((prepared, falcon, frequency)),
+        Err(error) => {
+            prepared.release_vram(fb);
+            Err(error)
+        }
+    }
 }
 
 /// StartDevice hook for the Stage C preparation. Called only when
@@ -1329,6 +1581,9 @@ fn run_stage_d_pmu_start(
 /// When `run_sec2` is also true (`Trial\PreGspStageCRun`), the kernel SEC2
 /// runner executes and logs `PreGspSec2`; `run_pmu` (`Trial\PreGspStageDRun`)
 /// starts the Stage D PMU only after `PreGspSec2` reports verified receipts.
+/// When `run_gr` is also true (`Trial\PreGspStageERun` plus Stage E and all
+/// preceding gates present), Stage E runs on the same `FbOwner` while the
+/// Stage D placement is still leased, and logs `PreGspGr`/`PreGspGrRun`.
 /// Without those Trial values no register write or Falcon start occurs, and
 /// the returned StartDevice status stays Code 43.
 ///
@@ -1341,6 +1596,7 @@ pub(crate) unsafe fn run_stage_c_entry(
     upload: bool,
     run_sec2: bool,
     run_pmu: bool,
+    run_gr: bool,
 ) {
     let firmware = match unsafe { crate::firmware::load_driver_store_pascal_fw() } {
         Ok(firmware) => firmware,
@@ -1437,20 +1693,43 @@ pub(crate) unsafe fn run_stage_c_entry(
                                         &config,
                                         &mut fb,
                                     ) {
-                                        Ok((falcon, frequency)) => klog::record(
-                                            b"PreGspPmuStart",
-                                            1,
-                                            u64::from(falcon),
-                                            u64::from(frequency),
-                                            0,
-                                        ),
-                                        Err(error) => klog::record(
-                                            b"PreGspPmuStart",
-                                            0,
-                                            u64::from(error.code),
-                                            u64::from(error.detail),
-                                            0,
-                                        ),
+                                        Ok((mut stage_d, falcon, frequency)) => {
+                                            klog::record(
+                                                b"PreGspPmuStart",
+                                                1,
+                                                u64::from(falcon),
+                                                u64::from(frequency),
+                                                0,
+                                            );
+                                            if run_gr {
+                                                let _ = run_stage_e_with_fb(
+                                                    &pack,
+                                                    identity.boot_id.chip_id,
+                                                    bar0,
+                                                    &mut fb,
+                                                    true,
+                                                );
+                                            }
+                                            stage_d.release_vram(&mut fb);
+                                        }
+                                        Err(error) => {
+                                            klog::record(
+                                                b"PreGspPmuStart",
+                                                0,
+                                                u64::from(error.code),
+                                                u64::from(error.detail),
+                                                0,
+                                            );
+                                            if run_gr {
+                                                klog::record(
+                                                    b"PreGspGrRun",
+                                                    3,
+                                                    u64::from(ERR_GR_RUN),
+                                                    0x11,
+                                                    0,
+                                                );
+                                            }
+                                        }
                                     }
                                 } else {
                                     klog::record(
@@ -1460,7 +1739,18 @@ pub(crate) unsafe fn run_stage_c_entry(
                                         1,
                                         0,
                                     );
+                                    if run_gr {
+                                        klog::record(
+                                            b"PreGspGrRun",
+                                            3,
+                                            u64::from(ERR_GR_RUN),
+                                            0x10,
+                                            0,
+                                        );
+                                    }
                                 }
+                            } else if run_gr {
+                                klog::record(b"PreGspGrRun", 3, u64::from(ERR_GR_RUN), 0x12, 0);
                             }
                         }
                         Err(error) => klog::record(

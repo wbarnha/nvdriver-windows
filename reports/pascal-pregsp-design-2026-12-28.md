@@ -52,7 +52,7 @@ preflight, not a working Pascal adapter: no WDDM adapter is published.
 | WPR shadow (FECS/GPCCS/SEC2/DPU/NVDEC) | `Gp10xRole::Sec2LsImage/Desc/Sig` (`0x1153af0`/`0x1153b08`/`0x1153b20`), `DpuLsImage/Desc/Sig`, `NvdecLsImage/Desc/Sig`, `PmuHsBlHeader/Code` | `gp107_wpr::compose` / `compose_pmu_clients`, `gp107_firmware::compose_full_pmu` |
 | PMU LS | `Gp10xRole::PmuLsLayout` (`0x114f680`), `PmuLsImage` (`0x114f698`), `PmuLsSig` (`0x114b120`) | `gp107_pmu.rs` PMU start/shutdown, `pmu_ls_start`, `pmu_surface_size`, `pmu_fbq` |
 | ACR unload | `Gp10xRole::AcrUnloadBlHeader/Code` (bundle `0x11432e0`), `Gp102Role::AcrUnloadImage/Layout/SigProd/SigDebug/PatchLocation/PatchIndex` | `gp107_acr::prepare_unload`, `acr_unload` |
-| GR (GP102 pack; not yet used on GP107M) | `Gp102Role::GrNetlist`, `FecsBl/BlDesc/Sig`, `GpccsBl/BlDesc/Sig` | `acr_load`, `gp104_gr_boot`, `gr_fecs_start` |
+| GR (GP102 pack records; validated for GP10x Stage E) | `Gp102Role::GrNetlist`, `FecsBl/BlDesc/Sig`, `GpccsBl/BlDesc/Sig` | `gr_plan`/`gr_boot`, `gp104_gr_boot`, `gp106_gr_init` |
 | Scrubber (GP102 pack, later) | `Gp102Role::ScrubberImage/Layout/Patch*/Sig*` | VPR scrubber (needed only once VPR/display path exists) |
 
 `Pack::validate_for_chip(0x137)` therefore requires the 22 GP10x roles and accepts a
@@ -407,11 +407,50 @@ FECS/GPCCS `wpr_blob` plan assembly was already covered by the Stage B test.
 `gr_plan::plan(pack, chip_id)` now also builds the GP10x GR staging plan (GP106-family global
 context buffer sizes, 4 KiB instance block, contiguous offsets and GPU staging VAs) and
 `kernel-wddm` `stage_e_prepare` / `Trial\PreGspStageE` (`PreGspGr`) decodes the real netlist
-into DMA scratch and reserves/releases the GR VRAM lease without any engine register write
-(see the engine/FIFO discovery + Stage E paragraph above). Note: `gr_fecs_start` in this tree
-is the GV100 FECS/GPCCS start/context-size sequence; GP107's own FECS/GPCCS bootstrap/start,
-PGRAPH golden-context creation over mapped GR buffers and `gp107_gr` tables are not ported
-yet and remain REA/work before live GR init.
+into DMA scratch and reserves/releases the GR VRAM leases without any engine register write
+(see the engine/FIFO discovery + Stage E paragraph above).
+
+**Stage E FECS/GPCCS start + golden context landed (`pre_gsp/gr_boot.rs`,
+`pre_gsp/gr_plan.rs`, `[V]` host-mocked, behind chained `Trial\PreGspStageERun`):**
+`gr_plan::plan` appends the two 0x20000 hub MMU debug buffers after the attribute CB
+(`mmu_write_offset = 0x22c000`, `mmu_read_offset = 0x24c000`, aligned `total_bytes = 0x26c000`)
+and `gr_plan::build_page_tables` writes the 4 KiB instance page (Pascal v2 PDB at `+0x200`
+pointing at the table block, 49-bit VA limit at `+0x208`) plus a 6-page table block (PDE3
+root -> PDE2[3] -> PDE1[384] -> dual PDE0 slots 0/1 small-table halves -> two small PTE
+pages) mapping `GR_STAGING_VA_BASE..+0x26c000` to the staging VRAM. `gr_boot::start_fecs_gpccs`
+clears `FECS_CTXSW_CONTROL` bit 31, clears mailbox 0, starts loaded GPCCS then FECS
+(CPUCTL or alias), waits for mailbox-0 readiness, rejects mailbox-6 `0x16..=0x18`, pushes the
+watchdog (`0x21`, `0x7fffffff`), writes host interrupt enable `0xe0002`, and queries methods
+`0x10`/`0x16`/`0x25`/`0x1a` with a `4 KiB..=12 MiB` validation. `gr_boot::run_gr` also cycles
+GR+PFIFO in `PMC_ENABLE`, programs the hub MMU debug-buffer registers and their
+`0x1fac80..` copies to the staging VRAM, runs `gp106_gr_init::init` over `sw_nonctx` (live
+GP107 topology, raster/exception setup, FIFO access), then drives
+`gp104_gr_boot::create_golden` (bind, init-list replay with global CBs/floorsweep,
+golden save, scratch unload, idle) over the mapped instance. `save_mmu_state` /
+`restore_gr_state` snapshot and restore `PMC_ENABLE`, the four hub words and four copies,
+and reset GR+PFIFO so diagnostic runs stop FECS/GPCCS before releasing VRAM.
+`kernel-wddm` adds `GrIo` (BAR0 adapter with latched I/O errors), `stage_e_upload` (DMA
+instance+table build, PRAMIN zero/upload of staging+tables, posted-write flush),
+`stage_e_bringup` (snapshot -> `run_gr` -> unconditional cleanup) and the chained
+`Trial\PreGspStageERun` gate in `run_stage_c_entry`: it is reachable only with Stage C +
+CUpload + CRun + DRun + Stage E + ERun present, runs after a verified SEC2 receipt and
+successful PMU start while the same `FbOwner` still holds the Stage C WPR and Stage D PMU
+leases (avoiding reuse of the live PMU surface), and skips the standalone read-only Stage E
+hook in that case. `PreGspStageE` alone remains read-only and now also reserves the separate
+0x6000 page-table lease (`PreGspGr` total `0x26c000`). Logs: `PreGspGrRun` tag 1 success
+`[main | zcull<<32, pm | preempt<<32, step | gpc<<8 | tpc<<16 | rop<<24]`, tag 2 golden
+failure `[status | step<<32, fecs_mailbox0 | gr_status<<32, unload_failed]`, tag 3 setup/run
+error `[17, detail, 0]` (`ERR_GR_RUN = 17`), tag 4 cleanup/restore error `[detail, 0, 0]`
+(the staging leases are not released when cleanup fails). Host tests: core `gr_boot` 5
+(mock GP107 sequence, invalid inputs, mailbox-6/size rejection, real-container netlist, MMU
+snapshot/restore) + `gr_plan` 3 (including the page-table builder); miniport `pregsp` 11
+including the real-container prepare with table lease. Still host-mocked only: no hardware interrupt path,
+golden-context persistence for a live WDDM channel, or silicon validation; the diagnostic
+cleanup deliberately resets GR and discards the golden context. `Trial\PreGspStageERun` is
+not approved for the dock. Validation: `target\validate-after-pascal-gr-bringup.log` ALL 6/6
+gates passed; workspace lib 6128 passed / 164 ignored, miniport 485 passed, `.sys` 832,000
+bytes SHA-256 `51df19a0e7bfd68e618f1a877cb5ba70836aac420e33e04bb609de75ac4e7191`, largest
+stack 888 B, 0 SIMD.
 
 ### Stage F - WDDM adapter publication
 Only after the pre-GSP receipt proves MC/ACR/PMU/FECS and memory are owned can StartDevice
@@ -539,19 +578,23 @@ refuses publication if the topology has no valid GR/inventory; the discovered `E
 is stored in `ctx.rm_server.engines` so admin/UMD engine queries see the real PTOP engine set.
 `gr_plan::plan(pack, chip_id)` validates the GP10x roles, FECS/GPCCS records and netlist,
 derives the GP106/GP10x family global context buffer sizes (`bundle 0x3000`, `pagepool
-0x20000`, `attribute 0x207c00`), lays out the 4 KiB instance page plus buffers contiguously
-(`total 0x22bc00`) and assigns GPU virtual addresses under `GR_STAGING_VA_BASE =
-0x0000_00f0_0000_0000` (below the 40-bit GP-entry limit and disjoint from the channel window).
-`kernel-wddm` adds `pre_gsp_engine_discovery` (pool-owned `EngineCache<16>`/`Topology`, never on
-the kernel stack), `stage_e_prepare` (real container netlist decode into DMA scratch plus one
-contiguous 4 KiB-aligned GR VRAM lease, released on unwind) and the read-only
-`Trial\PreGspStageE` hook `run_stage_e_entry` logging `PreGspGr` tag 2 `[vram_address,
-total_bytes, bundle_bytes | attrib_bytes << 32]` (tag 3 `[code, detail, 0]`, tags 0/1 load/parse
-errors). Host tests: core `engine_plan` 2 + `gr_plan` 1; miniport `pregsp` 11 including
-GP104-topology-to-inventory discovery and real-container Stage E prepare (init-list lengths
-2,472/7,680/6,216/12,288 B, VRAM lease release). Still host-mocked only: no FECS/GPCCS start,
-PGRAPH register writes, golden-context creation or Stage E live gate; `Trial\PreGspStageE` is a
-read-only diagnostic and `Trial\PreGspPublish` is not approved for the dock. Validation:
+0x20000`, `attribute 0x207c00`), lays out the 4 KiB instance page, the three global context
+buffers and the two 0x20000 hub MMU debug buffers contiguously (`total 0x26c000`) and assigns
+GPU virtual addresses under `GR_STAGING_VA_BASE = 0x0000_00f0_0000_0000` (below the 40-bit
+GP-entry limit and disjoint from the channel window); its separate 6-page Pascal page-table
+block (`0x6000`) maps that VA range to the staging VRAM. `kernel-wddm` adds
+`pre_gsp_engine_discovery` (pool-owned `EngineCache<16>`/`Topology`, never on the kernel stack),
+`stage_e_prepare` (real container netlist decode into DMA scratch, the GR staging VRAM lease
+and the page-table lease, released on unwind) and the read-only `Trial\PreGspStageE` hook
+`run_stage_e_entry` logging `PreGspGr` tag 2 `[vram_address, total_bytes, bundle_bytes |
+attrib_bytes << 32]` (tag 3 `[code, detail, 0]`, tags 0/1 load/parse errors). The linked
+FECS/GPCCS start + PGRAPH init/golden-context path and its chained `Trial\PreGspStageERun`
+logging are described in the Stage E paragraph below. Host tests: core `engine_plan` 2 +
+`gr_plan` 3 + `gr_boot` 5; miniport `pregsp` 11 including GP104-topology-to-inventory
+discovery and real-container Stage E prepare (init-list lengths 2,472/7,680/6,216/12,288 B,
+staging + table lease release). Still host-mocked only: `Trial\PreGspStageE` is a read-only
+diagnostic, the `Trial\PreGspStageERun` engine sequence is not approved for the dock, and
+`Trial\PreGspPublish` is not approved for the dock. Validation:
 `target\validate-after-pascal-engine-gr-plan.log` ALL 6/6 gates passed; `.sys` 791,552 bytes
 SHA-256 `ba7a13d0c10f619aecf62a1eb7063efe719b63fdb8a6b9d1ee17f3aadd1d230b`, largest stack
 888 B, 0 SIMD.
@@ -661,7 +704,14 @@ plan `[1, fb_bytes, reference_local_span, reference_division_own]` or `[0, code,
 0]`), and `PreGspSeg` (Stage F provisional segment preview `[1, local_bytes,
 aperture_bytes, flags]` or `[0, code, detail, 0]`). `Trial\PreGspStageE` adds `PreGspGr` tag 2
 `[vram_address, total_bytes, bundle_bytes | attrib_bytes << 32]` (tag 0 load status, tag 1
-parse error, tag 3 `[code, detail, 0]` preparation failure `ERR_GR = 16`). With
+parse error, tag 3 `[code, detail, 0]` preparation failure `ERR_GR = 16`).
+With the chained `Trial\PreGspStageERun` gate (Stage C + CUpload + CRun + DRun + Stage E +
+ERun all present), the Stage C entry runs `PreGspGrRun` after verified SEC2 + PMU start:
+tag 1 `[main | zcull<<32, pm | preempt<<32, golden_step | gpc<<8 | tpc<<16 | rop<<24]`, tag 2
+golden failure `[status | step<<32, fecs_mailbox0 | gr_status<<32, unload_failed]`, tag 3
+`[17, detail, 0]` (`ERR_GR_RUN = 17`; 0x10 no verified SEC2, 0x11 PMU start failed, 0x12
+chained gate absent), tag 4 `[detail, 0, 0]` cleanup/restore failure (staging leases left
+unreleased). With
 `Trial\PreGspPublish` also present: `PreGspEng` `[1, hardware_count, mask_lo, mask_hi]` or
 failure `[0, 15, detail, 0]` (`ERR_ENGINE = 15`; detail 1-6 cache state, `0x10` topology
 discovery, `0x1_0000 | NvStatus` inventory, `0x20` no graphics engine, `0x21` duplicate

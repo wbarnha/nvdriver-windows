@@ -446,7 +446,7 @@ pub fn fecs_unload_ctx<I: Io>(io: &mut I, inst_block_phys: u64) -> NvStatus {
 /// Returns `Ok(false)` for explicit all-zero no-buffer mode, `Ok(true)` when all
 /// three VAs are non-zero, aligned, and encodable in 40-bit fields, or
 /// `Err(NvStatus::INVALID_ARGUMENT)` for a partially populated or unencodable set.
-fn validate_global_cb_vas(cb: &GlobalCtxBuffers) -> Result<bool, NvStatus> {
+pub(crate) fn validate_global_cb_vas(cb: &GlobalCtxBuffers) -> Result<bool, NvStatus> {
     let vas = [cb.bundle_cb_va, cb.pagepool_va, cb.attrib_cb_va];
     if vas.iter().all(|&va| va == 0) {
         return Ok(false);
