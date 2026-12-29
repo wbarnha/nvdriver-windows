@@ -1,0 +1,98 @@
+# Road to a playable GTX 1050 (dock, GP107M): milestone plan
+
+28 December 2026. Goal: run a real game on the Lenovo Thunderbolt 3 Graphics Dock
+GeForce GTX 1050 Mobile (`10de:1c8d`, GP107M, 4 GiB) with the clean-room Rust
+`nvdriver-windows` driver instead of stock 582.78.
+
+**Status today:** the driver does **not** start any Pascal GPU. It binds GP10x Pascal,
+reads the card state, validates the staged 43-role firmware container, logs the result and
+returns `STATUS_NOT_SUPPORTED` (Code 43). Everything below M0 is planned work.
+
+## What exists (branch `feat/gp107-pregsp`)
+
+- `a1c985c` — GP107M `0x1c8d` admitted in `hardware.rs` + INF as Pascal/PreGsp.
+- `b27c5d6` — fail-closed StartDevice preflight (`pre_gsp::start::attempt_start`): read-only
+  `PreGspProbe`, `NotPosted` check, `pascal_gp10x.bin` load/parse/role validation
+  (`PreGspFw`), stop `HardwareBootNotWired` (`PreGspStop`), Code 43, no writes.
+- `9360dd8` — host-side image composition (`pre_gsp::pascal_images`): ACR HS load image +
+  WPR patch, SEC2 bootloader, PMU+SEC2 WPR shadow, tested on the real 582.78 container.
+- `a95faeb` — `wpr_blob::Firmware::Gp102`: full five-client WPR shadow (NVDEC, GPCCS,
+  FECS, PMU, SEC2) from the staged container; 4-client compute image without NVDEC.
+- `wpr_blob::stage_gp102` — primary/shadow WPR region reservations from
+  `mmu::placement::InternalHeap` with rollback on failure (landed in the next commit).
+- Ported but not wired to StartDevice: `gp106_acr`, `gp106_wpr`, `wpr_blob`,
+  `gp106_sec2_boot/control/run`, `gp106_upload`, `acr_load`, `gp104_pmu_init`,
+  `gp104_sec2`, `gp106_gr_init`, `gr_fecs_start`, `gr_golden`, etc. (offline/unit-tested).
+- Existing Blackwell2/RTX 5090 path (`dxgk.rs`, `gsp_session.rs`, `hw_exec.rs`): live only
+  for `ArchFamily::Blackwell2`, uses GSP-RM RPCs. Pascal has no GSP-RM; pre-GSP native RM
+  and WDDM publication must be built separately.
+
+## Milestones to "ready to game"
+
+### M1 — Test environment (blocking every live step)
+- Need to load a test-signed `nvdriver_wddm.sys` on real GP107M hardware.
+- This laptop: Secure Boot ON, VBS/HVCI ON, no test-signing, daily driver. Enabling it
+  requires explicit user approval for this machine (disable Secure Boot in UEFI, turn off
+  VBS/HVCI, `bcdedit /set testsigning on`, reboot) or a disposable test system with the
+  dock GPU passed through.
+- Exit criterion: driver binds to `PCI\VEN_10DE&DEV_1C8D&SUBSYS_506717AA`, klog shows
+  `PreGspProbe` + `PreGspFw` (43 records) + `PreGspStop` code 1 on a POSTed card, and the
+  real fuse/hwcfg/WPR register values are captured.
+
+### M2 — Pre-GSP hardware boot (Stages A–E of the design report)
+1. **Inputs & MC:** real `0x10ac08`, `0x10a108`, `0x87108` reads, WPR/VPR bounds selector
+   reads, MC reset/enable, bus-master on. Validate every write against REA/Linux `nvdriver`
+   and fail closed on any unreadable register (`0xffffffff`/`0xbadf....`).
+2. **DMA/FB services in kernel-wddm:** non-paged allocation + physical addresses, MDLs,
+   40-bit/instance page tables, PRAMIN window uploads (`gp106_upload` analog), BAR2 windows
+   (`mmu::bar2_setup`/`acr_load_bar2`). One owner and unwind per allocation.
+3. **WPR + SEC2/ACR:** stage primary/shadow WPR regions from FB heap, compose the 5-client
+   image (`Firmware::Gp102`), upload shadow, program WPR1 (`0x1fa820`/`0x1fa824`), load HS
+   bootloader into SEC2 IMEM, start SEC2, wait up to 4 s for mailbox 0 == 0 using real
+   time/pause; ACR unload on every failure path.
+4. **PMU LS:** load PMU image/surface/instance pages, start PMU, parse INIT queues.
+5. **FECS/GPCCS + GR:** signed bootstrap commands via SEC2 EMEM queue, FECS context sizes,
+   PGRAPH init, topology.
+- Exit criterion: a receipt proving MC/ACR/PMU/FECS/GPCCS/GR are owned on the real dock
+  GPU, with clean rollback. Still returns Code 43 (no WDDM publication yet).
+- Blocked by M1; offline glue can be written first.
+
+### M3 — WDDM adapter publication + memory for Pascal
+- Publish the adapter so Device Manager reports it started (no Code 43): `query_adapter_info`
+  with real VRAM size/usable segments, BAR1/MMU setup, VidMm segments and paging for
+  pre-GSP Pascal, interrupts, DxgkDdiStopDevice/RemoveDevice clean unwind.
+- No GSP session exists: the Blackwell2 `try_start_live`/GSP RPC machinery cannot be reused
+  as-is; the pre-GSP path needs its own native RM/engine layer and WDDM plumbing.
+- Exit criterion: StartDevice succeeds on the dock GPU, adapter visible, survives a
+  stop/start cycle and the TB link-drop path without bugchecking the PnP worker.
+- This is the largest engineering step; the current `kernel-wddm` is heavily tied to
+  GSP-RM/Blackwell2 and needs a Pascal native backend.
+
+### M4 — Compute/graphics engine + user-mode interface
+- FIFO channel/runlist, GR context, compute and 3D classes, engine discovery for WDDM.
+- User-mode driver: either enough of the `DxgkDdiEscape`/RM control surface for NVIDIA's
+  signed UMDs (`nvldumdx`/`nvwgf2umx` + Vulkan `nvoglv64`) or an open UMD path (e.g. NVK
+  + WDDM/Vulkan plumbing). This is a separate large project; picking the target UMD is a
+  decision to take before M4 starts.
+- Exit criterion: a trivial D3D/Vulkan/compute workload runs on the Dock GPU.
+
+### M5 — Presentation + game validation
+- Display: dock DP/HDMI outputs via dock MST/DP path on the Pascal GPU, or render-only
+  adapter that presents/copies to the Intel-driven internal panel (hybrid path).
+- Exit criterion: a real game (e.g. lightweight Vulkan/D3D title) runs for 30+ minutes at
+  playable FPS, no TDR, no bugcheck, and survives dock hot-plug.
+
+## Cross-cutting blocker: Thunderbolt link drops under load
+Stock 582.78 loses the dock link under FurMark after ~2.5 minutes (Event 14 → GPU Code 43;
+see `wbarnha/thinkpad-x13-dock-drivers` stress log). A driver cannot make a physically
+dropping TB3 link game-stable, so M5 also needs a root cause/fix or a workaround for the
+link drop (driver power-management, TB controller settings, dock firmware/NVM, or a
+different TB port/host). Track this in parallel once M1 gives us klog from our own driver.
+
+## Immediate order of work
+1. Finish and commit the in-flight `stage_gp102` region staging (`[V]`).
+2. User decision: test-signing on this laptop vs other test hardware/VM.
+3. M2 kernel glue: read the real inputs (fuse/hwcfg/WPR bounds), allocate FB/instance
+   pages and implement Stage C (WPR/ACR/SEC2) behind a fail-closed gate, still Code 43
+   until every stage's completion token is verified.
+4. In parallel: diagnose the TB link drops with stock driver telemetry.

@@ -809,6 +809,137 @@ fn gp102_full_client_image_composes_from_staged_container() {
     );
 }
 
+/// Reserves both WPR regions for the GP102/GP10x full and compute images and
+/// rolls the heap back when either grant fails. Skipped unless
+/// `NV_WIN_PASCAL_FIRMWARE` names the staged container.
+#[test]
+fn gp102_staging_reserves_both_regions_and_rolls_back_no_space() {
+    let Some(path) = std::env::var_os("NV_WIN_PASCAL_FIRMWARE") else {
+        std::eprintln!("NV_WIN_PASCAL_FIRMWARE unset; skipping");
+        return;
+    };
+    let bytes = std::fs::read(path).unwrap();
+    let pack = Pack::parse(&bytes).unwrap();
+    let firmware = super::Firmware::Gp102;
+    let mut workspace = Box::new(Workspace::new());
+    let inputs = Inputs {
+        region_base: 0,
+        pmu_debug_word: 0,
+        nvdec_select_word: Some(1),
+        pmu_hwcfg: 0x400e_0100,
+        sec2_hwcfg: 0x2042_0100,
+    };
+    let region_bytes = 0xe0000u64;
+    let primary = 0x0001_defe_0000u64;
+    let end = primary + region_bytes;
+    let mut heap = crate::mmu::placement::InternalHeap::<4>::new(primary, end).unwrap();
+    let before = heap;
+    let mut scratch = vec![
+        0xa5u8;
+        firmware
+            .scratch_bytes(&pack, inputs.nvdec_select_word)
+            .unwrap()
+            + 64
+    ];
+    let mut image = vec![0xa5u8; 0x40_0000];
+    let mut composed = Composed::EMPTY;
+    assert_eq!(
+        super::stage_gp102(
+            &mut heap,
+            &pack,
+            &inputs,
+            &mut workspace,
+            &mut scratch,
+            &mut image,
+            &mut composed,
+        ),
+        Err(Error::Placement(crate::mmu::placement::Error::NoSpace))
+    );
+    assert_eq!(heap, before);
+
+    heap.initialize(primary - region_bytes, end).unwrap();
+    let mut regions = super::stage_gp102(
+        &mut heap,
+        &pack,
+        &inputs,
+        &mut workspace,
+        &mut scratch,
+        &mut image,
+        &mut composed,
+    )
+    .unwrap();
+    assert_eq!(regions.primary_address(), primary);
+    assert_eq!(regions.shadow_address(), primary - region_bytes);
+    assert_eq!(regions.primary.bytes, region_bytes);
+    assert_eq!(regions.shadow.bytes, region_bytes);
+    assert!(regions.heap_mut().free_ranges().is_empty());
+    assert_eq!(composed.count, 5);
+    for (index, expected) in [
+        FALCON_NVDEC,
+        FALCON_GPCCS,
+        FALCON_FECS,
+        FALCON_PMU,
+        FALCON_SEC2,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(word(&image, index * WPR_HEADER_BYTES), expected);
+    }
+    regions.release().unwrap();
+    assert_eq!(heap.free_ranges(), &[(primary - region_bytes, end)]);
+
+    // Four-client staging without a registered NVDEC uses the smaller image.
+    let no_video = Inputs {
+        nvdec_select_word: None,
+        ..inputs
+    };
+    let mut heap =
+        crate::mmu::placement::InternalHeap::<4>::new(primary - 0xa0000, primary + 0xa0000)
+            .unwrap();
+    let mut scratch = vec![0xa5u8; firmware.scratch_bytes(&pack, None).unwrap() + 64];
+    let mut composed = Composed::EMPTY;
+    let mut regions = super::stage_gp102(
+        &mut heap,
+        &pack,
+        &no_video,
+        &mut workspace,
+        &mut scratch,
+        &mut image,
+        &mut composed,
+    )
+    .unwrap();
+    assert_eq!(composed.count, 4);
+    assert_eq!(regions.primary_address(), primary);
+    assert_eq!(regions.shadow_address(), primary - 0xa0000);
+    regions.release().unwrap();
+    assert!(heap
+        .free_ranges()
+        .contains(&(primary - 0xa0000, primary + 0xa0000)));
+
+    // The unsupported alternate NVDEC selection fails before any heap grant.
+    let bad = Inputs {
+        nvdec_select_word: Some(0),
+        ..inputs
+    };
+    let mut untouched =
+        crate::mmu::placement::InternalHeap::<4>::new(end, end + region_bytes).unwrap();
+    let snapshot = untouched;
+    assert_eq!(
+        super::stage_gp102(
+            &mut untouched,
+            &pack,
+            &bad,
+            &mut workspace,
+            &mut scratch,
+            &mut image,
+            &mut composed,
+        ),
+        Err(Error::Unsupported(Unsupported::NvdecAlternateRecords))
+    );
+    assert_eq!(untouched, snapshot);
+}
+
 /// The image built from the real container for the traced V100: equal to the
 /// image the original instructions compose, and equal to the trace of the
 /// original driver in every offset, length and recorded payload.

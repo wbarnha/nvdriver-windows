@@ -132,6 +132,16 @@ its own REA-informed port. Hardware `hwcfg` values must be read from `0x10a108`/
 on the live card; the composed image contents do not depend on the WPR1/protected-range
 reads that remain Stage A/B work.
 
+**Region staging (`wpr_blob::stage_gp102`, `[V]`):** the GP104 staging path is generalized
+to `StagedRegions` (`Gp104Regions` / `Gp102Regions` aliases). `stage_gp102` reserves the
+primary and shadow WPR allocations from the caller's `mmu::placement::InternalHeap` at the
+request's `0xe0000` allocation and `0x20000` alignment, composes the five-client image (or
+four without NVDEC) at the granted primary address, and releases both grants if
+composition fails (`NoSpace` leaves the heap unchanged). On the real container, staging at
+primary `0x1defe0000` grants `0x1defe0000` / `0x1def00000`; release returns the free range
+`0x1def00000..0x1df0c0000`, and the four-client case grants `0x1defe0000` / `0x1def40000`
+with a `0xa0000` region. DPU stays outside this image set as noted above.
+
 ### Stage C - SEC2/ACR (signed HS ucode)
 1. Compose the WPR shadow image in host memory from the role records (existing offline
    composer: `gp106_wpr.rs` + `wpr_blob.rs` + `lsf_*`/`firmware_unpack`; GP107-specific

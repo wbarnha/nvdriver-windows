@@ -79,6 +79,15 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
   (env-gated on `NV_WIN_PASCAL_FIRMWARE`) passed on the real container for debug `0` and
   `1<<20` with `hwcfg` `0x400e0100`/`0x20420100`: 5 clients total/logical `0xc6000`,
   allocation `0xe0000`, alignment `0x20000`; 4 clients `0x8d000` / `0xa0000`.
+- Region staging (`wpr_blob::stage_gp102`): `stage_gp104`'s placement logic is generalized
+  to `StagedRegions` (`Gp104Regions`/`Gp102Regions` aliases). `stage_gp102` reserves
+  primary + shadow regions from `mmu::placement::InternalHeap` (`0xe0000` allocation,
+  `0x20000` alignment for 5 clients), composes at the granted primary address, and releases
+  both grants on failure (`NoSpace` leaves the heap unchanged). Env-gated test
+  `wpr_blob::tests::gp102_staging_reserves_both_regions_and_rolls_back_no_space` passed on
+  the real container: primary `0x1defe0000`, shadow `0x1def00000` (5 clients), release
+  restores `0x1def00000..0x1df0c0000`; 4-client case grants `0x1defe0000`/`0x1def40000`
+  with `0xa0000`; alternate NVDEC selection fails before any grant.
 - Gap: DPU is not in `wpr_blob` (Linux GP107 loads it as a PMU ACR auxiliary client via
   `gp107_wpr::compose_pmu_clients`; needs its own REA-informed port); kernel DMA/IOMMU +
   BAR2/PRAMIN services and WPR bounds reads remain too.
@@ -94,6 +103,13 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
   644,096 bytes, PE gate `passed: true`, largest stack 888 B, 0 SIMD);
   `wpr_blob::tests::gp102_full_client_image_composes_from_staged_container` passed with
   `NV_WIN_PASCAL_FIRMWARE=target\pascal-fw\pascal_gp10x.bin`.
+- Validation after region staging (`[V]`, `target\validate-after-stage-gp102-final.log`):
+  `tools\validate_all.ps1` with LLVM on `PATH` **ALL 6/6 GATES PASSED** (fmt, clippy
+  `-D warnings`, workspace + miniport 443 tests + Python gate tests, release `.sys`
+  644,096 bytes, PE gate `passed: true`, largest stack 888 B, 0 SIMD);
+  `wpr_blob::tests::gp102_full_client_image_composes_from_staged_container` and
+  `wpr_blob::tests::gp102_staging_reserves_both_regions_and_rolls_back_no_space` passed on
+  the real container.
 
 ## Work plan
 

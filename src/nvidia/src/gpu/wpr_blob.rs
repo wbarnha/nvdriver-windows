@@ -818,17 +818,23 @@ impl<T: AsMut<[u8]> + ?Sized> ImageBuffer for T {
     }
 }
 
-/// Contiguous framebuffer allocations held until the P4 has retired both images.
+/// Contiguous framebuffer allocations (primary and shadow WPR regions) held
+/// until the staged images retire.
 #[must_use = "keep the reservations with their heap until retirement completes"]
 #[derive(Debug, PartialEq, Eq)]
-pub struct Gp104Regions<'heap, const N: usize> {
+pub struct StagedRegions<'heap, const N: usize> {
     heap: &'heap mut placement::InternalHeap<N>,
     primary: placement::Allocation,
     shadow: placement::Allocation,
     pending: u8,
 }
 
-impl<'heap, const N: usize> Gp104Regions<'heap, N> {
+/// GP104 staging handle (alias kept for the existing caller name).
+pub type Gp104Regions<'heap, const N: usize> = StagedRegions<'heap, N>;
+/// GP102/GP10x staging handle.
+pub type Gp102Regions<'heap, const N: usize> = StagedRegions<'heap, N>;
+
+impl<'heap, const N: usize> StagedRegions<'heap, N> {
     fn new(
         heap: &'heap mut placement::InternalHeap<N>,
         primary: placement::Allocation,
@@ -876,22 +882,24 @@ impl<'heap, const N: usize> Gp104Regions<'heap, N> {
     }
 }
 
-/// Reserve both regions from the internal framebuffer heap for the selected
-/// signed clients. Boot descriptors use the granted primary address. Publish
-/// the allocations only after the image is complete.
-pub fn stage_gp104<'heap, const N: usize>(
+/// Shared staging for one [`Firmware`] record set: reserve primary and shadow
+/// regions from the internal framebuffer heap, compose the image at the granted
+/// primary address, and release both grants if composition fails.
+#[allow(clippy::too_many_arguments)]
+fn stage_firmware<'heap, const N: usize>(
     heap: &'heap mut placement::InternalHeap<N>,
+    firmware: Firmware,
     pack: &Pack<'_>,
     inputs: &Inputs,
     workspace: &mut Workspace,
     scratch: &mut [u8],
     output: &mut (impl ImageBuffer + ?Sized),
     composed: &mut Composed,
-) -> Result<Gp104Regions<'heap, N>, Error> {
+) -> Result<StagedRegions<'heap, N>, Error> {
     let mut regions = None;
     let mut build = Build {
         inputs,
-        records: Firmware::Gp104.records(inputs.nvdec_select_word)?,
+        records: firmware.records(inputs.nvdec_select_word)?,
         region: |request: AllocationRequest| {
             let request = placement::Request {
                 size: u64::from(request.allocation_bytes),
@@ -914,14 +922,63 @@ pub fn stage_gp104<'heap, const N: usize>(
         if let Some((primary, shadow)) = regions {
             // No other allocator can use the borrowed heap during composition.
             // Reverse the grants to restore its original free ranges.
-            Gp104Regions::new(heap, primary, shadow)
+            StagedRegions::new(heap, primary, shadow)
                 .release()
                 .map_err(Error::Placement)?;
         }
         return Err(error);
     }
     let (primary, shadow) = regions.ok_or(Error::Clients)?;
-    Ok(Gp104Regions::new(heap, primary, shadow))
+    Ok(StagedRegions::new(heap, primary, shadow))
+}
+
+/// Reserve both regions from the internal framebuffer heap for the selected
+/// GP104 signed clients. Boot descriptors use the granted primary address.
+/// Publish the allocations only after the image is complete.
+pub fn stage_gp104<'heap, const N: usize>(
+    heap: &'heap mut placement::InternalHeap<N>,
+    pack: &Pack<'_>,
+    inputs: &Inputs,
+    workspace: &mut Workspace,
+    scratch: &mut [u8],
+    output: &mut (impl ImageBuffer + ?Sized),
+    composed: &mut Composed,
+) -> Result<Gp104Regions<'heap, N>, Error> {
+    stage_firmware(
+        heap,
+        Firmware::Gp104,
+        pack,
+        inputs,
+        workspace,
+        scratch,
+        output,
+        composed,
+    )
+}
+
+/// Reserve both regions from the internal framebuffer heap for the GP102/GP10x
+/// signed clients carried by the staged `pascal_gp10x.bin` container (five
+/// clients with NVDEC, four without). Boot descriptors use the granted primary
+/// address; a failed composition releases both grants before returning.
+pub fn stage_gp102<'heap, const N: usize>(
+    heap: &'heap mut placement::InternalHeap<N>,
+    pack: &Pack<'_>,
+    inputs: &Inputs,
+    workspace: &mut Workspace,
+    scratch: &mut [u8],
+    output: &mut (impl ImageBuffer + ?Sized),
+    composed: &mut Composed,
+) -> Result<Gp102Regions<'heap, N>, Error> {
+    stage_firmware(
+        heap,
+        Firmware::Gp102,
+        pack,
+        inputs,
+        workspace,
+        scratch,
+        output,
+        composed,
+    )
 }
 
 #[inline(never)]
