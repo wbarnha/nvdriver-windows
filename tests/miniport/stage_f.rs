@@ -78,7 +78,8 @@ fn plan_from_probe_builds_gp107_publication_and_rejects_bad_inputs() {
         Err(StageFError::NotPublished)
     );
     assert!(runtime.is_empty());
-    runtime.unpublish();
+    let mut unmapped = MappedBar0::unmapped();
+    runtime.unpublish(&mut unmapped);
     assert!(runtime.is_empty());
 }
 
@@ -124,10 +125,16 @@ fn activate_retains_owner_and_reserves_only_the_driver_vram_window() {
     assert_ne!(system.userd_fb, 0);
     assert_ne!(system.gpfifo_fb, system.userd_fb);
     assert_eq!(system.gpfifo_entries, 512);
-    for page in [system.gpfifo_fb, system.userd_fb] {
-        assert!(page >= local && page + 4096 <= 4 << 30);
+    assert_eq!(system.userd_fb, runtime.userd_pool_fb());
+    assert_ne!(runtime.bar1_fb(), 0);
+    assert_eq!(system.put, 0);
+    for page in [system.gpfifo_fb, system.userd_fb, runtime.bar1_fb()] {
+        assert!(page >= local && page < 4 << 30);
         assert_eq!(page & 0xfff, 0);
     }
+    assert!(system.userd_fb + 4096 <= 4 << 30);
+    assert!(runtime.bar1_fb() + 6 * 4096 <= 4 << 30);
+    assert!(!runtime.bar1_bound());
     let after_pages = runtime.owner_free_ranges().to_vec();
 
     // A second lease persists in the owner and returns cleanly on release.
@@ -149,6 +156,8 @@ fn activate_retains_owner_and_reserves_only_the_driver_vram_window() {
     assert_ne!(process.shim_fb, process.instance_fb);
     assert_ne!(process.gpfifo_fb, process.userd_fb);
     assert_eq!(process.gpfifo_entries, 512);
+    assert_eq!(process.userd_fb, system.userd_fb + 512);
+    assert_eq!(process.tables_fb, 0);
     assert_eq!(runtime.root_shim(false, 7), Some(process.shim_fb));
     runtime.record_root(false, 7, 0x1234_5000, 512).unwrap();
     assert!(runtime.roots().iter().any(|slot| {
@@ -166,17 +175,18 @@ fn activate_retains_owner_and_reserves_only_the_driver_vram_window() {
         runtime.record_root(false, 9, 0x2000_0000, 512),
         Err(StageFError::Root(2))
     );
-    let released = runtime.release_root(7).unwrap().unwrap();
+    let mut unmapped = MappedBar0::unmapped();
+    let released = runtime.release_root(&mut unmapped, 7).unwrap().unwrap();
     assert_eq!(released.channel, 1);
     assert_eq!(released.instance_fb, process.instance_fb);
     assert_eq!(runtime.owner_free_ranges(), &after_pages[..]);
     assert!(runtime.root_shim(false, 7).is_none());
-    assert_eq!(runtime.release_root(7).unwrap(), None);
+    assert_eq!(runtime.release_root(&mut unmapped, 7).unwrap(), None);
     // The freed channel slot is reused without growing the table.
     let reused = runtime.ensure_channel(false, 8).unwrap();
     assert_eq!(reused.channel, 1);
     assert!(runtime.owner_free_ranges().len() <= 2);
-    runtime.release_root(8).unwrap();
+    runtime.release_root(&mut unmapped, 8).unwrap();
     assert_eq!(runtime.owner_free_ranges(), &after_pages[..]);
 
     // A lease larger than the 256 MiB driver window would start below
@@ -188,7 +198,7 @@ fn activate_retains_owner_and_reserves_only_the_driver_vram_window() {
     ));
     assert_eq!(runtime.owner_free_ranges(), &before_fail[..]);
 
-    runtime.unpublish();
+    runtime.unpublish(&mut mapped);
     assert!(runtime.is_empty());
     assert!(runtime.root_shim(true, 0).is_none());
     assert_eq!(runtime.owner_bytes(), 0);
@@ -274,5 +284,224 @@ fn prepare_runs_posted_probe_and_reversible_owner_on_bar0_mock() {
         Err(StageFError::Plan(wddm_plan::Error::VramTooSmall))
     );
     let _ = PublicationPlan::EMPTY;
+    unsafe { mapped.unmap() };
+}
+
+#[test]
+fn channel_root_tables_share_per_root_and_bar1_userd_drives_submission() {
+    use nv_win_core::fifo::pascal_channel;
+    use nv_win_core::mmu::pascal_wddm;
+
+    let bar = PciResourceBar {
+        bar_index: 0,
+        flags: 0,
+        physical_address: 0x2000_0000,
+        size: 0x0080_0000,
+    };
+    let mut mapped = unsafe { MappedBar0::map(bar) }.expect("mock MmMapIoSpace allocates");
+    mapped.write32(0x0002_240c, 2).unwrap();
+    mapped.write32(0x0010_0ce0, 0x2b).unwrap();
+    mapped.write32(0x0012_006c, 2).unwrap();
+    mapped.write32(0x0010_0cd0, 7).unwrap();
+    mapped.write32(0x0010_0cd4, 5).unwrap();
+    let (plan, owner) = PreGspRuntime::prepare_owned(
+        &mut mapped,
+        256 << 20,
+        16 << 30,
+        None,
+        wddm_plan::GP107_RESERVED_BYTES,
+    )
+    .unwrap();
+    let local = plan.segments.local_bytes;
+    let mut runtime = PreGspRuntime::default();
+    runtime.activate(plan, owner).unwrap();
+    mapped.write32(0x0010_0c80, 0x0020_8001).unwrap();
+
+    // System slot: install its per-root table set and channel image.
+    let tables0 = runtime
+        .attach_root(&mut mapped, 0, 0x1234_5000, 512)
+        .unwrap();
+    assert!(tables0 >= local && tables0 + pascal_wddm::CHANNEL_TABLE_BYTES <= 4 << 30);
+    assert_eq!(tables0 & 0xfff, 0);
+    let pde0 = pascal_wddm::channel_root_entry(tables0).unwrap();
+    assert_eq!(runtime.root_entry_for_pa(0x1234_5000), Some(pde0));
+    assert_eq!(
+        runtime
+            .attach_root(&mut mapped, 0, 0x1234_5000, 512)
+            .unwrap(),
+        tables0
+    );
+    let table0 = runtime
+        .root_tables()
+        .iter()
+        .find(|table| table.used && table.root_pa == 0x1234_5000)
+        .copied()
+        .unwrap();
+    assert_eq!(
+        (table0.tables_fb, table0.pde, table0.users),
+        (tables0, pde0, 1)
+    );
+    let system = runtime.root_for_handle(0).unwrap();
+    assert_eq!(system.tables_fb, tables0);
+    let pages0 = PreGspRuntime::channel_pages(&system, tables0);
+    crate::pascal_mmu::write_root_shim(&mut mapped, system.shim_fb, 0x1234_5000).unwrap();
+    crate::pascal_mmu::write_channel(&mut mapped, &pages0).unwrap();
+    runtime.record_root(true, 0, 0x1234_5000, 512).unwrap();
+
+    // The channel's PTEs map GPFIFO then USERD at entries 0/1 of the PTE page.
+    let pte0 = |mapped: &MappedBar0, tables: u64, offset: u64| {
+        nv_win_core::gpu::MmioAccess::read32(
+            mapped,
+            0x0070_0000
+                + ((tables + pascal_wddm::CHANNEL_PTE_PAGE_OFFSET + offset) & 0xffff) as u32,
+        )
+    };
+    assert_eq!(
+        pte0(&mapped, tables0, 0),
+        0x81 | (((system.gpfifo_fb >> 12) as u32 & 0x01ff_ffff) << 8)
+    );
+    assert_ne!(pte0(&mapped, tables0, 8), 0);
+
+    // Submission needs the BAR1 USERD binding first.
+    assert_eq!(
+        runtime.submit_gpfifo(&mut mapped, 0, 0x1000, 16, false),
+        Err(StageFError::Submit(1))
+    );
+    runtime
+        .bind_userd_bar1(&mut mapped, 0x5000_0000, 256 << 20)
+        .unwrap();
+    assert!(runtime.bar1_bound());
+    let instance_fb = runtime.bar1_fb() + 5 * 4096;
+    let block = (1u32 << 31) | (((instance_fb >> 12) as u32) & 0x0fff_ffff);
+    assert_eq!(mapped.read32(0x1704).unwrap(), block);
+    assert_eq!(mapped.read32(0x2254).unwrap(), (1 << 28) | 0x200);
+    assert_eq!(runtime.bar1_window_word(0x8c), Some(0));
+
+    // First submission: system slot is privileged (PRIV bit 8), entry 0.
+    let first = runtime
+        .submit_gpfifo(&mut mapped, 0, 0x1000, 16, false)
+        .unwrap();
+    assert_eq!(first.gpfifo_offset, 0);
+    assert_eq!(first.put, 1);
+    assert_eq!(first.entry, [0x1000, 0x1100]);
+    let gpfifo_pramin = 0x0070_0000 + (system.gpfifo_fb & 0xffff) as u32;
+    assert_eq!(
+        nv_win_core::gpu::MmioAccess::read32(&mapped, gpfifo_pramin),
+        0x1000
+    );
+    assert_eq!(
+        nv_win_core::gpu::MmioAccess::read32(&mapped, gpfifo_pramin + 4),
+        0x1100
+    );
+    assert_eq!(
+        runtime.bar1_window_word(pascal_channel::userd_put_offset(0).unwrap()),
+        Some(1)
+    );
+    // Second entry at offset 8; GP_PUT doorbell advances to 2.
+    let second = runtime
+        .submit_gpfifo(&mut mapped, 0, 0x2000, 8, true)
+        .unwrap();
+    assert_eq!(second.gpfifo_offset, 8);
+    assert_eq!(second.put, 2);
+    assert_eq!(second.entry, [0x2000, 0x8000_0900]);
+    assert_eq!(
+        runtime.bar1_window_word(pascal_channel::userd_put_offset(0).unwrap()),
+        Some(2)
+    );
+    assert_eq!(
+        runtime.submit_gpfifo(&mut mapped, 0x77, 0x3000, 4, false),
+        Err(StageFError::Submit(1))
+    );
+    assert_eq!(
+        runtime.submit_gpfifo(&mut mapped, 0, 0x1002, 4, false),
+        Err(StageFError::Submit(3))
+    );
+
+    // A second context on the same WDDM root shares the table set; a third
+    // context on another root gets its own table set.
+    let after_system = runtime.owner_free_ranges().to_vec();
+    let slot1 = runtime.ensure_channel(false, 0x55).unwrap();
+    assert_eq!(slot1.channel, 1);
+    let tables_p = runtime
+        .attach_root(&mut mapped, 0x55, 0x2222_2000, 512)
+        .unwrap();
+    assert_ne!(tables_p, tables0);
+    let slot1 = runtime.root_for_handle(0x55).unwrap();
+    let pages1 = PreGspRuntime::channel_pages(&slot1, tables_p);
+    crate::pascal_mmu::write_root_shim(&mut mapped, slot1.shim_fb, 0x2222_2000).unwrap();
+    crate::pascal_mmu::write_channel(&mut mapped, &pages1).unwrap();
+    runtime.record_root(false, 0x55, 0x2222_2000, 512).unwrap();
+    let slot2 = runtime.ensure_channel(false, 0x66).unwrap();
+    assert_eq!(slot2.channel, 2);
+    assert_eq!(
+        runtime
+            .attach_root(&mut mapped, 0x66, 0x2222_2000, 512)
+            .unwrap(),
+        tables_p
+    );
+    let slot2 = runtime.root_for_handle(0x66).unwrap();
+    assert_eq!(slot2.tables_fb, tables_p);
+    assert_ne!(slot2.gpfifo_fb, slot1.gpfifo_fb);
+    let pages2 = PreGspRuntime::channel_pages(&slot2, tables_p);
+    crate::pascal_mmu::write_root_shim(&mut mapped, slot2.shim_fb, 0x2222_2000).unwrap();
+    crate::pascal_mmu::write_channel(&mut mapped, &pages2).unwrap();
+    runtime.record_root(false, 0x66, 0x2222_2000, 512).unwrap();
+    let table_p = runtime
+        .root_tables()
+        .iter()
+        .find(|table| table.used && table.root_pa == 0x2222_2000)
+        .copied()
+        .unwrap();
+    assert_eq!(table_p.users, 2);
+    assert_eq!(
+        runtime.root_entry_for_pa(0x2222_2000),
+        Some(pascal_wddm::channel_root_entry(tables_p).unwrap())
+    );
+    assert_ne!(pte0(&mapped, tables_p, 16), 0);
+    assert_ne!(pte0(&mapped, tables_p, 24), 0);
+    assert_ne!(pte0(&mapped, tables_p, 32), 0);
+    assert_ne!(pte0(&mapped, tables_p, 40), 0);
+
+    // Destroying the first context clears only its PTEs; the shared root
+    // table set stays for the second context.
+    let released2 = runtime.release_root(&mut mapped, 0x66).unwrap().unwrap();
+    assert_eq!(released2.channel, 2);
+    let table_p = runtime
+        .root_tables()
+        .iter()
+        .find(|table| table.used && table.root_pa == 0x2222_2000)
+        .copied()
+        .unwrap();
+    assert_eq!(table_p.tables_fb, tables_p);
+    assert_eq!(table_p.users, 1);
+    assert_eq!(pte0(&mapped, tables_p, 32), 0);
+    assert_eq!(pte0(&mapped, tables_p, 40), 0);
+    assert_ne!(pte0(&mapped, tables_p, 16), 0);
+    assert_ne!(pte0(&mapped, tables_p, 24), 0);
+
+    // Destroying the last context clears the root PDE2 entry and releases the
+    // table set and all per-slot pages back to the persistent owner.
+    let released1 = runtime.release_root(&mut mapped, 0x55).unwrap().unwrap();
+    assert_eq!(released1.channel, 1);
+    assert!(runtime.root_entry_for_pa(0x2222_2000).is_none());
+    assert!(runtime
+        .root_tables()
+        .iter()
+        .all(|table| !(table.used && table.root_pa == 0x2222_2000)));
+    assert_eq!(runtime.owner_free_ranges(), &after_system[..]);
+
+    // Releasing the system slot clears the last root table.
+    let released0 = runtime.release_root(&mut mapped, 0).unwrap().unwrap();
+    assert_eq!(released0.channel, 0);
+    assert!(runtime.root_entry_for_pa(0x1234_5000).is_none());
+    assert!(runtime.root_tables().iter().all(|table| !table.used));
+    assert!(runtime.roots().is_empty());
+
+    // Unpublish restores the BAR1 block and USERD base registers.
+    runtime.unpublish(&mut mapped);
+    assert!(runtime.is_empty());
+    assert!(!runtime.bar1_bound());
+    assert_eq!(mapped.read32(0x1704).unwrap(), 0);
+    assert_eq!(mapped.read32(0x2254).unwrap(), 0);
     unsafe { mapped.unmap() };
 }

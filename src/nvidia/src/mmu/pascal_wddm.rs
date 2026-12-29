@@ -27,8 +27,43 @@ pub const ROOT_SHIM_BYTES: u64 = 4096;
 pub const INSTANCE_BYTES: u64 = 4096;
 /// Highest WDDM virtual address in the 47-bit four-level layout.
 pub const WDDM_VA_LIMIT: u64 = (1u64 << 47) - 1;
+/// Private KMD channel GPU VA window inside the 40-bit GPFIFO segment:
+/// `0x0000_00ff_e000_0000..0x0000_0100_0000_0000` (PDE2 index 3, PDE1 index
+/// 511, PDE0 index 0, PTE indices `2 * slot` and `2 * slot + 1`). The Pascal
+/// RAMFC/GP-entry address fields are 40 bits wide, so the channel GPFIFO and
+/// USERD mapping must stay below 1 TiB; WDDM's PDE2 entry 3 is the driver's
+/// private subtree (same window as the existing KMD private mapping).
+pub const CHANNEL_VA_BASE: u64 = 0x0000_00ff_e000_0000;
+/// PDE2 entry inside the WDDM root page that points at the driver's PDE1 page.
+pub const CHANNEL_PD2_INDEX: u32 = 3;
+/// PDE1 entry inside the driver PDE1 page that points at the PDE0 page.
+pub const CHANNEL_PDE1_INDEX: u32 = 511;
+/// PDE0 entry inside the driver PDE0 page (dual PDE, small 4 KiB table half).
+pub const CHANNEL_PDE0_INDEX: u32 = 0;
+/// Byte stride between channel slots in the private channel VA window.
+pub const CHANNEL_SLOT_STRIDE: u64 = 0x2000;
+/// Offset of a channel's USERD mapping inside its VA slot.
+pub const CHANNEL_USERD_OFFSET: u64 = 0x1000;
+/// Per-root driver table pages: PDE1, PDE0, 4 KiB PTE.
+pub const CHANNEL_TABLE_PAGES: u64 = 3;
+pub const CHANNEL_TABLE_BYTES: u64 = CHANNEL_TABLE_PAGES * PAGE_BYTES;
+pub const CHANNEL_PDE1_PAGE_OFFSET: u64 = 0;
+pub const CHANNEL_PDE0_PAGE_OFFSET: u64 = PAGE_BYTES;
+pub const CHANNEL_PTE_PAGE_OFFSET: u64 = 2 * PAGE_BYTES;
+/// Byte offsets of the fixed PDE words written once per root table set.
+pub const CHANNEL_PDE1_ENTRY_OFFSET: u64 =
+    CHANNEL_PDE1_PAGE_OFFSET + (CHANNEL_PDE1_INDEX as u64) * 8;
+pub const CHANNEL_PDE0_SMALL_ENTRY_OFFSET: u64 =
+    CHANNEL_PDE0_PAGE_OFFSET + (CHANNEL_PDE0_INDEX as u64) * 16 + 8;
 const PAGE_BYTES: u64 = 4096;
 const SPARSE_PTE: u64 = 8;
+const _: () = {
+    assert!(CHANNEL_VA_BASE >> 47 == 0);
+    assert!((CHANNEL_VA_BASE >> 38) & 0x1ff == CHANNEL_PD2_INDEX as u64);
+    assert!((CHANNEL_VA_BASE >> 29) & 0x1ff == CHANNEL_PDE1_INDEX as u64);
+    assert!((CHANNEL_VA_BASE >> 21) & 0xff == CHANNEL_PDE0_INDEX as u64);
+    assert!((CHANNEL_VA_BASE >> 12) & 0x1ff == 0);
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -190,6 +225,113 @@ pub fn channel_instance(shim_fb: u64) -> Result<InstancePdb, Error> {
         low: pdb.word_200,
         high: pdb.word_204,
         va_limit: pdb.va_limit_208,
+    })
+}
+
+/// GPU virtual address of channel `channel`'s GPFIFO ring inside the private
+/// 40-bit KMD VA window, or `None` past the eight CCSR channel slots.
+pub const fn channel_gpfifo_va(channel: u16) -> Option<u64> {
+    if channel as u32 >= crate::fifo::pascal_channel::USERD_SLOTS {
+        None
+    } else {
+        Some(CHANNEL_VA_BASE + channel as u64 * CHANNEL_SLOT_STRIDE)
+    }
+}
+
+/// GPU virtual address of channel `channel`'s USERD mapping (one 4 KiB page
+/// following the GPFIFO ring page in the channel's private VA slot).
+pub const fn channel_userd_va(channel: u16) -> Option<u64> {
+    match channel_gpfifo_va(channel) {
+        Some(va) => Some(va + CHANNEL_USERD_OFFSET),
+        None => None,
+    }
+}
+
+/// Byte offset inside the per-root PTE page of channel `channel`'s two PTEs:
+/// `channel * 16` is the GPFIFO page and `+8` the USERD page.
+pub const fn channel_pte_offset(channel: u16) -> Option<u64> {
+    if channel as u32 >= crate::fifo::pascal_channel::USERD_SLOTS {
+        None
+    } else {
+        Some(channel as u64 * 16)
+    }
+}
+
+/// Single Pascal PDE2 entry installed in the WDDM root at [`CHANNEL_PD2_INDEX`]
+/// pointing at the driver's PDE1 page in the VRAM aperture.
+pub fn channel_root_entry(tables_fb: u64) -> Result<u64, Error> {
+    encode_single(tables_fb, PdeAperture::VideoMemory)
+}
+
+/// Fixed Pascal v2 PDE words of one channel root-table set (PDE1 page and the
+/// small-table half of PDE0 entry 0). The PTE page itself is filled per slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RootTableWords {
+    pub pde1_entry: u64,
+    pub pde0_small: u64,
+}
+
+/// Encodes the fixed PDE words for a 12 KiB table set at `tables_fb` (PDE1 at
+/// +0, PDE0 at +4096, PTE page at +12288) in the VRAM aperture.
+pub fn channel_root_tables(tables_fb: u64) -> Result<RootTableWords, Error> {
+    if tables_fb == 0 || tables_fb & (PAGE_BYTES - 1) != 0 {
+        return Err(Error::Bounds);
+    }
+    let end = tables_fb
+        .checked_add(CHANNEL_TABLE_BYTES)
+        .ok_or(Error::Bounds)?;
+    if end > 1u64 << 37 {
+        return Err(Error::Bounds);
+    }
+    let pde0 = tables_fb + CHANNEL_PDE0_PAGE_OFFSET;
+    let pte = tables_fb + CHANNEL_PTE_PAGE_OFFSET;
+    let pde1_entry = encode_single(pde0, PdeAperture::VideoMemory)?;
+    let (_, pde0_small) = encode_dual(None, Some((pte, PdeAperture::VideoMemory)))?;
+    Ok(RootTableWords {
+        pde1_entry,
+        pde0_small,
+    })
+}
+
+/// The two 4 KiB leaf PTEs of one channel slot inside a root-table set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SlotPtes {
+    /// Absolute VRAM byte address of the GPFIFO PTE word.
+    pub gpfifo_address: u64,
+    pub gpfifo_word: u64,
+    /// Absolute VRAM byte address of the USERD PTE word.
+    pub userd_address: u64,
+    pub userd_word: u64,
+}
+
+/// Encodes the Pascal v2 4 KiB PTEs mapping `gpfifo_page` and `userd_page` at
+/// channel `channel`'s slot (`2 * channel` and `2 * channel + 1`) in `tables_fb`'s
+/// PTE page. Both physical pages are in the VRAM aperture.
+pub fn channel_slot_ptes(
+    tables_fb: u64,
+    channel: u16,
+    gpfifo_page: u64,
+    userd_page: u64,
+) -> Result<SlotPtes, Error> {
+    let offset = channel_pte_offset(channel).ok_or(Error::Bounds)?;
+    let pte_page = tables_fb
+        .checked_add(CHANNEL_PTE_PAGE_OFFSET)
+        .ok_or(Error::Bounds)?;
+    if tables_fb == 0
+        || tables_fb & (PAGE_BYTES - 1) != 0
+        || pte_page
+            .checked_add(PAGE_BYTES)
+            .is_none_or(|end| end > 1u64 << 37)
+    {
+        return Err(Error::Bounds);
+    }
+    let gpfifo_word = encode_leaf(gpfifo_page, PAGE_BYTES, LeafAperture::Video, false, true)?;
+    let userd_word = encode_leaf(userd_page, PAGE_BYTES, LeafAperture::Video, false, true)?;
+    Ok(SlotPtes {
+        gpfifo_address: pte_page + offset,
+        gpfifo_word,
+        userd_address: pte_page + offset + 8,
+        userd_word,
     })
 }
 

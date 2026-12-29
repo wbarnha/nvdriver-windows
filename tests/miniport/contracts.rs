@@ -1039,11 +1039,48 @@ fn pre_gsp_set_root_page_table_binds_channel_instances_and_destroy_releases_them
         assert_eq!(slot.entries, 512);
         assert_eq!(slot.shim_fb, system_shim);
         assert_eq!(slot.instance_fb, system_instance);
+        assert_eq!(slot.userd_fb, ctx.pre_gsp.userd_pool_fb());
+        assert_ne!(slot.tables_fb, 0);
+        assert_eq!(slot.put, 0);
         assert!(slot.bound && slot.enabled);
-        let pramin_shim = 0x0070_0000 + (system_shim & 0xffff) as u32;
+        let pr = |address: u64| 0x0070_0000 + (address & 0xffff) as u32;
+        let pramin_shim = pr(system_shim);
         assert_eq!(MmioAccess::read32(&ctx.bar0_map, pramin_shim), 0x0123_4504);
         assert_eq!(MmioAccess::read32(&ctx.bar0_map, pramin_shim + 4), 0);
-        let pramin_inst = 0x0070_0000 + (system_instance & 0xffff) as u32;
+        assert_eq!(MmioAccess::read32(&ctx.bar0_map, pramin_shim + 8), 0);
+        let table_words =
+            nv_win_core::mmu::pascal_wddm::channel_root_tables(slot.tables_fb).unwrap();
+        assert_eq!(
+            MmioAccess::read32(
+                &ctx.bar0_map,
+                pr(slot.tables_fb + nv_win_core::mmu::pascal_wddm::CHANNEL_PDE1_ENTRY_OFFSET)
+            ),
+            table_words.pde1_entry as u32
+        );
+        assert_eq!(
+            MmioAccess::read32(
+                &ctx.bar0_map,
+                pr(slot.tables_fb + nv_win_core::mmu::pascal_wddm::CHANNEL_PDE0_SMALL_ENTRY_OFFSET)
+            ),
+            table_words.pde0_small as u32
+        );
+        let pte_word = |offset: u64| {
+            MmioAccess::read32(
+                &ctx.bar0_map,
+                pr(slot.tables_fb
+                    + nv_win_core::mmu::pascal_wddm::CHANNEL_PTE_PAGE_OFFSET
+                    + offset),
+            )
+        };
+        assert_eq!(
+            pte_word(0),
+            0x81 | (((slot.gpfifo_fb >> 12) as u32 & 0x01ff_ffff) << 8)
+        );
+        assert_eq!(
+            pte_word(8),
+            0x81 | ((((slot.userd_fb & !0xfff) >> 12) as u32 & 0x01ff_ffff) << 8)
+        );
+        let pramin_inst = pr(system_instance);
         assert_eq!(MmioAccess::read32(&ctx.bar0_map, pramin_inst), 0);
         assert_eq!(
             MmioAccess::read32(&ctx.bar0_map, pramin_inst + 0x08),
@@ -1055,11 +1092,11 @@ fn pre_gsp_set_root_page_table_binds_channel_instances_and_destroy_releases_them
         );
         assert_eq!(
             MmioAccess::read32(&ctx.bar0_map, pramin_inst + 0x48),
-            slot.gpfifo_fb as u32
+            nv_win_core::mmu::pascal_wddm::channel_gpfifo_va(0).unwrap() as u32
         );
         assert_eq!(
             MmioAccess::read32(&ctx.bar0_map, pramin_inst + 0x4c),
-            0x0009_0000
+            0x0009_00ff
         );
         assert_eq!(MmioAccess::read32(&ctx.bar0_map, pramin_inst + 0xe4), 0x20);
         assert_eq!(MmioAccess::read32(&ctx.bar0_map, pramin_inst + 0xe8), 0);
@@ -1114,16 +1151,41 @@ fn pre_gsp_set_root_page_table_binds_channel_instances_and_destroy_releases_them
         assert_eq!(process_slot.entries, 512);
         assert_ne!(process_slot.shim_fb, system_shim);
         assert_ne!(process_slot.instance_fb, system_instance);
-        let pramin_shim = 0x0070_0000 + (process_slot.shim_fb & 0xffff) as u32;
+        assert_ne!(process_slot.tables_fb, slot.tables_fb);
+        assert_eq!(process_slot.userd_fb, slot.userd_fb + 512);
+        let pramin_shim = pr(process_slot.shim_fb);
         assert_eq!(MmioAccess::read32(&ctx.bar0_map, pramin_shim), 0x0222_2204);
-        let pramin_inst = 0x0070_0000 + (process_slot.instance_fb & 0xffff) as u32;
+        // Channel 1's PTEs live at entries 2/3 (offset 16/24) in the root's
+        // PTE page.
+        let pte_word = |offset: u64| {
+            MmioAccess::read32(
+                &ctx.bar0_map,
+                pr(process_slot.tables_fb
+                    + nv_win_core::mmu::pascal_wddm::CHANNEL_PTE_PAGE_OFFSET
+                    + offset),
+            )
+        };
+        assert_eq!(
+            pte_word(16),
+            0x81 | (((process_slot.gpfifo_fb >> 12) as u32 & 0x01ff_ffff) << 8)
+        );
+        assert_eq!(
+            pte_word(24),
+            0x81 | ((((process_slot.userd_fb & !0xfff) >> 12) as u32 & 0x01ff_ffff) << 8)
+        );
+        assert_eq!(pte_word(0), 0);
+        let pramin_inst = pr(process_slot.instance_fb);
         assert_eq!(
             MmioAccess::read32(&ctx.bar0_map, pramin_inst + 0x08),
             process_slot.userd_fb as u32
         );
         assert_eq!(
             MmioAccess::read32(&ctx.bar0_map, pramin_inst + 0x48),
-            process_slot.gpfifo_fb as u32
+            nv_win_core::mmu::pascal_wddm::channel_gpfifo_va(1).unwrap() as u32
+        );
+        assert_eq!(
+            MmioAccess::read32(&ctx.bar0_map, pramin_inst + 0x4c),
+            0x0009_00ff
         );
         assert_eq!(MmioAccess::read32(&ctx.bar0_map, pramin_inst + 0xe4), 0);
         assert_eq!(MmioAccess::read32(&ctx.bar0_map, pramin_inst + 0xe8), 1);
@@ -1146,6 +1208,9 @@ fn pre_gsp_set_root_page_table_binds_channel_instances_and_destroy_releases_them
         bad.segment_offset = 0x1234_5000;
         bad.num_entries = 513;
         unsafe { dxgk_ddi_set_root_page_table(from_mut(ctx).cast(), &bad) };
+        bad.segment_offset = 0x1234_5000;
+        bad.num_entries = 3;
+        unsafe { dxgk_ddi_set_root_page_table(from_mut(ctx).cast(), &bad) };
         assert_eq!(ctx.pre_gsp.roots().len(), before);
 
         // DestroyContext unbinds CCSR and returns the channel pages to the owner.
@@ -1155,6 +1220,88 @@ fn pre_gsp_set_root_page_table_binds_channel_instances_and_destroy_releases_them
         assert_eq!(MmioAccess::read32(&ctx.bar0_map, 0x0080_0008), 0);
         assert_eq!(MmioAccess::read32(&ctx.bar0_map, 0x0080_000c), 0x1100_0c01);
         assert_eq!(ctx.pre_gsp.owner_free_ranges(), &before_process[..]);
+        unsafe { ctx.bar0_map.unmap() };
+    });
+}
+
+#[test]
+fn pre_gsp_level3_updates_preserve_the_private_channel_pde2_entry() {
+    use nv_win_core::gpu::MmioAccess;
+    with_adapter(|ctx| {
+        publish_pre_gsp_for_test(ctx, None, 16 << 30);
+        ctx.access.bind();
+        let bar = nv_win_abi::wddm::PciResourceBar {
+            bar_index: 0,
+            flags: 0,
+            physical_address: 0x3000_0000,
+            size: 0x0100_0000,
+        };
+        ctx.bar0_map = unsafe { MappedBar0::map(bar) }.expect("mock BAR0");
+        MmioAccess::write32(&mut ctx.bar0_map, 0x0080_0004, 0x1100_0001);
+        let mut root: DxgkArgSetRootPageTable = unsafe { core::mem::zeroed() };
+        // The host MmGetPhysicalAddress mock reports 0x1000 for stack/CPU
+        // pointers, so the root is installed at 0x1000 for this lookup.
+        root.segment_offset = 0x1000;
+        root.num_entries = 512;
+        unsafe { dxgk_ddi_set_root_page_table(from_mut(ctx).cast(), &root) };
+        let slot = ctx.pre_gsp.roots()[0];
+        assert_eq!(slot.root_pa, 0x1000);
+        let pde = nv_win_core::mmu::pascal_wddm::channel_root_entry(slot.tables_fb).unwrap();
+        assert_eq!(ctx.pre_gsp.root_entry_for_pa(0x1000), Some(pde));
+
+        // A WDDM level-3 update that writes index 3 (CHANNEL_PD2_INDEX) must
+        // keep the driver's Pascal PDE2 word instead of the WDDM zero entry.
+        let entries = [DxgkPte {
+            flags: 0,
+            page_address: 0,
+        }];
+        let mut out = [0xaaaa_aaaa_aaaa_aaaau64; 8];
+        let mut arg: DxgkArgBuildPagingBuffer = unsafe { core::mem::zeroed() };
+        arg.operation = 11;
+        let mut system = context(ctx);
+        system.node_ordinal = nv_win_core::wddm_state::PAGING_NODE;
+        arg.h_system_context = from_mut(&mut system).cast();
+        let u = unsafe {
+            &mut *arg
+                .payload
+                .as_mut_ptr()
+                .cast::<DxgkBuildPagingUpdatePageTable>()
+        };
+        u.page_table_level = 3;
+        u.page_table_address_lo = out.as_mut_ptr() as u64;
+        u.p_page_table_entries = entries.as_ptr();
+        u.start_index = nv_win_core::mmu::pascal_wddm::CHANNEL_PD2_INDEX;
+        u.num_page_table_entries = 1;
+        assert_eq!(
+            unsafe {
+                dxgk_ddi_build_paging_buffer(from_mut(ctx).cast(), from_mut(&mut arg).cast())
+            },
+            0
+        );
+        assert_eq!(arg.multipass_offset, 1);
+        assert_eq!(out[3], pde);
+        assert_eq!(out[2], 0xaaaa_aaaa_aaaa_aaaa);
+        assert_eq!(out[4], 0xaaaa_aaaa_aaaa_aaaa);
+        // Outside index 3 an ordinary level-3 zero update still writes zero.
+        let mut out2 = [0xaaaa_aaaa_aaaa_aaaau64; 8];
+        arg.multipass_offset = 0;
+        let u = unsafe {
+            &mut *arg
+                .payload
+                .as_mut_ptr()
+                .cast::<DxgkBuildPagingUpdatePageTable>()
+        };
+        u.page_table_address_lo = out2.as_mut_ptr() as u64;
+        u.start_index = 4;
+        u.num_page_table_entries = 1;
+        assert_eq!(
+            unsafe {
+                dxgk_ddi_build_paging_buffer(from_mut(ctx).cast(), from_mut(&mut arg).cast())
+            },
+            0
+        );
+        assert_eq!(out2[4], 0);
+        assert_eq!(out2[3], 0xaaaa_aaaa_aaaa_aaaa);
         unsafe { ctx.bar0_map.unmap() };
     });
 }

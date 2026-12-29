@@ -2321,7 +2321,7 @@ unsafe fn release_device_info(ctx: &mut WddmAdapterContext) {
             0,
         );
     }
-    ctx.pre_gsp.unpublish();
+    ctx.pre_gsp.unpublish(&mut ctx.bar0_map);
     // 1400F6871/6886 and 1400F53FB/5402 withdraw the object before
     // releasing the group. Registration retirement is a later stage.
     ctx.rm_server.detach_gpu();
@@ -4164,6 +4164,34 @@ unsafe fn pre_gsp_publish(
         );
         return NtStatus::NOT_SUPPORTED.raw();
     }
+    if let Err(error) = ctx
+        .pre_gsp
+        .bind_userd_bar1(&mut ctx.bar0_map, ctx.bar1_pa, ctx.bar1_size)
+    {
+        klog::record(
+            b"PreGspBar1",
+            0,
+            u64::from(error.code()),
+            u64::from(error.detail()),
+            ctx.bar1_pa,
+        );
+        ctx.pre_gsp.unpublish(&mut ctx.bar0_map);
+        klog::record(
+            b"PreGspPub",
+            0,
+            u64::from(error.code()),
+            u64::from(error.detail()),
+            0,
+        );
+        return NtStatus::NOT_SUPPORTED.raw();
+    }
+    klog::record(
+        b"PreGspBar1",
+        u64::from(1u32),
+        ctx.pre_gsp.userd_pool_fb(),
+        crate::pascal_mmu::USERD_BAR1_VA,
+        ctx.pre_gsp.bar1_fb(),
+    );
     if let Some(shim) = ctx.pre_gsp.root_shim(true, 0) {
         klog::record(
             b"PreGspVram",
@@ -6373,7 +6401,7 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
         if arg.segment_id != 0
             || arg.segment_offset == 0
             || arg.segment_offset & 0xfff != 0
-            || arg.num_entries == 0
+            || arg.num_entries <= nv_win_core::mmu::pascal_wddm::CHANNEL_PD2_INDEX
             || arg.num_entries > 512
         {
             klog::record(
@@ -6398,15 +6426,25 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
                 return;
             }
         };
-        let pages = crate::pascal_mmu::ChannelPages {
-            shim_fb: slot.shim_fb,
-            instance_fb: slot.instance_fb,
-            gpfifo_fb: slot.gpfifo_fb,
-            userd_fb: slot.userd_fb,
-            channel_id: slot.channel,
-            gpfifo_entries: slot.gpfifo_entries,
-            privileged: system,
+        let tables_fb = match ctx.pre_gsp.attach_root(
+            &mut ctx.bar0_map,
+            ctx_h,
+            arg.segment_offset,
+            arg.num_entries,
+        ) {
+            Ok(tables_fb) => tables_fb,
+            Err(error) => {
+                klog::record(
+                    b"PreGspRoot",
+                    0,
+                    u64::from(error.code()),
+                    u64::from(error.detail()),
+                    0,
+                );
+                return;
+            }
         };
+        let pages = crate::stage_f::PreGspRuntime::channel_pages(&slot, tables_fb);
         let written =
             crate::pascal_mmu::write_root_shim(&mut ctx.bar0_map, slot.shim_fb, arg.segment_offset)
                 .and_then(|()| crate::pascal_mmu::write_channel(&mut ctx.bar0_map, &pages));
@@ -6418,6 +6456,10 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
                 u64::from(error.detail()),
                 0,
             );
+            return;
+        }
+        if !crate::pascal_mmu::flush_posted_writes(&mut ctx.bar0_map) {
+            klog::record(b"PreGspRoot", 0, 6, 4, 0);
             return;
         }
         {
@@ -7300,7 +7342,7 @@ unsafe extern "system" fn dxgk_ddi_destroy_context(h_context: Pvoid) -> NtStatus
                     }
                 }
             }
-            match ctx.pre_gsp.release_root(w.handle) {
+            match ctx.pre_gsp.release_root(&mut ctx.bar0_map, w.handle) {
                 Ok(Some(slot)) => klog::record(
                     b"PreGspChan",
                     0,

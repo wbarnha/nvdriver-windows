@@ -503,33 +503,45 @@ shim page, writes the 32-byte shim through PRAMIN (`Window::write`, selector res
 records the root; failures log `PreGspRoot` and never fabricate a successful binding.
 `pre_gsp_publish` logs `PreGspVram` `[system_shim, local_bytes, fb_bytes, owner_bytes]`.
 
-**Stage F Pascal channel PDB binding, RAMFC/GPFIFO/USERD + root-slot release (`[V]` host
-tests):** each context slot now owns four 4 KiB pages from the persistent driver VRAM window:
-the PDE3 root-shim page, a Pascal instance-block page, a 512-entry GPFIFO ring page and a
-USERD page; the slot index is the CCSR channel id (slot 0 preallocated for the null-handle
-system root). `nv_win_core::fifo::pascal_channel` encodes the RAMFC words (`0x08`/`0x0c`
-USERD pointer, `0x10` signature `0xface`, `0x30` acquire, `0x48`/`0x4c` GPFIFO base/entries,
-`0x84` pb header, `0x94` subdevice mask, `0xe4` privileged HCE bit, `0xe8` channel id,
-`0xf8`/`0xfc` timeslices) and validates channel/GPFIFO/USERD fields.
-`SetRootPageTable` for pre-GSP writes the shim, zeroes instance/GPFIFO/USERD pages through
-PRAMIN and writes RAMFC + PDB/VA-limit words at `0x200`/`0x204`/`0x208` (Pascal v2
-`VER2`/64K/Video aperture pointing at the VRAM shim, 47-bit VA limit), binds CCSR
-(`fifo::ccsr_bind_mmio`, `0x800000 + chid * 8`), enables CCSR (`ccsr_enable_mmio`, polling
-the enabled bit with a bounded loop), records the root and logs `PreGspChan` `[1, channel,
-instance_fb, h_context]`; failures log `PreGspRoot`/`PreGspChan`, unbind on enable failure and
-leave no bound channel. `DxgkDdiDestroyContext` for a published pre-GSP adapter disables the
-CCSR channel (`ccsr_disable_mmio`), unbinds it (`ccsr_unbind_mmio`), releases all four pages
-back to the persistent owner (reusable slot/channel, free ranges restored) and logs
-`PreGspChan` `[0, channel, instance_fb, h_context]`.
-`gp106_bootstrap::Heap::release_range`/`FbOwner::release_range` allow range release without
-long-lived tokens. Host tests cover Pascal channel RAMFC/GPFIFO/USERD layout, PRAMIN channel
-upload, CCSR bind/enable/disable/unbind registers, per-context slot reuse and DestroyContext
-release. Still open for live Stage F: mapping the driver GPFIFO/userd pages into each
-context's GPU VA space and real RAMFC submission semantics, per-PDB targeted TLB invalidation,
-2 MiB Pascal big pages, WPR/display ranges excluded from the Windows segment, engine/FIFO/GR
-discovery and hardware interrupts, a Pascal BAR1 host-aperture table owner, and a non-zero GPU
-UUID; `Trial\PreGspPublish` is host-tested only and must not be enabled on the dock until the
-hardware test plan's prerequisite stages are reviewed.
+**Stage F Pascal channel VA mapping, BAR1 USERD binding and GPFIFO doorbell (`[V]` host
+tests):** each context slot holds a PDE3 root-shim page, a Pascal instance-block page, a
+512-entry GPFIFO ring page and a 512-byte slice of the shared 4 KiB BAR1 USERD pool page
+(slot index = CCSR channel id, slot 0 preallocated for the null-handle system root).
+Activation also reserves the USERD pool page and a 6-page BAR1 USERD table/instance block
+from the persistent driver VRAM window. `nv_win_core::fifo::pascal_channel` encodes the
+Pascal RAMFC words (`0x08`/`0x0c` USERD pointer, `0x10` signature `0xface`, `0x30` acquire,
+`0x48`/`0x4c` GPFIFO base/entries, `0x84` pb header, `0x94` subdevice mask, `0xe4`
+privileged HCE bit, `0xe8` channel id, `0xf8`/`0xfc` timeslices), the `NVC06F_GP_ENTRY`
+format (`GET`/`GET_HI`, `PRIV` bit 8, `LENGTH` dwords, `SYNC` bit 31), the ring producer
+(`prepare_submission`, with full-ring, wrap and 40-bit address checks) and the per-channel
+`userd_put_offset` doorbell slot offset. Because the Pascal RAMFC/GP-entry address fields
+are 40 bits wide, channel mappings live in a private KMD VA window at the top of the
+40-bit GPFIFO segment (`CHANNEL_VA_BASE = 0xFF_E000_0000`, PDE2 index 3, PDE1 index 511,
+PDE0 index 0, PTE slots `2*channel`/`2*channel+1`). `SetRootPageTable` attaches each
+context to a per-root 12 KiB Pascal table set (PDE1/PDE0/PTE pages shared by contexts of
+the same WDDM root, created on first use, installed as a video PDE2 entry at root index 3
+through `MmMapIoSpaceEx`, and preserved against WDDM level-3 updates in `CpuTable.store`),
+writes the root shim and channel RAMFC/PDB (RAMFC GPFIFO base = channel VA, USERD pointer
+= pool slot) plus the channel's two PTEs through PRAMIN, flushes posted writes, binds and
+enables CCSR (`ccsr_bind_mmio`/`ccsr_enable_mmio`, polling enabled, unbinds on failure),
+records the slot and logs `PreGspRoot`/`PreGspChan`. `DxgkDdiDestroyContext` disables and
+unbinds CCSR, clears the slot's PTEs when the root table set is shared (or clears the root
+PDE2 entry and releases the table set when the last user leaves), returns the slot pages
+to the owner and logs `PreGspChan`. `PreGspPublish` also binds the Pascal BAR1 USERD region
+(`BAR1_BLOCK` `0x1704`, 5-page VRAM page table + instance block, per-PDB HUB_ONLY TLB
+invalidate, `BAR1_USERD_BASE` `0x2254` = 2 MiB, BAR1 window mapped at 2 MiB) and logs
+`PreGspBar1`; stop/unpublish restores the previous `0x1704`/`0x2254` registers and unmaps
+the window. The submission helper (`PreGspRuntime::submit_gpfifo`, host-tested but not yet
+called by `DxgkDdiSubmitCommand`) reads `GP_GET` through PRAMIN, encodes and writes the
+GPFIFO entry, flushes posted writes and rings the Pascal doorbell by writing `GP_PUT`
+through the BAR1 USERD window. `gp106_bootstrap::Heap::release_range` /
+`FbOwner::release_range` allow range release without long-lived tokens. Still open for live
+Stage F: wiring pre-GSP WDDM submission/fences/runlist to the submission helper, per-PDB
+targeted TLB invalidation for the WDDM channels, 2 MiB Pascal big pages, WPR/display ranges
+excluded from the Windows segment, engine/FIFO/GR discovery and hardware interrupts, a
+Pascal BAR1 host-aperture table owner for the WDDM local segment (currently `None`), and a
+non-zero GPU UUID; `Trial\PreGspPublish` is host-tested only and must not be enabled on the
+dock until the hardware test plan's prerequisite stages are reviewed.
 
 ## 4. Stage gates and logging
 
@@ -560,13 +572,15 @@ plan `[1, fb_bytes, reference_local_span, reference_division_own]` or `[0, code,
 aperture_bytes, flags]` or `[0, code, detail, 0]`). With `Trial\PreGspPublish` also present:
 `PreGspIntr` `[intr_trial_on, bar1_bound, host_present, 16]`, `PreGspPub` (publication result
 `[1, fb_bytes, local_bytes, aperture_bytes]` or `[0, code, detail, 0]` with code 4 not
-published / 5 VRAM reserve / 6 root shim), `PreGspVram` `[system_shim_fb, local_bytes,
-fb_bytes, owner_bytes]`, `PreGspRoot` (per-context root shim result `[1, h_context, root_pa,
-shim_fb]` or `[0, code, detail, 0]`), `PreGspChan` (channel bind `[1, channel, instance_fb,
-h_context]`, unbind/release `[0, channel, instance_fb, h_context]`, or `[u64::MAX, code,
-detail, h_context]` on failure), `PreGspTlb` `[nv_status, h_context, start_va, end_va]`
-on a failed Pascal TLB invalidate, and, on stop/remove, `PreGspUnpub` `[fb_bytes, local_bytes,
-0, 0]`. `PreGspStageC` tag 4 records a pool
+published / 5 VRAM reserve / 6 root shim / 7 BAR1 USERD binding / 8 channel submission),
+`PreGspVram` `[system_shim_fb, local_bytes, fb_bytes, owner_bytes]`, `PreGspBar1` (binding
+`[1, userd_pool_fb, 0x200000, bar1_table_fb]`, restore failure `[0, previous_block,
+previous_userd, 0]`, or failure `[0, code, detail, bar1_pa]`), `PreGspRoot` (per-context root
+shim result `[1, h_context, root_pa, shim_fb]` or `[0, code, detail, 0]`), `PreGspChan`
+(channel bind `[1, channel, instance_fb, h_context]`, unbind/release `[0, channel,
+instance_fb, h_context]`, or `[u64::MAX, code, detail, h_context]` on failure), `PreGspTlb`
+`[nv_status, h_context, start_va, end_va]` on a failed Pascal TLB invalidate, and, on
+stop/remove, `PreGspUnpub` `[fb_bytes, local_bytes, 0, 0]`. `PreGspStageC` tag 4 records a pool
 allocation failure for the Stage C prepared set; tag 3 records preparation errors. Absent the
 explicit `Trial\PreGspPublish` gate none of these changes the Code 43 result; with that gate
 present and its preconditions met the adapter is published, otherwise it remains fail-closed to

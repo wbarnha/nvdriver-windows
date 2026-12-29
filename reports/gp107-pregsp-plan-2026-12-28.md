@@ -333,6 +333,38 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
     - Live caveat: GPFIFO ring is provisioned in driver VRAM and its RAMFC GPFIFO base is
       not yet mapped into a per-context GPU VA space; no submission/doorbell path exists and
       RAMFC/USERD/CCSR sequences are host-mocked only. Keep `Trial\PreGspPublish` disabled.
+  - Ninth follow-up (channel GPU VA + BAR1 USERD binding + GPFIFO doorbell, `[V]` host tests):
+    - `pascal_channel`: `encode_gp_entry`/`prepare_submission` (`NVC06F_GP_ENTRY`: GET/GET_HI,
+      PRIV bit 8, LENGTH dwords, SYNC; full-ring/wrap/40-bit checks) and
+      `userd_put_offset(channel)` for the 8-slot 4 KiB USERD pool.
+    - `pascal_wddm`: private 40-bit KMD channel VA window (`CHANNEL_VA_BASE = 0xFF_E000_0000`,
+      PDE2 index 3, PDE1 index 511, PDE0 index 0, PTE slots `2*channel`/`2*channel+1`),
+      `channel_root_entry` (video PDE2 word), `channel_root_tables` (PDE1/PDE0 fixed words),
+      `channel_slot_ptes` (4 KiB video PTEs for GPFIFO and USERD pages).
+    - `stage_f`: shared 4 KiB USERD pool page + 6-page BAR1 USERD table/instance allocation at
+      activation; per-slot shim/instance/GPFIFO pages plus shared USERD slot; per-root
+      `RootTable` sets (12 KiB) shared across contexts with the same WDDM root, attached on
+      `SetRootPageTable`, detached/cleared on `DestroyContext`; `bind_userd_bar1`,
+      `submit_gpfifo` (reads `GP_GET` via PRAMIN, writes entry, flushes, writes `GP_PUT` doorbell
+      through the BAR1 USERD window). `unpublish(&mut MappedBar0)` restores `0x1704`/`0x2254`.
+    - `pascal_mmu`: PRAMIN root-table/channel/GPFIFO/PTE writers, `install_channel_root` /
+      `clear_channel_root` via `MmMapIoSpaceEx` root page write with readback, BAR1 USERD
+      binding (`Bar1VramSpan` 5-page table + instance PDB, bind wait, HUB_ONLY PDB invalidate,
+      BAR1 window `MmMapIoSpace` at 2 MiB, `0x2254`, rollback/restore) and `Bar1Window`.
+    - `dxgk`/`page_table`: pre-GSP `SetRootPageTable` attaches the root table set, flushes
+      posted writes and logs `PreGspRoot`/`PreGspChan`; `CpuTable.store` preserves the private
+      PDE2 entry at word 3 against WDDM level-3 updates; `destroy_context` passes the BAR1
+      map to `release_root`; `pre_gsp_publish` binds BAR1 USERD and logs `PreGspBar1`
+      (failure unpublishes and returns Code 43); `release_device_info` passes `bar0_map` to
+      `unpublish`.
+    - Host tests: core `pascal_channel` +2 and `pascal_wddm` +2; miniport `pascal_mmu` now 8
+      tests (root tables, PTE writes, root entry, GPFIFO entry, BAR1 bind/rollback/restore,
+      CCSR); `stage_f` shared-root/doorbell/submission test; contracts SetRoot/DestroyContext
+      table/PTE/RAMFC assertions and level-3 PDE2 preservation.
+    - Live caveat: all PRAMIN/MMIO/root-page writes and BAR1 USERD binding are host-mocked
+      only; `submit_gpfifo` is not yet called by `DxgkDdiSubmitCommand` (no pre-GSP submission
+      fence/runlist path yet), and BAR1 host aperture for the WDDM local segment is still
+      `None`. Keep `Trial\PreGspPublish` disabled on the dock.
 - Gap: the six-client PMU ACR shadow, SEC2 runner/PMU start and VRAM owner are staged/wired
   offline, but live hardware readiness still needs exclusive framebuffer ownership/display
   reservation policy, kernel DMA/IOMMU + BAR2/PRAMIN ownership, and hardware verification of
@@ -460,6 +492,17 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
   enable/disable/timeout and four-page slot release, Python gate tests, release `.sys`
   751,616 bytes SHA-256
   `7d1e9d498eefefea2d44f2c24a80ee40f39fad09386a9430b0034bfad5f2409e`, PE gate `passed: true`,
+  largest stack 888 B, 0 SIMD, 0 errors; kernel build has only the pre-existing LNK4216
+  linker-info warning). `Trial\PreGspPublish` remains host-tested only and is not enabled on
+  the dock.
+- Validation after Pascal channel GPU VA + BAR1 USERD binding + GPFIFO doorbell (`[V]`,
+  `target\validate-after-pascal-va-doorbell.log`): `tools\validate_all.ps1` with LLVM on
+  `PATH` **ALL 6/6 GATES PASSED** (fmt, clippy `-D warnings`, workspace lib 6116 passed / 164
+  ignored incl. 4 `fifo::pascal_channel` and 11 `mmu::pascal_wddm` tests, miniport 476 tests
+  incl. shared-root table sets, PTE/RAMFC upload, BAR1 USERD bind/rollback/restore, GPFIFO
+  entry/doorbell submission and level-3 PDE2 preservation, Python gate tests, release `.sys`
+  757,248 bytes SHA-256
+  `67ee8da5a1e579f7285243e2e1780b382c79e53ab21ef5e891d2d3124053fc9e`, PE gate `passed: true`,
   largest stack 888 B, 0 SIMD, 0 errors; kernel build has only the pre-existing LNK4216
   linker-info warning). `Trial\PreGspPublish` remains host-tested only and is not enabled on
   the dock.

@@ -196,17 +196,25 @@ until a Pascal BAR1 owner exists), retains the `FbOwner` and reserves a 4 KiB
 PDE3 root-shim page in the driver VRAM window, sets identity/VRAM/
 system-memory/preemption, routes segment/paging budgets through the plan,
 skips the GSP completion poller, and programs Pascal page-table encodings on
-CPU UpdatePageTable, per-context PRAMIN root-shim/instance/RAMFC, GPFIFO ring
-and USERD page uploads on SetRootPageTable, CCSR channel bind + enable
-(polling enabled), disable + unbind on DestroyContext, and global MMIO TLB
-invalidates on FlushTlb. The GPFIFO ring base is not yet mapped into a
-per-context GPU VA space, and there is no submission/doorbell or
-engine/FIFO/GR/interrupt programming; all PRAMIN/CCSR/MMIO writes are
+CPU UpdatePageTable, per-root Pascal PDE1/PDE0/PTE table sets installed at
+WDDM root PDE2 index 3 (`CHANNEL_VA_BASE = 0xFF_E000_0000`), per-context
+PRAMIN root-shim/instance/RAMFC, GPFIFO ring, PTE and USERD-slot uploads on
+SetRootPageTable, CCSR channel bind + enable (polling enabled), disable +
+unbind on DestroyContext (with shared-root PTE clearing or root PDE2/PDE
+release), and global MMIO TLB invalidates on FlushTlb. Publication also binds
+the Pascal BAR1 USERD region (`BAR1_BLOCK` 0x1704, 5-page VRAM table +
+instance, HUB_ONLY PDB invalidate, `BAR1_USERD_BASE` 0x2254 = 2 MiB, BAR1
+window mapped at 2 MiB) and stop restores the previous registers. The
+submission helper (GPFIFO entry + posted-write flush + BAR1 USERD `GP_PUT`
+doorbell) exists and is host-tested but is not yet called by
+`DxgkDdiSubmitCommand`; there is no pre-GSP runlist/fence or engine/FIFO/GR/
+interrupt programming; all PRAMIN/CCSR/MMIO/root-page/BAR1 writes are
 host-mocked only. Expected records: `PreGspIntr`, `PreGspVram`, `PreGspPub`
-tag 1 `[fb_bytes, local_bytes, aperture_bytes]`, `PreGspRoot` and `PreGspChan`
-on SetRootPageTable/DestroyContext, `PreGspTlb` on an invalidate failure, and
-`PreGspUnpub` on stop; a failed precondition logs `PreGspPub` tag 0 and still
-returns Code 43.
+tag 1 `[fb_bytes, local_bytes, aperture_bytes]`, `PreGspBar1` (`[1, userd_pool_fb,
+0x200000, table_fb]` or failure), `PreGspRoot` and
+`PreGspChan` on SetRootPageTable/DestroyContext, `PreGspTlb` on an invalidate
+failure, and `PreGspUnpub` on stop; a failed precondition logs `PreGspPub`
+tag 0 and still returns Code 43.
 
 ## 4. Data to record per run
 

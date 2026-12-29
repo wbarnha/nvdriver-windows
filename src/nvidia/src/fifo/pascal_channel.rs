@@ -8,14 +8,18 @@
 
 #![forbid(unsafe_code)]
 
-use crate::gpu::legacy_hal::fifo::{build_ramfc_init, encode_ramfc_userd_ptr};
+use crate::channels::{GpEntry, HostFormat};
+use crate::gpu::legacy_hal::fifo::{build_ramfc_init, encode_ramfc_userd_ptr, USERD_GP_PUT_OFFSET};
 
 pub const RAMFC_BYTES: u64 = 0x200;
 pub const INSTANCE_BYTES: u64 = 0x1000;
 pub const USERD_BYTES: u64 = 512;
 pub const USERD_PAGE_BYTES: u64 = 4096;
+/// Pascal USERD slots in one contiguous 4 KiB BAR1 USERD pool page.
+pub const USERD_SLOTS: u32 = (USERD_PAGE_BYTES / USERD_BYTES) as u32;
 pub const GPFIFO_ENTRIES: u32 = 512;
-pub const GPFIFO_BYTES: u64 = GPFIFO_ENTRIES as u64 * 8;
+pub const GPFIFO_ENTRY_BYTES: u32 = 8;
+pub const GPFIFO_BYTES: u64 = GPFIFO_ENTRIES as u64 * GPFIFO_ENTRY_BYTES as u64;
 const ADDRESS_LIMIT: u64 = 1u64 << 40;
 const USERD_SHIFT: u8 = 9;
 const USERD_TARGET_VIDEO: u32 = 0;
@@ -125,6 +129,76 @@ pub fn ramfc(channel: &Channel) -> Option<Ramfc> {
     })
 }
 
+/// One Pascal `NVC06F_GP_ENTRY` (`0x4c`-word layout: GET/GET_HI, LENGTH in
+/// dwords, PRIV bit 8, LEVEL bit 9, SYNC bit 31). Kernel/privileged entries
+/// use `PRIV_KERNEL = 1`; user entries leave bit 8 clear.
+pub fn encode_gp_entry(
+    pushbuffer_va: u64,
+    length_bytes: u32,
+    privileged: bool,
+    wait_sync: bool,
+) -> Option<[u32; 2]> {
+    let format = if privileged {
+        HostFormat::MaxwellKernel
+    } else {
+        HostFormat::Turing
+    };
+    let entry = GpEntry::encode(format, pushbuffer_va, length_bytes, wait_sync)
+        .ok()?
+        .0;
+    Some([entry as u32, (entry >> 32) as u32])
+}
+
+/// Result of placing one work entry in a channel's GPFIFO ring of `entries`
+/// 8-byte entries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Submission {
+    pub entry: [u32; 2],
+    /// Byte offset of the entry inside the GPFIFO ring page.
+    pub gpfifo_offset: u32,
+    /// New `GP_PUT`, i.e. `(put + 1) % entries`.
+    pub put: u32,
+}
+
+/// Places one work entry at the ring's producer index. Refuses a full ring
+/// (`(put + 1) % entries == gp_get`), out-of-range cursors and entries whose
+/// pushbuffer address or length do not fit the Pascal 40-bit/21-bit fields.
+pub fn prepare_submission(
+    put: u32,
+    gp_get: u32,
+    entries: u32,
+    pushbuffer_va: u64,
+    length_bytes: u32,
+    privileged: bool,
+    wait_sync: bool,
+) -> Option<Submission> {
+    if entries == 0
+        || entries > 4096
+        || !entries.is_power_of_two()
+        || put >= entries
+        || gp_get >= entries
+        || put.wrapping_add(1) % entries == gp_get
+    {
+        return None;
+    }
+    let entry = encode_gp_entry(pushbuffer_va, length_bytes, privileged, wait_sync)?;
+    Some(Submission {
+        entry,
+        gpfifo_offset: put * GPFIFO_ENTRY_BYTES,
+        put: (put + 1) % entries,
+    })
+}
+
+/// Byte offset of channel `channel`'s `GP_PUT` inside the 4 KiB BAR1 USERD
+/// pool window, or `None` outside the pool's eight 512-byte slots.
+pub const fn userd_put_offset(channel: u16) -> Option<u32> {
+    if channel as u32 >= USERD_SLOTS {
+        None
+    } else {
+        Some(channel as u32 * USERD_BYTES as u32 + USERD_GP_PUT_OFFSET)
+    }
+}
+
 /// Builds the zeroed 512-byte RAMFC image for `channel` into `out`.
 pub fn encode_ramfc(out: &mut [u8], channel: &Channel) -> Option<Ramfc> {
     if out.len() < RAMFC_BYTES as usize {
@@ -219,5 +293,44 @@ mod tests {
         assert!(refused(|c| c.userd_phys += 256));
         assert!(refused(|c| c.userd_phys = ADDRESS_LIMIT));
         assert!(encode_ramfc(&mut [0u8; 0x1ff], &CHANNEL).is_none());
+    }
+
+    #[test]
+    fn gp_entry_encodes_pascal_c06f_fields_and_limits() {
+        // GET low(word0 31:2), GET_HI high byte, PRIV bit 8, LENGTH dwords 30:10.
+        let kernel = encode_gp_entry(0x0012_3456_7000, 0x100, true, false).unwrap();
+        assert_eq!(kernel[0], 0x3456_7000);
+        assert_eq!(kernel[1], 0x12 | (0x40 << 10) | (1 << 8));
+        let user = encode_gp_entry(0x0000_00ff_e000_1000, 0x80, false, true).unwrap();
+        assert_eq!(user[0], 0xe000_1000);
+        assert_eq!(user[1], 0xff | (0x20 << 10) | (1 << 31));
+        assert!(encode_gp_entry(0x1000, 0, true, false).is_none());
+        assert!(encode_gp_entry(0x1002, 4, true, false).is_none());
+        assert!(encode_gp_entry(0x1000, 6, true, false).is_none());
+        assert!(encode_gp_entry(1u64 << 40, 4, true, false).is_none());
+        assert!(encode_gp_entry(0x1000, 0x80_0000, true, false).is_none());
+    }
+
+    #[test]
+    fn submission_ring_tracks_put_get_full_and_wrap() {
+        let first = prepare_submission(0, 0, 512, 0x1000, 16, false, false).unwrap();
+        assert_eq!(first.gpfifo_offset, 0);
+        assert_eq!(first.put, 1);
+        assert_eq!(first.entry, [0x1000, 4 << 10]);
+        // Empty at wrap-around: put = 511 is allowed while gp_get = 510.
+        let wrap = prepare_submission(511, 510, 512, 0x2000, 8, true, true).unwrap();
+        assert_eq!(wrap.gpfifo_offset, 511 * 8);
+        assert_eq!(wrap.put, 0);
+        // A full ring refuses: put = 511 and gp_get = 0.
+        assert!(prepare_submission(511, 0, 512, 0x1000, 16, true, false).is_none());
+        assert!(prepare_submission(0, 0, 1, 0x1000, 16, true, false).is_none());
+        assert!(prepare_submission(512, 0, 512, 0x1000, 16, true, false).is_none());
+        assert!(prepare_submission(0, 512, 512, 0x1000, 16, true, false).is_none());
+        assert!(prepare_submission(0, 0, 300, 0x1000, 16, true, false).is_none());
+        assert!(prepare_submission(0, 0, 8192, 0x1000, 16, true, false).is_none());
+        assert!(prepare_submission(0, 0, 512, 1u64 << 40, 16, true, false).is_none());
+        assert_eq!(userd_put_offset(0), Some(0x8c));
+        assert_eq!(userd_put_offset(7), Some(7 * 512 + 0x8c));
+        assert_eq!(userd_put_offset(8), None);
     }
 }

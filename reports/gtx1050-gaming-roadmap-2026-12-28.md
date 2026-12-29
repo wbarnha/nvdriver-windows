@@ -142,17 +142,27 @@ returns `STATUS_NOT_SUPPORTED` (Code 43). Everything below M0 is planned work.
   shim; `SetRootPageTable` writes both through PRAMIN, binds CCSR (`ccsr_bind_mmio`) under the
   slot's channel id and logs `PreGspChan`; `DestroyContext` unbinds CCSR, returns both pages to
   the persistent owner and frees the slot for reuse.
-- Pascal RAMFC/GPFIFO/USERD setup landed host-tested: each slot now owns shim, instance,
-  512-entry GPFIFO ring and USERD pages; `fifo::pascal_channel` encodes the Pascal RAMFC words
-  (USERD/GPFIFO pointers, channel id, privileged bit, timeslices); `SetRootPageTable` writes
-  RAMFC/PDB and zeroes GPFIFO/USERD through PRAMIN, binds CCSR, enables the channel and polls
-  the enabled bit; `DestroyContext` disables/unbinds and returns all four pages to the owner.
-  Remaining blockers for a real published Pascal adapter: mapping the driver GPFIFO/USERD pages
-  into each context's GPU VA space and real submission/doorbell path, per-PDB targeted TLB
-  invalidation, 2 MiB pages, excluding WPR/display ranges from the Windows segment,
-  engine/FIFO/GR discovery and hardware interrupts, a Pascal BAR1 host-aperture table owner
-  (currently `None`), non-zero GPU UUID, and live validation under the hardware test plan.
-  `Trial\PreGspPublish` must not be enabled on the dock yet.
+- Pascal RAMFC/GPFIFO/USERD setup landed host-tested: each slot has shim, instance, 512-entry
+  GPFIFO ring and a 512-byte slice of the shared USERD pool; `fifo::pascal_channel` encodes the
+  Pascal RAMFC words, `NVC06F_GP_ENTRY` work entries and ring producer/`GP_PUT` offsets;
+  `SetRootPageTable` writes RAMFC/PDB and zeroes GPFIFO/USERD through PRAMIN, binds CCSR,
+  enables the channel and polls the enabled bit; `DestroyContext` disables/unbinds and returns
+  the slot pages to the owner.
+- Pascal channel GPU VA mapping, BAR1 USERD binding and doorbell path landed host-tested:
+  each WDDM root gets a shared 3-page Pascal PDE1/PDE0/PTE table set installed at root PDE2
+  index 3 (preserved against WDDM level-3 updates); the channel GPFIFO ring and USERD page are
+  mapped at `0xFF_E000_0000 + 0x2000*channel` (within the 40-bit RAMFC/GP-entry address limit)
+  and RAMFC `0x48`/`0x4c` holds that GPU VA. `PreGspPublish` binds the Pascal BAR1 USERD region
+  (`0x1704`, 5-page VRAM table + instance, HUB_ONLY PDB invalidate, `0x2254` = 2 MiB, BAR1
+  window mapped) and `submit_gpfifo` writes a GPFIFO entry through PRAMIN, flushes posted
+  writes and rings the doorbell by writing `GP_PUT` through the BAR1 USERD window (not yet
+  called by `DxgkDdiSubmitCommand`).
+  Remaining blockers for a real published Pascal adapter: pre-GSP WDDM submission
+  fences/runlist wiring, per-PDB targeted TLB invalidation, 2 MiB pages, excluding WPR/display
+  ranges from the Windows segment, engine/FIFO/GR discovery and hardware interrupts, a Pascal
+  BAR1 host-aperture table owner for the WDDM local segment (currently `None`), non-zero GPU
+  UUID, and live validation under the hardware test plan. `Trial\PreGspPublish` must not be
+  enabled on the dock yet.
 
 ### M4 — Compute/graphics engine + user-mode interface
 - FIFO channel/runlist, GR context, compute and 3D classes, engine discovery for WDDM.

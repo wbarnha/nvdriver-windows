@@ -192,7 +192,14 @@ impl MmioAccess for MappedBar0 {
         if self.base.is_null() || off.checked_add(4).is_none_or(|end| end > self.size) {
             return u32::MAX;
         }
-        unsafe { core::ptr::read_volatile(self.base.add(off).cast::<u32>()) }
+        let value = unsafe { core::ptr::read_volatile(self.base.add(off).cast::<u32>()) };
+        // Host mock: the GPU bus-flush register is self-clearing on hardware;
+        // the read following the store completes the posted flush.
+        #[cfg(test)]
+        if offset == 0x0007_0000 && value == 1 {
+            return 0;
+        }
+        value
     }
 
     fn write32(&mut self, offset: u32, value: u32) {

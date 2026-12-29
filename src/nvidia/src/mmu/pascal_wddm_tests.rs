@@ -339,3 +339,77 @@ fn channel_instance_words_point_pdb_at_the_vram_root_shim_with_47_bit_limit() {
     assert_eq!(channel_instance(0xE000_1001), Err(Error::Bounds));
     assert_eq!(channel_instance(1u64 << 37), Err(Error::Bounds));
 }
+
+#[test]
+fn channel_va_window_stays_below_the_40_bit_gpfifo_segment() {
+    assert_eq!(CHANNEL_VA_BASE, 0x0000_00ff_e000_0000);
+    assert_eq!(CHANNEL_PD2_INDEX, 3);
+    assert_eq!(CHANNEL_PDE1_INDEX, 511);
+    assert_eq!(CHANNEL_PDE0_INDEX, 0);
+    assert_eq!(channel_gpfifo_va(0), Some(0x0000_00ff_e000_0000));
+    assert_eq!(channel_userd_va(0), Some(0x0000_00ff_e000_1000));
+    assert_eq!(channel_gpfifo_va(1), Some(0x0000_00ff_e000_2000));
+    assert_eq!(channel_userd_va(1), Some(0x0000_00ff_e000_3000));
+    assert_eq!(channel_gpfifo_va(7), Some(0x0000_00ff_e000_e000));
+    assert_eq!(channel_userd_va(7), Some(0x0000_00ff_e000_f000));
+    assert!(channel_gpfifo_va(7).unwrap() < 1u64 << 40);
+    assert!(channel_gpfifo_va(8).is_none() && channel_userd_va(8).is_none());
+    assert_eq!(channel_pte_offset(0), Some(0));
+    assert_eq!(channel_pte_offset(7), Some(112));
+    assert!(channel_pte_offset(8).is_none());
+    // Every slot resolves through PDE2 index 3, PDE1 index 511, PDE0 index 0.
+    for channel in 0..8u16 {
+        let va = channel_gpfifo_va(channel).unwrap();
+        assert_eq!((va >> 47) & 3, 0);
+        assert_eq!((va >> 38) & 0x1ff, CHANNEL_PD2_INDEX as u64);
+        assert_eq!((va >> 29) & 0x1ff, CHANNEL_PDE1_INDEX as u64);
+        assert_eq!((va >> 21) & 0xff, CHANNEL_PDE0_INDEX as u64);
+        assert_eq!((va >> 12) & 0x1ff, u64::from(channel) * 2);
+        assert_eq!(
+            (channel_userd_va(channel).unwrap() >> 12) & 0x1ff,
+            u64::from(channel) * 2 + 1
+        );
+    }
+}
+
+#[test]
+fn channel_root_tables_and_slot_ptes_use_pascal_v2_encodings() {
+    // WDDM root / PDE2 entry points to the PDE1 table in VRAM.
+    assert_eq!(channel_root_entry(0xE000_5000), Ok(0x0e00_0502));
+    assert_eq!(channel_root_entry(0), Err(Error::Bounds));
+    assert_eq!(channel_root_entry(0xE000_5001), Err(Error::Bounds));
+
+    let words = channel_root_tables(0xE000_5000).unwrap();
+    // PDE1[511] -> PDE0 page 0xE000_6000 (video single PDE).
+    assert_eq!(words.pde1_entry, 0x0e00_0602);
+    // PDE0[0].word1 (small table) -> PTE page 0xE000_7000.
+    assert_eq!(words.pde0_small, 0x0e00_0702);
+    assert_eq!(CHANNEL_PDE1_ENTRY_OFFSET, 0xff8);
+    assert_eq!(CHANNEL_PDE0_SMALL_ENTRY_OFFSET, 0x1008);
+    assert_eq!(CHANNEL_TABLE_BYTES, 0x3000);
+    assert_eq!(channel_root_tables(0xE000_5001), Err(Error::Bounds));
+    assert_eq!(
+        channel_root_tables((1u64 << 37) - 0x1000),
+        Err(Error::Bounds)
+    );
+
+    let ptes = channel_slot_ptes(0xE000_5000, 1, 0xE000_8000, 0xE000_9000).unwrap();
+    // PTE page at 0xE000_7000, slot 1 at entries 2/3: 0xE000_7010/0xE000_7018.
+    assert_eq!(ptes.gpfifo_address, 0xE000_7010);
+    assert_eq!(ptes.userd_address, 0xE000_7018);
+    // Local video RW cached PTE: valid | atomic-disable | (page >> 12) << 8.
+    assert_eq!(ptes.gpfifo_word, 0x0e00_0881);
+    assert_eq!(ptes.userd_word, 0x0e00_0981);
+    assert_eq!(
+        channel_slot_ptes(0xE000_5000, 8, 0xE000_8000, 0xE000_9000),
+        Err(Error::Bounds)
+    );
+    assert_eq!(
+        channel_slot_ptes(0xE000_5000, 0, 0xE000_8001, 0xE000_9000),
+        Err(Error::Bounds)
+    );
+    assert_eq!(
+        channel_slot_ptes(0xE000_5000, 0, 1u64 << 37, 0xE000_9000),
+        Err(Error::Bounds)
+    );
+}

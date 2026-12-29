@@ -61,12 +61,14 @@ impl Tables for CpuTable<'_> {
     }
 
     fn store(&mut self, word: usize, value: u64) {
-        // Keep the private mapping and its lock scope while this adapter
-        // still uses a single hardware page as its level-three root.
-        if self.private_root
-            && self.input.0.page_table_level == 3
+        // Keep the driver's private PDE2 entry while this adapter still uses
+        // a single hardware page as its level-three root. The GSP path
+        // preserves its Blackwell private mapping; the pre-GSP path preserves
+        // the Pascal channel table set (CHANNEL_PD2_INDEX, also index 3).
+        let private_word = self.input.0.page_table_level == 3
             && word == crate::hw_exec::KMD_PD2_INDEX
-        {
+            && word == nv_win_core::mmu::pascal_wddm::CHANNEL_PD2_INDEX as usize;
+        if private_word && self.private_root {
             // SAFETY: this CPU table must be resident throughout the DDI.
             let root = unsafe { MmGetPhysicalAddress(self.dst.cast()) };
             let _guard = unsafe { self.ctx.state_lock.lock_raise_to_dpc() };
@@ -75,6 +77,11 @@ impl Tables for CpuTable<'_> {
                 .wddm_state
                 .private_root_entry(root)
                 .unwrap_or(value);
+            unsafe { self.dst.add(word).write_volatile(bound) };
+        } else if private_word && self.ctx.pre_gsp.published {
+            // SAFETY: this CPU table must be resident throughout the DDI.
+            let root = unsafe { MmGetPhysicalAddress(self.dst.cast()) };
+            let bound = self.ctx.pre_gsp.root_entry_for_pa(root).unwrap_or(value);
             unsafe { self.dst.add(word).write_volatile(bound) };
         } else {
             // SAFETY: the writer validates word capacity against the published
