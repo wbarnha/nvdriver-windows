@@ -95,6 +95,12 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
   Asserts primary/shadow contain the composed `0xc6000` bytes, HS image and six page
   tables land at mapping addresses, descriptor `0x20 == 1`, and region release restores the
   heap. No real registers are touched.
+- Stage C HS runner behind fakes (`gpu::gp106_sec2_run::tests::staged_gp10x_container_runs_mapped_sec2_hs_runner_with_mock_bus`):
+  real container ACR image (17,152 B) + patched WPR + descriptor + SEC2 loader (512 B,
+  entry `0xfd`) driven through `gp106_sec2_run::run` with the mock Bus: success retires
+  instance/space/pinned/mapped and restores IRQ mask `0x200`, writes boot0 `0x137000a1` to
+  `BASE+0x84`; re-submission is `Error::State` with no IO; `map_image` failure keeps
+  ownership and `finish()` retires it. Test passed with `NV_WIN_PASCAL_FIRMWARE`.
 - Gap: DPU is not in `wpr_blob` (Linux GP107 loads it as a PMU ACR auxiliary client via
   `gp107_wpr::compose_pmu_clients`; needs its own REA-informed port); kernel DMA/IOMMU +
   BAR2/PRAMIN services and WPR bounds reads remain too.
@@ -124,6 +130,12 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
   888 B, 0 SIMD); `gpu::pre_gsp::start` 10 tests (incl. `PreGspCfg` reads,
   `InputsUnreadable` code 7, optional `0x21644`); `gpu::pre_gsp::pascal_images` 4 tests
   incl. real-container Stage C PRAMIN upload with mock memory.
+- Validation after Stage C HS runner test (`[V]`, `target\validate-after-stagec-hs.log`):
+  `tools\validate_all.ps1` with LLVM on `PATH` **ALL 6/6 GATES PASSED** (fmt, clippy
+  `-D warnings`, workspace + miniport 443 tests + Python gate tests, release `.sys`
+  645,120 bytes, PE gate `passed: true`, largest stack 888 B, 0 SIMD);
+  `gp106_sec2_run::tests::staged_gp10x_container_runs_mapped_sec2_hs_runner_with_mock_bus`
+  passed with `NV_WIN_PASCAL_FIRMWARE=target\pascal-fw\pascal_gp10x.bin`.
 
 ## Work plan
 

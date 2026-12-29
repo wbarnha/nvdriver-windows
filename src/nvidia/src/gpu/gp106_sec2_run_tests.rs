@@ -677,3 +677,149 @@ fn early_service_error_with_restored_irq_completes_recovery_in_finish() {
     assert_eq!(state.completion, Some(NvStatus::OK));
     assert_eq!(state.finish(&mut bus), Ok(NvStatus::OK));
 }
+
+/// Drives the real 43-role staged container's ACR HS image, loader and DMA
+/// descriptor through the mapped SEC2 runner with the mock Bus: the success
+/// case retires every resource and restores the IRQ mask; a map failure keeps
+/// the space owned for finish() recovery. Skipped unless
+/// `NV_WIN_PASCAL_FIRMWARE` names the staged container.
+#[test]
+fn staged_gp10x_container_runs_mapped_sec2_hs_runner_with_mock_bus() {
+    use crate::gpu::firmware_pack::Pack;
+    use crate::gpu::firmware_unpack::Workspace;
+    use crate::gpu::gp106_acr::{self, WprRegion};
+    use std::boxed::Box;
+
+    struct Fuse;
+    impl RegisterIo for Fuse {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            assert_eq!(offset, 0x10_ac08);
+            Ok(0)
+        }
+        fn write32(&mut self, _: u32, _: u32) -> Result<(), NvStatus> {
+            panic!("image preparation must not write registers");
+        }
+    }
+
+    let Some(path) = std::env::var_os("NV_WIN_PASCAL_FIRMWARE") else {
+        std::eprintln!("NV_WIN_PASCAL_FIRMWARE unset; skipping");
+        return;
+    };
+    let bytes = fs::read(path).unwrap();
+    let pack = Pack::parse(&bytes).unwrap();
+    let mut workspace = Box::new(Workspace::new());
+    let acr_size = gp106_acr::scratch_bytes(&pack).unwrap();
+    let loader_size = gp106_acr::loader_scratch_bytes(&pack).unwrap();
+    let mut acr_buf = std::vec![0u8; acr_size];
+    let mut loader_buf = std::vec![0u8; loader_size];
+    let mut fuse = Fuse;
+    let (layout, acr_len) = {
+        let image = gp106_acr::prepare(&mut fuse, &pack, &mut workspace, &mut acr_buf)
+            .unwrap()
+            .unwrap();
+        gp106_acr::patch_wpr(
+            image.bytes,
+            image.layout,
+            WprRegion {
+                primary: 0x0001_defe_0000,
+                shadow: 0x0001_defe_0000 - 0xe0000,
+                bytes: 0xe0000,
+                attributes: [12, 12],
+            },
+        )
+        .unwrap();
+        (image.layout, image.bytes.len())
+    };
+    let (entry, code_len) = {
+        let loader = gp106_acr::prepare_loader(&pack, &mut workspace, &mut loader_buf, 4096)
+            .unwrap()
+            .unwrap();
+        (loader.entry, loader.code.len())
+    };
+    assert_eq!(acr_len, 17152);
+    assert_eq!(code_len, 512);
+    let mapping = Mapping::new(
+        [0x3fded000, 0x1000, 0x2000, 0x3000, 0x4000, 0x5000],
+        0x8_0000,
+        acr_len as u32,
+    )
+    .unwrap();
+    let descriptor = mapping.dma_descriptor(layout).unwrap();
+    assert_eq!(crate::le::idx::u32(&descriptor, 0x20), 1);
+    let loader = boot::Loader::new(&loader_buf[..code_len], entry, 4096).unwrap();
+    let real_inputs = control::ResetInputs {
+        enable_mask: 1 << 14,
+        boot0: 0x1370_00a1,
+        interrupt_managed: true,
+    };
+
+    let mut bus = Bus::new(CASES[0]);
+    let mut state = State::new();
+    let mut fields = control::ResetFields::default();
+    assert_eq!(
+        run(
+            &mut bus,
+            &mut state,
+            &mut fields,
+            real_inputs,
+            &mapping,
+            &descriptor,
+            &loader
+        ),
+        Ok(NvStatus::OK)
+    );
+    assert!(!state.resources.running && !state.resources.instance);
+    assert!(state.irq_restored);
+    assert_eq!(bus.registers[&(boot::BASE + 4)], 0x200);
+    assert_eq!(bus.registers[&(boot::BASE + 0x84)], 0x1370_00a1);
+    for event in ["create", "map", "unmap", "unpin", "destroy", "release"] {
+        assert!(bus.events.iter().any(|e| e.0 == event), "missing {event}");
+    }
+    // A second submission on the spent state is refused without any IO.
+    let count = bus.events.len();
+    assert_eq!(
+        run(
+            &mut bus,
+            &mut state,
+            &mut fields,
+            real_inputs,
+            &mapping,
+            &descriptor,
+            &loader
+        ),
+        Err(Error::State)
+    );
+    assert_eq!(bus.events.len(), count);
+
+    // Transport failure at map_image keeps the space owned for finish() recovery.
+    let mut failed_bus = Bus::new(Case {
+        map: 0x1f,
+        ..CASES[0]
+    });
+    let mut failed_state = State::new();
+    assert_eq!(
+        run(
+            &mut failed_bus,
+            &mut failed_state,
+            &mut control::ResetFields::default(),
+            real_inputs,
+            &mapping,
+            &descriptor,
+            &loader
+        ),
+        Err(Error::Executed(NvStatus(0x1f)))
+    );
+    assert!(
+        failed_state.resources.instance
+            && failed_state.resources.space
+            && failed_state.resources.pinned
+    );
+    assert!(!failed_state.resources.mapped);
+    assert_eq!(failed_state.finish(&mut failed_bus), Ok(NvStatus::OK));
+    assert!(
+        !failed_state.resources.instance
+            && !failed_state.resources.space
+            && !failed_state.resources.pinned
+    );
+    assert!(failed_bus.events.iter().any(|e| e.0 == "destroy"));
+}

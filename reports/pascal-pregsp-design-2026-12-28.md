@@ -155,9 +155,15 @@ grants), `gp106_acr::prepare` + `patch_wpr` (ACR HS image, two fuse reads) and
 mock framebuffer/register service (`tests/gp106-runtime/pramin.rs`). It asserts the
 primary/shadow regions hold the composed 0xc6000 bytes, the HS image and all six page
 tables land at their mapping addresses, the descriptor has the `0x20 == 1` runner
-precondition, and region release returns the heap. The real kernel still needs the
-BAR0/PRAMIN register adapter, real non-paged/DMA allocations and the `gp106_sec2_run`
-service implementations before this path may write hardware.
+precondition, and region release returns the heap. The same real values then run through
+`gp106_sec2_run::run` with the mock Bus
+(`gp106_sec2_run_tests::staged_gp10x_container_runs_mapped_sec2_hs_runner_with_mock_bus`):
+the success case creates/maps/binds/loads/starts/halts and retires every resource, restores
+the saved IRQ mask (`BASE+4 = 0x200`), writes `boot0` to `BASE+0x84`; a second submission on
+the spent state is refused without IO; a `map_image` failure keeps instance/space/pinned
+ownership and `State::finish` retires it. The real kernel still needs the BAR0/PRAMIN
+register adapter, real non-paged/DMA allocations and the `gp106_sec2_run` service
+implementations before this path may write hardware.
 
 ### Stage C - SEC2/ACR (signed HS ucode)
 1. Compose the WPR shadow image in host memory from the role records (existing offline
