@@ -302,11 +302,40 @@ in pool memory via `stage_c_prepare_into`). Host tests in `tests/miniport/sec2.r
 full `gp106_sec2_run::run` success flow on a simulated register bus (reset, bind, PDB
 publish, loader, start, halt, IRQ restore, retirement), the unuploaded-mapping refusal with
 `State::finish` recovery, direct service/retire contract and failing-register error mapping.
-**Live caveat:** Stage C's framebuffer regions are still `DmaAllocation` host-memory
-stand-ins (real VRAM/FB allocation ownership is not implemented), and the GP107 PTOP/SEC2
-input read and PMU start sequence are not hardware-verified; thus `PreGspStageCRun` /
-`PreGspStageDRun` are diagnostic Trial gates only and must not be enabled on this laptop
-before the VRAM allocator and hardware test-plan approval.
+**Real VRAM/FB ownership landed (`kernel-wddm/src/fb.rs`, `pregsp.rs`, `[V]` 2026-12-29):**
+`FbOwner::discover` runs the core `vram::Probe::discover` sequence through the `RegisterIo`
+BAR0 backend (reversible writes of the VPR/WPR selector registers `0x100cd0`/`0x100cd4`,
+restored before return; a failed probe attempts recovery and reports `Probe` vs
+`Recovery` distinctly) and builds `mmu::gp106_bootstrap::Heap<8>` over usable VRAM minus
+the VGA range (`0x40000`) and both discovered WPR-protected ranges. `FbAllocation` tokens
+expose only the VRAM `address`/`bytes` and must be released through the same owner;
+`FbOwner::release` is idempotent and leaves a failed release retained. Stage C now allocates
+real VRAM leases for WPR primary/shadow (`0xe0000`/`0x20000` for the GP10x five-client
+image), the six SEC2 page-table pages (`0x6000`) and the page-aligned HS image
+(`0x5000`), composes the image into a CPU staging buffer with `region_base =
+primary.address()`, patches the ACR image with the VRAM WPR addresses, builds the
+`Mapping`/descriptor from the VRAM page addresses, and uploads the CPU copies to those VRAM
+addresses through PRAMIN (`gp106_upload::upload`). On failure every lease acquired so far
+is released; `StageCPrepared::release_vram(&mut FbOwner)` releases the four leases on
+completion (host tests verify free-range equality before/after and every span avoiding the
+VGA/WPR ranges, alignment and non-overlap). Stage D `stage_d_prepare` allocates the PMU
+instance/surface (`0x20f000`) as a real VRAM lease and keeps only the seven-page instance
+image in a CPU table buffer (built by `pmu_instance::build_gp107`); the `PmuIo`/PRAMIN
+transfer path writes the tables and surface address into that VRAM range, and
+`pmu_start_with` zeroes the `0x20f000` VRAM range through PRAMIN before PMU start.
+`stage_d_pmu_acr_prepare` likewise allocates the two `0x100000`/`0x40000`-aligned GP107
+PMU ACR shadow leases in VRAM with a CPU image staging buffer. `ERR_FB = 14` reports owner
+failures (`PreGspStageC`/`PreGspPmu` failure records). Host tests `tests/miniport/fb.rs`
+cover discovery selector restore, heap exclusion of VGA/WPR ranges, aligned allocations
+for all five use cases, release/double-release/exhaustion and probe/recovery failures;
+`tests/miniport/pregsp.rs` covers Stage C/D/ACR placement, release and low-VRAM failure.
+**Live caveat:** the VRAM heap reserves only VGA `0x40000` and discovered WPR protected
+ranges — it does not yet reserve display/console/BAR pages beyond that, so the live path
+still assumes exclusive framebuffer ownership with the stock driver unbound; the GP107
+PTOP/SEC2 input read and PMU start sequence are not hardware-verified; and Stage C/D
+gates now perform reversible selector-register writes. `PreGspStageCRun` /
+`PreGspStageDRun` remain diagnostic Trial gates only and must not be enabled on this laptop
+before hardware test-plan approval.
 
 **Kernel PMU transport adapter (`kernel-wddm/src/pmu.rs`, `[V]`):** `PmuIo<'a, 't, R:
 RegisterIo>` owns a `pramin::Window` and references the seven-page instance image; it

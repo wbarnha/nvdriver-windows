@@ -20,6 +20,71 @@ fn test_bar() -> PciResourceBar {
     }
 }
 
+const MOCK_WPR_RANGES: [(u64, u64); 2] = [(0x0010_0000, 0x0014_0000), (0x0030_0000, 0x0034_0000)];
+
+struct MockVramIo {
+    wpr: u32,
+    vpr: u32,
+    vram_word: u32,
+}
+
+impl RegisterIo for MockVramIo {
+    fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        Ok(match offset {
+            0x100ce0 => self.vram_word,
+            0x12006c => 2,
+            0x100cd0 => self.vpr,
+            0x100cd4 => {
+                self.wpr
+                    | match self.wpr {
+                        2 => 0x1000,
+                        3 => 0x1200,
+                        4 => 0x3000,
+                        5 => 0x3200,
+                        _ => 0,
+                    }
+            }
+            other => panic!("unexpected VRAM discovery read {other:#x}"),
+        })
+    }
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+        match offset {
+            0x100cd0 => self.vpr = value,
+            0x100cd4 => self.wpr = value,
+            other => panic!("unexpected VRAM discovery write {other:#x}"),
+        }
+        Ok(())
+    }
+}
+
+fn mock_fb_token() -> FbOwner {
+    let mut io = MockVramIo {
+        wpr: 5,
+        vpr: 7,
+        vram_word: 0x2b, // 4 GiB usable VRAM
+    };
+    let owner = FbOwner::discover(&mut io).expect("mock 4 GiB VRAM discovery");
+    assert_eq!((io.wpr, io.vpr), (5, 7));
+    owner
+}
+
+fn mock_fb() -> FbOwner {
+    mock_fb_token()
+}
+
+fn mock_fb_with_vram(vram_word: u32) -> FbOwner {
+    let mut io = MockVramIo {
+        wpr: 5,
+        vpr: 7,
+        vram_word,
+    };
+    FbOwner::discover(&mut io).expect("mock VRAM discovery")
+}
+
+fn overlaps(a: (u64, u64), b: (u64, u64)) -> bool {
+    a.0 < b.1 && b.0 < a.1
+}
+
 #[test]
 fn bar0_register_io_roundtrips_and_rejects_out_of_range() {
     let mut mapped = unsafe { MappedBar0::map(test_bar()) }.expect("mock MmMapIoSpace allocates");
@@ -108,48 +173,101 @@ fn stage_c_prepare_composes_with_kernel_adapters_and_host_mocks() {
         }
     );
 
-    let prepared = stage_c_prepare(&mut mapped, &pack, 0x137, &config)
+    let mut fb = mock_fb();
+    let vr_before = std::vec::Vec::from(fb.free_ranges());
+    let mut prepared = stage_c_prepare(&mut mapped, &pack, 0x137, &config, &mut fb)
         .expect("Stage C preparation must pass on the real container");
     assert_eq!(prepared.wpr_region.bytes, 0xe0000);
     assert_eq!(prepared.wpr_region.attributes, [12, 12]);
     assert_eq!(prepared.wpr_region.primary % 0x20000, 0);
     assert_eq!(prepared.wpr_region.shadow % 0x20000, 0);
     assert_ne!(prepared.wpr_region.primary, prepared.wpr_region.shadow);
+    assert_eq!(
+        prepared.wpr_region.primary,
+        prepared.wpr_primary_lease.address()
+    );
+    assert_eq!(
+        prepared.wpr_region.shadow,
+        prepared.wpr_shadow_lease.address()
+    );
     assert_eq!(prepared.wpr_total_bytes, 0xc6000);
     assert_eq!(prepared.wpr_clients, 5);
     assert_eq!(prepared.acr_image_bytes, 17152);
     assert_eq!(prepared.loader_bytes, 512);
     assert_eq!(prepared.loader_entry, 0xfd);
     assert_eq!(prepared.mapping.image_bytes(), 17152);
-    assert_eq!(prepared.mapping.image(), prepared.hs_image.phys_addr());
+    assert_eq!(prepared.mapping.image(), prepared.hs_image_lease.address());
     assert_eq!(prepared.descriptor[0x20..0x24], 1u32.to_le_bytes());
     for index in 0..PAGES {
         assert_eq!(
             prepared.mapping.address(index),
-            prepared.pages.phys_addr() + (index as u64) * 4096
+            prepared.pages_lease.address() + (index as u64) * 4096
         );
     }
-    // WPR primary/shadow, page table, HS image and CPU images do not overlap.
+    // WPR primary/shadow, page table and HS image VRAM spans do not overlap
+    // each other, the VGA range or the discovered WPR-protected ranges.
     let spans = [
         (prepared.wpr_region.primary, 0xe0000u64),
         (prepared.wpr_region.shadow, 0xe0000u64),
-        (prepared.pages.phys_addr(), STORAGE_BYTES as u64),
-        (prepared.hs_image.phys_addr(), 0x5000),
+        (prepared.pages_lease.address(), STORAGE_BYTES as u64),
+        (prepared.hs_image_lease.address(), 0x5000),
     ];
-    for i in 0..spans.len() {
-        for j in (i + 1)..spans.len() {
-            let (a, alen) = spans[i];
-            let (b, blen) = spans[j];
+    for (i, &(a, alen)) in spans.iter().enumerate() {
+        assert!(a >= 0x40000 && a + alen <= 4 << 30);
+        for &protected in &MOCK_WPR_RANGES {
+            assert!(!overlaps((a, a + alen), protected), "{a:#x} overlaps WPR");
+        }
+        for &(b, blen) in &spans[i + 1..] {
             assert!(
                 a + alen <= b || b + blen <= a,
                 "{a:#x}+{alen:#x} overlaps {b:#x}+{blen:#x}"
             );
         }
     }
+    assert_eq!(prepared.wpr_image.as_slice().len(), 0xe0000);
+    assert_eq!(prepared.pages.as_slice().len(), STORAGE_BYTES);
+    assert_eq!(prepared.hs_image.as_slice().len(), 0x5000);
+    prepared.release_vram(&mut fb);
+    assert_eq!(fb.free_ranges(), &vr_before[..]);
+    assert!(!prepared.wpr_primary_lease.is_held());
+    assert!(!prepared.wpr_shadow_lease.is_held());
+    assert!(!prepared.pages_lease.is_held());
+    assert!(!prepared.hs_image_lease.is_held());
 
     drop(prepared);
     unsafe { mapped.unmap() };
     host::use_distinct_phys(false);
+    assert_eq!(host::pool_balance(), before);
+}
+
+/// A VRAM owner too small for the WPR request fails with ERR_FB without
+/// changing the owner's free ranges or leaking CPU allocations.
+#[test]
+fn stage_c_prepare_reports_vram_owner_failure_without_leaking() {
+    let Some(path) = std::env::var_os("NV_WIN_PASCAL_FIRMWARE") else {
+        std::eprintln!("NV_WIN_PASCAL_FIRMWARE unset; skipping");
+        return;
+    };
+    let bytes = std::fs::read(path).unwrap();
+    let pack = Pack::parse(&bytes).unwrap();
+    let before = host::pool_balance();
+    let mut mapped = unsafe { MappedBar0::map(test_bar()) }.expect("mock MmMapIoSpace allocates");
+    mapped.write32(REG_FUSE_10AC08, 0).unwrap();
+    mapped.write32(REG_PMU_HWCFG_10A108, 0x400e_0100).unwrap();
+    mapped.write32(REG_SEC2_HWCFG_87108, 0x2042_0100).unwrap();
+    mapped.write32(REG_NVDEC_SELECT_21644, 1).unwrap();
+    let config = PreGspConfig::read(&mapped);
+    // 2 MiB usable: the free ranges are too small for a 0xe0000-aligned
+    // 0x20000 WPR allocation (the WPR-protected range splits them).
+    let mut fb = mock_fb_with_vram(0x20);
+    let vr_before = std::vec::Vec::from(fb.free_ranges());
+    let error = match stage_c_prepare(&mut mapped, &pack, 0x137, &config, &mut fb) {
+        Err(error) => error,
+        Ok(_) => panic!("2 MiB VRAM cannot hold the Stage C WPR"),
+    };
+    assert_eq!((error.code, error.detail), (14, 0x100));
+    assert_eq!(fb.free_ranges(), &vr_before[..]);
+    unsafe { mapped.unmap() };
     assert_eq!(host::pool_balance(), before);
 }
 
@@ -165,12 +283,13 @@ fn stage_d_prepare_places_pmu_layout_with_kernel_dma() {
     let pack = Pack::parse(&bytes).unwrap();
     let before = host::pool_balance();
     host::use_distinct_phys(true);
-    let prepared = stage_d_prepare(&pack, 0x137).expect("Stage D PMU preparation");
-    assert_eq!(prepared.buffer.as_slice().len(), 0x20_f000);
-    assert_eq!(
-        prepared.plan.framebuffer.instance,
-        prepared.buffer.phys_addr()
-    );
+    let mut fb = mock_fb();
+    let vr_before = std::vec::Vec::from(fb.free_ranges());
+    let mut prepared = stage_d_prepare(&pack, 0x137, &mut fb).expect("Stage D PMU preparation");
+    assert_eq!(prepared.tables.as_slice().len(), 0x7000);
+    assert_eq!(prepared.vram.bytes(), 0x20_f000);
+    assert_eq!(prepared.vram.address() % 4096, 0);
+    assert_eq!(prepared.plan.framebuffer.instance, prepared.vram.address());
     assert_eq!(
         prepared.plan.framebuffer.surface,
         prepared.plan.framebuffer.instance + 0x7000
@@ -201,11 +320,10 @@ fn stage_d_prepare_places_pmu_layout_with_kernel_dma() {
     assert_eq!(prepared.plan.loader.bootloader_size, 255);
     assert_eq!(prepared.plan.loader.app_size, 300032);
     assert_eq!(prepared.plan.signature_version, 2);
-    let bytes = prepared.buffer.as_slice();
+    let bytes = prepared.tables.as_slice();
     let mut tables = std::vec![0u8; gp104_pmu_init::INSTANCE_BYTES as usize];
     pmu_instance::build_gp107(&prepared.plan.framebuffer, &mut tables).unwrap();
-    assert_eq!(&bytes[..tables.len()], &tables[..]);
-    assert!(bytes[tables.len()..].iter().all(|&byte| byte == 0));
+    assert_eq!(bytes, &tables[..]);
     let root = prepared.plan.framebuffer.instance + 0x1000;
     assert_eq!(
         u64::from_le_bytes(bytes[0x200..0x208].try_into().unwrap()),
@@ -215,6 +333,9 @@ fn stage_d_prepare_places_pmu_layout_with_kernel_dma() {
         u64::from_le_bytes(bytes[0x208..0x210].try_into().unwrap()),
         nv_win_core::gpu::pmu_bar2::VA_LIMIT
     );
+    prepared.release_vram(&mut fb);
+    assert_eq!(fb.free_ranges(), &vr_before[..]);
+    assert!(!prepared.vram.is_held());
     drop(prepared);
     host::use_distinct_phys(false);
     assert_eq!(host::pool_balance(), before);
@@ -247,7 +368,9 @@ fn stage_d_pmu_acr_prepare_composes_six_client_shadow_in_dma() {
         .write32(pmu_acr::REG_DPU_HWCFG_627108, 0x400e_0100)
         .unwrap();
     let config = PreGspConfig::read(&mapped);
-    let prepared = stage_d_pmu_acr_prepare(&mut mapped, &pack, 0x137, &config)
+    let mut fb = mock_fb();
+    let vr_before = std::vec::Vec::from(fb.free_ranges());
+    let mut prepared = stage_d_pmu_acr_prepare(&mut mapped, &pack, 0x137, &config, &mut fb)
         .expect("GP107 six-client PMU ACR shadow preparation");
     assert_eq!(prepared.dpu_hwcfg, 0x400e_0100);
     assert_eq!(prepared.total_bytes, 0x10_0000);
@@ -256,12 +379,23 @@ fn stage_d_pmu_acr_prepare_composes_six_client_shadow_in_dma() {
     assert_eq!(prepared.request.allocation_bytes, 0x10_0000);
     assert_eq!(prepared.request.alignment, 0x4_0000);
     assert_eq!(prepared.request.attributes, [12, 12]);
-    assert_eq!(prepared.primary.phys_addr() % 0x4_0000, 0);
-    assert_eq!(prepared.shadow.phys_addr() % 0x4_0000, 0);
-    assert_ne!(prepared.primary.phys_addr(), prepared.shadow.phys_addr());
-    assert_eq!(prepared.primary.as_slice().len(), 0x10_0000);
-    assert!(prepared.shadow.as_slice().iter().all(|&byte| byte == 0));
-    let image = prepared.primary.as_slice();
+    assert_eq!(prepared.primary.address() % 0x4_0000, 0);
+    assert_eq!(prepared.shadow.address() % 0x4_0000, 0);
+    assert_ne!(prepared.primary.address(), prepared.shadow.address());
+    assert!(prepared.primary.address() >= 0x40000);
+    assert!(prepared.primary.address() + 0x10_0000 <= 4 << 30);
+    assert!(!overlaps(
+        (
+            prepared.primary.address(),
+            prepared.primary.address() + 0x10_0000
+        ),
+        (
+            prepared.shadow.address(),
+            prepared.shadow.address() + 0x10_0000
+        )
+    ));
+    assert_eq!(prepared.image.as_slice().len(), 0x10_0000);
+    let image = prepared.image.as_slice();
     let word = |offset: usize| u32::from_le_bytes(image[offset..offset + 4].try_into().unwrap());
     for (index, expected) in [
         nv_win_core::gpu::wpr_blob::FALCON_NVDEC,
@@ -277,22 +411,27 @@ fn stage_d_pmu_acr_prepare_composes_six_client_shadow_in_dma() {
         assert_eq!(word(index * 24), expected, "client {index}");
     }
     assert_eq!(word(6 * 24), u32::MAX);
+    prepared.release_vram(&mut fb);
+    assert_eq!(fb.free_ranges(), &vr_before[..]);
+    assert!(!prepared.primary.is_held());
+    assert!(!prepared.shadow.is_held());
     drop(prepared);
 
     // Unreadable DPU word and non-GP107 die id fail closed.
     mapped
         .write32(pmu_acr::REG_DPU_HWCFG_627108, u32::MAX)
         .unwrap();
-    let err = match stage_d_pmu_acr_prepare(&mut mapped, &pack, 0x137, &config) {
+    let err = match stage_d_pmu_acr_prepare(&mut mapped, &pack, 0x137, &config, &mut fb) {
         Err(error) => error,
         Ok(_) => panic!("unreadable DPU word must fail"),
     };
     assert_eq!((err.code, err.detail), (2, pmu_acr::REG_DPU_HWCFG_627108));
-    let err = match stage_d_pmu_acr_prepare(&mut mapped, &pack, 0x136, &config) {
+    let err = match stage_d_pmu_acr_prepare(&mut mapped, &pack, 0x136, &config, &mut fb) {
         Err(error) => error,
         Ok(_) => panic!("non-GP107 die id must fail"),
     };
     assert_eq!((err.code, err.detail), (2, 0x136));
+    assert_eq!(fb.free_ranges(), &vr_before[..]);
     unsafe { mapped.unmap() };
     host::use_distinct_phys(false);
     assert_eq!(host::pool_balance(), before);
@@ -423,10 +562,15 @@ fn stage_c_upload_runs_through_pramin_window_on_host_mock() {
     mapped.write32(REG_SEC2_HWCFG_87108, 0x2042_0100).unwrap();
     mapped.write32(REG_NVDEC_SELECT_21644, 1).unwrap();
     let config = PreGspConfig::read(&mapped);
-    let mut prepared = stage_c_prepare(&mut mapped, &pack, 0x137, &config)
+    let mut fb = mock_fb();
+    let vr_before = std::vec::Vec::from(fb.free_ranges());
+    let mut prepared = stage_c_prepare(&mut mapped, &pack, 0x137, &config, &mut fb)
         .expect("Stage C preparation must pass on the real container");
     stage_c_upload(&mut prepared, &mut mapped).expect("PRAMIN upload must succeed");
     assert_eq!(prepared.wpr_total_bytes, 0xc6000);
+    assert_eq!(prepared.wpr_region.primary % 0x20000, 0);
+    prepared.release_vram(&mut fb);
+    assert_eq!(fb.free_ranges(), &vr_before[..]);
     drop(prepared);
     unsafe { mapped.unmap() };
     host::use_distinct_phys(false);

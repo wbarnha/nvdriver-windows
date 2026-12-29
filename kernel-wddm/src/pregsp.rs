@@ -20,6 +20,7 @@
 //! read-only diagnostic hooks that log `PreGspPmu` and `PreGspMem`.
 
 use crate::dma::{DmaAllocation, DEFAULT_DMA_MAX_PHYS};
+use crate::fb::{FbAllocation, FbError, FbOwner};
 use crate::klog;
 use crate::pci::MappedBar0;
 use core::mem::size_of;
@@ -47,9 +48,12 @@ use nv_win_core::gpu::registers::RegisterIo;
 use nv_win_core::gpu::wpr_blob::{self, Composed, Firmware as WprFirmware, Inputs as WprInputs};
 use nv_win_core::gpu::ProbedIdentity;
 use nv_win_core::mmu::gp106_sec2::{Mapping, STORAGE_BYTES};
+use nv_win_core::mmu::placement;
 use nv_win_core::mmu::pramin::Window;
+use nv_win_core::mmu::vram;
 
 /// Highest framebuffer physical address accepted by the GP107 WPR/SEC2 path (`1 << 37`).
+#[allow(dead_code)]
 pub(crate) const FB_MAX_PHYS: u64 = 0x1f_ffff_ffff;
 /// CPU staging bound used to learn the WPR allocation request from the container.
 const WPR_COMPOSE_BOUND: usize = 0x10_0000;
@@ -82,6 +86,25 @@ const ERR_PMU: u32 = 10;
 const ERR_WDDM: u32 = 11;
 const ERR_SEC2: u32 = 12;
 const ERR_PMU_START: u32 = 13;
+const ERR_FB: u32 = 14;
+
+fn fb_error(error: FbError) -> StageCError {
+    let detail = match error {
+        FbError::Probe(vram::Error::Register(status)) => 0x1_0000 | status.0,
+        FbError::Probe(vram::Error::VprScrubRequired) => 1,
+        FbError::Probe(vram::Error::Geometry) => 2,
+        FbError::Probe(vram::Error::Busy) => 3,
+        FbError::Probe(vram::Error::Capacity) => 4,
+        FbError::Probe(vram::Error::Invalid) => 5,
+        FbError::Probe(vram::Error::Foreign) => 6,
+        FbError::Recovery(_) => 7,
+        FbError::Heap(placement::Error::NoSpace) => 0x100,
+        FbError::Heap(placement::Error::Capacity) => 0x101,
+        FbError::Heap(placement::Error::Foreign) => 0x102,
+        FbError::Heap(_) => 0x103,
+    };
+    StageCError::new(ERR_FB, detail)
+}
 
 fn pmu_error(error: pmu_plan::Error) -> StageCError {
     match error {
@@ -187,7 +210,9 @@ impl AlignedDma {
         })
     }
 
-    /// GPU-visible physical address of the aligned sub-range.
+    /// GPU-visible physical address of the aligned sub-range (CPU staging
+    /// buffers no longer use this; host tests check the alignment helper).
+    #[allow(dead_code)]
     pub(crate) const fn phys_addr(&self) -> u64 {
         self.allocation.phys_addr() + self.offset as u64
     }
@@ -205,10 +230,10 @@ impl AlignedDma {
     }
 }
 
-/// Host-composed Stage C images and their DMA backing. No register write or
-/// upload has happened; dropping this value frees every allocation. Some fields
-/// are consumed by the next upload step and by host tests, hence the dead-code
-/// allowance for the read-only prepare hook.
+/// Host-composed Stage C images with VRAM leases for every GPU-visible
+/// structure and DMA buffers for CPU staging only. Dropping this value frees
+/// the CPU DMA buffers but not the VRAM leases: call [`Self::release_vram`]
+/// with the owning [`FbOwner`] before dropping it.
 #[allow(dead_code)]
 pub(crate) struct StageCPrepared {
     pub wpr_region: WprRegion,
@@ -221,32 +246,55 @@ pub(crate) struct StageCPrepared {
     pub loader_max_words: u32,
     pub mapping: Mapping,
     pub descriptor: [u8; 0x54],
-    pub wpr_primary: AlignedDma,
-    pub wpr_shadow: AlignedDma,
+    /// CPU copy of the composed WPR primary image (allocation bytes).
+    pub wpr_image: AlignedDma,
+    pub wpr_primary_lease: FbAllocation,
+    pub wpr_shadow_lease: FbAllocation,
+    pub pages_lease: FbAllocation,
+    pub hs_image_lease: FbAllocation,
     pub acr: AlignedDma,
     pub loader: AlignedDma,
+    /// CPU copy of the six page-table pages uploaded to `pages_lease`.
     pub pages: AlignedDma,
+    /// CPU copy of the HS image uploaded to `hs_image_lease`.
     pub hs_image: AlignedDma,
 }
 
-/// Host-prepared Stage D PMU layout, input tables and surface. The first seven
-/// 4 KiB pages of `buffer` hold the GP100-layout instance image (instance
-/// block, root, three directories and two PTE leaves); the remaining pages are
-/// the zeroed surface. No register is touched.
+impl StageCPrepared {
+    pub(crate) fn release_vram(&mut self, fb: &mut FbOwner) {
+        let _ = fb.release(&mut self.wpr_primary_lease);
+        let _ = fb.release(&mut self.wpr_shadow_lease);
+        let _ = fb.release(&mut self.hs_image_lease);
+        let _ = fb.release(&mut self.pages_lease);
+    }
+}
+
+/// Prepared Stage D PMU layout, instance image tables and VRAM lease. The
+/// seven 4 KiB pages of `tables` hold the GP100-layout instance image (instance
+/// block, root, three directories and two PTE leaves); the surface lives inside
+/// `vram` and must be zeroed through PRAMIN before PMU start.
 #[allow(dead_code)]
 pub(crate) struct StageDPrepared {
     pub plan: pmu_plan::PmuPlan,
-    pub buffer: AlignedDma,
+    pub tables: AlignedDma,
+    pub vram: FbAllocation,
 }
 
-/// Allocates the PMU framebuffer/instance DMA range, decodes the real PMU LS
-/// layout/image/signature into `pmu_ls_start::Inputs` with the default offline
-/// board flags, and builds the GP107 instance page-table image in the first
-/// seven pages of the buffer. No register write or DMA transfer is issued.
+impl StageDPrepared {
+    pub(crate) fn release_vram(&mut self, fb: &mut FbOwner) {
+        let _ = fb.release(&mut self.vram);
+    }
+}
+
+/// Allocates the PMU instance/surface range from the VRAM owner, decodes the
+/// real PMU LS layout/image/signature into `pmu_ls_start::Inputs` with the
+/// default offline board flags, and builds the GP107 instance page-table image
+/// in a 7-page CPU table buffer. No register write or DMA transfer is issued.
 #[inline(never)]
 pub(crate) fn stage_d_prepare(
     pack: &Pack<'_>,
     chip_id: u32,
+    fb: &mut FbOwner,
 ) -> Result<StageDPrepared, StageCError> {
     pack.validate_for_chip(chip_id)
         .map_err(|role| StageCError::new(ERR_ROLE, role.code()))?;
@@ -264,40 +312,58 @@ pub(crate) fn stage_d_prepare(
     let total = gp104_pmu_init::INSTANCE_BYTES
         .checked_add(surface)
         .ok_or(StageCError::new(ERR_PMU, 6))?;
-    let mut buffer = unsafe { AlignedDma::alloc(total as usize, 4096, FB_MAX_PHYS) }
-        .ok_or(StageCError::new(ERR_ALLOC, 12))?;
-    let start = buffer.phys_addr();
+    let mut vram = fb.allocate(total, 4096).map_err(fb_error)?;
+    let start = vram.address();
     let limit = start
         .checked_add(total)
         .ok_or(StageCError::new(ERR_PMU, 6))?;
-    let plan = pmu_plan::plan(
+    let plan = match pmu_plan::plan(
         pack,
         start,
         limit,
         scratch.as_mut_slice(),
         workspace,
         BoardFlags::default(),
-    )
-    .map_err(pmu_error)?;
+    ) {
+        Ok(plan) => plan,
+        Err(error) => {
+            let _ = fb.release(&mut vram);
+            return Err(pmu_error(error));
+        }
+    };
     if plan.framebuffer.end != limit {
+        let _ = fb.release(&mut vram);
         return Err(StageCError::new(ERR_PMU, 7));
     }
     let table_bytes = gp104_pmu_init::INSTANCE_BYTES as usize;
-    pmu_instance::build_gp107(&plan.framebuffer, &mut buffer.as_mut_slice()[..table_bytes])
-        .map_err(|_| StageCError::new(ERR_PMU, 8))?;
-    Ok(StageDPrepared { plan, buffer })
+    let mut tables = unsafe { AlignedDma::alloc(table_bytes, 4, DEFAULT_DMA_MAX_PHYS) }
+        .ok_or(StageCError::new(ERR_ALLOC, 12))?;
+    if pmu_instance::build_gp107(&plan.framebuffer, tables.as_mut_slice()).is_err() {
+        let _ = fb.release(&mut vram);
+        return Err(StageCError::new(ERR_PMU, 8));
+    }
+    Ok(StageDPrepared { plan, tables, vram })
 }
 
-/// Host-prepared GP107 six-client PMU ACR shadow: two `0x40000`-aligned DMA
-/// regions (primary composed, shadow reserved for the upload copy).
+/// Host-prepared GP107 six-client PMU ACR shadow: two `0x40000`-aligned VRAM
+/// leases (primary composed into the CPU staging `image`, shadow reserved for
+/// the upload copy).
 #[allow(dead_code)]
 pub(crate) struct StageDPmuAcr {
-    pub primary: AlignedDma,
-    pub shadow: AlignedDma,
+    pub primary: FbAllocation,
+    pub shadow: FbAllocation,
+    pub image: AlignedDma,
     pub request: AllocationRequest,
     pub total_bytes: u32,
     pub clients: usize,
     pub dpu_hwcfg: u32,
+}
+
+impl StageDPmuAcr {
+    pub(crate) fn release_vram(&mut self, fb: &mut FbOwner) {
+        let _ = fb.release(&mut self.primary);
+        let _ = fb.release(&mut self.shadow);
+    }
 }
 
 fn pmu_acr_error(error: pmu_acr::Error) -> StageCError {
@@ -310,14 +376,15 @@ fn pmu_acr_error(error: pmu_acr::Error) -> StageCError {
 
 /// Reads the DPU configuration word (`0x627108`, read-only), checks the GP107
 /// ACR shadow/protected-region constraints and composes the six-client PMU ACR
-/// shadow into `0x40000`-aligned DMA primary/shadow regions. No register write
-/// or upload is issued.
+/// shadow into CPU staging bytes for `0x40000`-aligned VRAM primary/shadow
+/// leases. No register write or upload is issued.
 #[inline(never)]
 pub(crate) fn stage_d_pmu_acr_prepare(
     bar0: &mut MappedBar0,
     pack: &Pack<'_>,
     chip_id: u32,
     config: &PreGspConfig,
+    fb: &mut FbOwner,
 ) -> Result<StageDPmuAcr, StageCError> {
     if let Some(register) = config.first_unreadable() {
         return Err(StageCError::new(ERR_CONFIG, register));
@@ -343,36 +410,43 @@ pub(crate) fn stage_d_pmu_acr_prepare(
     let scratch_bytes = pmu_acr::scratch_bytes(pack, &inputs).map_err(pmu_acr_error)?;
     let mut scratch = unsafe { AlignedDma::alloc(scratch_bytes, 4, DEFAULT_DMA_MAX_PHYS) }
         .ok_or(StageCError::new(ERR_ALLOC, 21))?;
-    let mut primary = unsafe {
-        AlignedDma::alloc(
-            region_bytes as usize,
-            pmu_acr::REGION_ALIGNMENT as usize,
-            FB_MAX_PHYS,
-        )
-    }
-    .ok_or(StageCError::new(ERR_ALLOC, 22))?;
-    let shadow = unsafe {
-        AlignedDma::alloc(
-            region_bytes as usize,
-            pmu_acr::REGION_ALIGNMENT as usize,
-            FB_MAX_PHYS,
-        )
-    }
-    .ok_or(StageCError::new(ERR_ALLOC, 23))?;
-    inputs.region_base = primary.phys_addr();
+    let mut primary = fb
+        .allocate(region_bytes as u64, pmu_acr::REGION_ALIGNMENT as u64)
+        .map_err(fb_error)?;
+    let mut shadow = match fb.allocate(region_bytes as u64, pmu_acr::REGION_ALIGNMENT as u64) {
+        Ok(shadow) => shadow,
+        Err(error) => {
+            let _ = fb.release(&mut primary);
+            return Err(fb_error(error));
+        }
+    };
+    let mut image =
+        match unsafe { AlignedDma::alloc(region_bytes as usize, 4, DEFAULT_DMA_MAX_PHYS) } {
+            Some(image) => image,
+            None => {
+                let _ = fb.release(&mut primary);
+                let _ = fb.release(&mut shadow);
+                return Err(StageCError::new(ERR_ALLOC, 22));
+            }
+        };
+    inputs.region_base = primary.address();
     let mut composed = Composed::EMPTY;
-    pmu_acr::compose(
+    if let Err(error) = pmu_acr::compose(
         pack,
         &inputs,
         workspace,
         scratch.as_mut_slice(),
-        primary.as_mut_slice(),
+        image.as_mut_slice(),
         &mut composed,
-    )
-    .map_err(pmu_acr_error)?;
+    ) {
+        let _ = fb.release(&mut primary);
+        let _ = fb.release(&mut shadow);
+        return Err(pmu_acr_error(error));
+    }
     Ok(StageDPmuAcr {
         primary,
         shadow,
+        image,
         request: composed.request,
         total_bytes: composed.total_bytes,
         clients: composed.count,
@@ -380,13 +454,14 @@ pub(crate) fn stage_d_pmu_acr_prepare(
     })
 }
 
-/// Gated `Trial\PreGspStageD` hook: loads the staged container, decodes the PMU
-/// LS layout and allocates the DMA-backed instance/surface range, then reads
-/// `0x627108` and stages the six-client PMU ACR shadow. Logs `PreGspPmu`
-/// (`[instance, surface, image_bytes | boot_vector<<32]`) and `PreGspPmuAcr`
-/// (`[primary, shadow, total_bytes | clients<<32]`), or failure tags (0 load,
-/// 1 parse, 3 preparation `[code, detail, 0]`). No register write, DMA transfer
-/// or PMU start occurs; StartDevice stays Code 43.
+/// Gated `Trial\PreGspStageD` hook: loads the staged container, runs the
+/// reversible VRAM/WPR selector discovery (`FbOwner`), decodes the PMU LS
+/// layout and allocates VRAM leases for the PMU instance/surface range, then
+/// reads `0x627108` and stages the six-client PMU ACR shadow in VRAM leases.
+/// Logs `PreGspPmu` (`[instance, surface, image_bytes | boot_vector<<32]`) and
+/// `PreGspPmuAcr` (`[primary, shadow, total_bytes | clients<<32]`), or failure
+/// tags (0 load, 1 parse, 3 preparation `[code, detail, 0]`). No engine
+/// register write, upload or PMU start occurs; StartDevice stays Code 43.
 ///
 /// # Safety
 /// Must be called at `PASSIVE_LEVEL` from StartDevice.
@@ -407,8 +482,29 @@ pub(crate) unsafe fn run_stage_d_entry(identity: &ProbedIdentity, bar0: &mut Map
         }
     };
     let config = PreGspConfig::read(&*bar0);
-    match stage_d_prepare(&pack, identity.boot_id.chip_id) {
-        Ok(prepared) => {
+    let mut fb = match FbOwner::discover(bar0) {
+        Ok(fb) => fb,
+        Err(error) => {
+            let error = fb_error(error);
+            klog::record(
+                b"PreGspPmu",
+                3,
+                u64::from(error.code),
+                u64::from(error.detail),
+                0,
+            );
+            klog::record(
+                b"PreGspPmuAcr",
+                3,
+                u64::from(error.code),
+                u64::from(error.detail),
+                0,
+            );
+            return;
+        }
+    };
+    match stage_d_prepare(&pack, identity.boot_id.chip_id, &mut fb) {
+        Ok(mut prepared) => {
             let bytes_and_boot = u64::from(prepared.plan.image_bytes)
                 | (u64::from(prepared.plan.inputs.boot_vector) << 32);
             klog::record(
@@ -418,6 +514,7 @@ pub(crate) unsafe fn run_stage_d_entry(identity: &ProbedIdentity, bar0: &mut Map
                 prepared.plan.framebuffer.surface,
                 bytes_and_boot,
             );
+            prepared.release_vram(&mut fb);
             drop(prepared);
         }
         Err(error) => klog::record(
@@ -428,17 +525,18 @@ pub(crate) unsafe fn run_stage_d_entry(identity: &ProbedIdentity, bar0: &mut Map
             0,
         ),
     }
-    match stage_d_pmu_acr_prepare(bar0, &pack, identity.boot_id.chip_id, &config) {
-        Ok(prepared) => {
+    match stage_d_pmu_acr_prepare(bar0, &pack, identity.boot_id.chip_id, &config, &mut fb) {
+        Ok(mut prepared) => {
             let total_and_clients =
                 u64::from(prepared.total_bytes) | ((prepared.clients as u64) << 32);
             klog::record(
                 b"PreGspPmuAcr",
                 2,
-                prepared.primary.phys_addr(),
-                prepared.shadow.phys_addr(),
+                prepared.primary.address(),
+                prepared.shadow.address(),
                 total_and_clients,
             );
+            prepared.release_vram(&mut fb);
             drop(prepared);
         }
         Err(error) => klog::record(
@@ -494,17 +592,92 @@ fn wpr_compose_at(
     Ok((composed.request, composed.total_bytes, composed.count))
 }
 
-/// Allocates the DMA regions and composes the Stage C image set from `pack`
-/// directly into caller-owned storage (the kernel caller places it in pool
-/// memory to keep the 600-byte result off the kernel stack). Only reads BAR0
-/// (two ACR fuse reads via `bar0` and the caller-read config). No register
-/// write, PRAMIN upload or Falcon start is issued.
+/// Builds the SEC2 Mapping and its 84-byte DMA descriptor into caller storage
+/// directly (keeps both values out of the large Stage C prepare frame).
+#[inline(never)]
+fn build_mapping_and_descriptor(
+    pages_base: u64,
+    hs_base: u64,
+    acr_image_bytes: usize,
+    acr_layout: hs::Layout,
+    pages: &mut [u8],
+    out_mapping: *mut Mapping,
+    out_descriptor: *mut [u8; 0x54],
+) -> Result<(), StageCError> {
+    let page_addresses = core::array::from_fn(|i| pages_base + (i as u64) * 4096);
+    let mapping = Mapping::new(page_addresses, hs_base, acr_image_bytes as u32)
+        .map_err(|_| StageCError::new(ERR_MAPPING, 1))?;
+    mapping
+        .prepare(pages)
+        .map_err(|_| StageCError::new(ERR_MAPPING, 2))?;
+    let descriptor = mapping
+        .dma_descriptor(acr_layout)
+        .map_err(|_| StageCError::new(ERR_MAPPING, 3))?;
+    unsafe {
+        core::ptr::write(out_mapping, mapping);
+        core::ptr::write(out_descriptor, descriptor);
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct StageCLeases {
+    primary: Option<FbAllocation>,
+    shadow: Option<FbAllocation>,
+    pages: Option<FbAllocation>,
+    hs_image: Option<FbAllocation>,
+}
+
+impl StageCLeases {
+    fn release(&mut self, fb: &mut FbOwner) {
+        if let Some(lease) = self.hs_image.as_mut() {
+            let _ = fb.release(lease);
+        }
+        if let Some(lease) = self.pages.as_mut() {
+            let _ = fb.release(lease);
+        }
+        if let Some(lease) = self.shadow.as_mut() {
+            let _ = fb.release(lease);
+        }
+        if let Some(lease) = self.primary.as_mut() {
+            let _ = fb.release(lease);
+        }
+    }
+}
+
+/// Allocates real VRAM leases (WPR primary/shadow, six page-table pages and the
+/// HS image) plus CPU DMA staging buffers, and composes the Stage C image set
+/// from `pack` directly into caller-owned storage. The kernel caller places
+/// `out` in pool memory to keep the 600-byte result off the kernel stack. Only
+/// reads BAR0 (two ACR fuse reads via `bar0` and the caller-read config). No
+/// register write, upload or Falcon start is issued; on failure every VRAM
+/// lease acquired so far is released before returning.
 #[inline(never)]
 pub(crate) fn stage_c_prepare_into(
     bar0: &mut MappedBar0,
     pack: &Pack<'_>,
     chip_id: u32,
     config: &PreGspConfig,
+    fb: &mut FbOwner,
+    out: *mut StageCPrepared,
+) -> Result<(), StageCError> {
+    let mut leases = StageCLeases::default();
+    let result = stage_c_prepare_body(bar0, pack, chip_id, config, fb, &mut leases, out);
+    if result.is_err() {
+        leases.release(fb);
+    }
+    result
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn stage_c_prepare_body(
+    bar0: &mut MappedBar0,
+    pack: &Pack<'_>,
+    chip_id: u32,
+    config: &PreGspConfig,
+    fb: &mut FbOwner,
+    leases: &mut StageCLeases,
     out: *mut StageCPrepared,
 ) -> Result<(), StageCError> {
     if let Some(register) = config.first_unreadable() {
@@ -547,26 +720,44 @@ pub(crate) fn stage_c_prepare_into(
     if allocation_bytes == 0 || logical_bytes == 0 || logical_bytes > allocation_bytes {
         return Err(StageCError::new(ERR_WPR, 16));
     }
-    let mut wpr_primary = unsafe { AlignedDma::alloc(allocation_bytes, alignment, FB_MAX_PHYS) }
+    leases.primary = Some(
+        fb.allocate(allocation_bytes as u64, alignment as u64)
+            .map_err(fb_error)?,
+    );
+    leases.shadow = Some(
+        fb.allocate(allocation_bytes as u64, alignment as u64)
+            .map_err(fb_error)?,
+    );
+    let mut wpr_image = unsafe { AlignedDma::alloc(allocation_bytes, 4, DEFAULT_DMA_MAX_PHYS) }
         .ok_or(StageCError::new(ERR_ALLOC, 4))?;
-    let wpr_shadow = unsafe { AlignedDma::alloc(allocation_bytes, alignment, FB_MAX_PHYS) }
-        .ok_or(StageCError::new(ERR_ALLOC, 5))?;
 
-    // Compose the real image at the granted primary physical address.
-    wpr_inputs.region_base = wpr_primary.phys_addr();
+    // Compose the real image for the granted VRAM primary address.
+    wpr_inputs.region_base = leases
+        .primary
+        .as_ref()
+        .ok_or(StageCError::new(ERR_FB, 0x104))?
+        .address();
     let (got_request, wpr_total_bytes, wpr_clients) = wpr_compose_at(
         pack,
         &wpr_inputs,
         workspace,
         scratch.as_mut_slice(),
-        &mut wpr_primary.as_mut_slice()[..logical_bytes],
+        &mut wpr_image.as_mut_slice()[..logical_bytes],
     )?;
     if got_request != request || wpr_total_bytes != request.logical_bytes {
         return Err(StageCError::new(ERR_WPR, 17));
     }
     let region = WprRegion {
-        primary: wpr_primary.phys_addr(),
-        shadow: wpr_shadow.phys_addr(),
+        primary: leases
+            .primary
+            .as_ref()
+            .ok_or(StageCError::new(ERR_FB, 0x104))?
+            .address(),
+        shadow: leases
+            .shadow
+            .as_ref()
+            .ok_or(StageCError::new(ERR_FB, 0x105))?
+            .address(),
         bytes: request.allocation_bytes,
         attributes: request.attributes,
     };
@@ -604,47 +795,77 @@ pub(crate) fn stage_c_prepare_into(
         (entry, bytes)
     };
 
-    // SEC2 address space: six 4 KiB pages plus the page-aligned HS image.
-    let mut pages = unsafe { AlignedDma::alloc(STORAGE_BYTES, 4096, FB_MAX_PHYS) }
-        .ok_or(StageCError::new(ERR_ALLOC, 8))?;
+    // SEC2 address space: six 4 KiB VRAM pages plus the page-aligned VRAM HS image.
+    leases.pages = Some(fb.allocate(STORAGE_BYTES as u64, 4096).map_err(fb_error)?);
     let hs_bytes = acr_image_bytes
         .checked_next_multiple_of(4096)
         .ok_or(StageCError::new(ERR_MAPPING, 4))?;
-    let hs_image = unsafe { AlignedDma::alloc(hs_bytes, 4096, FB_MAX_PHYS) }
+    leases.hs_image = Some(fb.allocate(hs_bytes as u64, 4096).map_err(fb_error)?);
+    let mut pages = unsafe { AlignedDma::alloc(STORAGE_BYTES, 4, DEFAULT_DMA_MAX_PHYS) }
+        .ok_or(StageCError::new(ERR_ALLOC, 8))?;
+    let hs_image = unsafe { AlignedDma::alloc(hs_bytes as usize, 4, DEFAULT_DMA_MAX_PHYS) }
         .ok_or(StageCError::new(ERR_ALLOC, 9))?;
-    let page_addresses = core::array::from_fn(|i| pages.phys_addr() + (i as u64) * 4096);
-    let mapping = Mapping::new(page_addresses, hs_image.phys_addr(), acr_image_bytes as u32)
-        .map_err(|_| StageCError::new(ERR_MAPPING, 1))?;
-    mapping
-        .prepare(pages.as_mut_slice())
-        .map_err(|_| StageCError::new(ERR_MAPPING, 2))?;
-    let descriptor = mapping
-        .dma_descriptor(acr_layout)
-        .map_err(|_| StageCError::new(ERR_MAPPING, 3))?;
-
+    let pages_base = leases
+        .pages
+        .as_ref()
+        .ok_or(StageCError::new(ERR_FB, 0x106))?
+        .address();
+    let hs_base = leases
+        .hs_image
+        .as_ref()
+        .ok_or(StageCError::new(ERR_FB, 0x107))?
+        .address();
     unsafe {
-        core::ptr::write(
-            out,
-            StageCPrepared {
-                wpr_region: region,
-                wpr_total_bytes,
-                wpr_clients,
-                acr_layout,
-                acr_image_bytes,
-                loader_entry,
-                loader_bytes,
-                loader_max_words: max_words,
-                mapping,
-                descriptor,
-                wpr_primary,
-                wpr_shadow,
-                acr,
-                loader,
-                pages,
-                hs_image,
-            },
-        )
-    };
+        build_mapping_and_descriptor(
+            pages_base,
+            hs_base,
+            acr_image_bytes,
+            acr_layout,
+            pages.as_mut_slice(),
+            core::ptr::addr_of_mut!((*out).mapping),
+            core::ptr::addr_of_mut!((*out).descriptor),
+        )?;
+    }
+
+    if leases.primary.is_none()
+        || leases.shadow.is_none()
+        || leases.pages.is_none()
+        || leases.hs_image.is_none()
+    {
+        return Err(StageCError::new(ERR_FB, 0x108));
+    }
+    unsafe {
+        let p = out;
+        let Some(v) = leases.primary.take() else {
+            return Err(StageCError::new(ERR_FB, 0x104));
+        };
+        core::ptr::addr_of_mut!((*p).wpr_primary_lease).write(v);
+        let Some(v) = leases.shadow.take() else {
+            return Err(StageCError::new(ERR_FB, 0x105));
+        };
+        core::ptr::addr_of_mut!((*p).wpr_shadow_lease).write(v);
+        let Some(v) = leases.pages.take() else {
+            return Err(StageCError::new(ERR_FB, 0x106));
+        };
+        core::ptr::addr_of_mut!((*p).pages_lease).write(v);
+        let Some(v) = leases.hs_image.take() else {
+            return Err(StageCError::new(ERR_FB, 0x107));
+        };
+        core::ptr::addr_of_mut!((*p).hs_image_lease).write(v);
+        core::ptr::addr_of_mut!((*p).wpr_region).write(region);
+        core::ptr::addr_of_mut!((*p).wpr_total_bytes).write(wpr_total_bytes);
+        core::ptr::addr_of_mut!((*p).wpr_clients).write(wpr_clients);
+        core::ptr::addr_of_mut!((*p).acr_layout).write(acr_layout);
+        core::ptr::addr_of_mut!((*p).acr_image_bytes).write(acr_image_bytes);
+        core::ptr::addr_of_mut!((*p).loader_entry).write(loader_entry);
+        core::ptr::addr_of_mut!((*p).loader_bytes).write(loader_bytes);
+        core::ptr::addr_of_mut!((*p).loader_max_words).write(max_words);
+        core::ptr::addr_of_mut!((*p).wpr_image).write(wpr_image);
+        core::ptr::addr_of_mut!((*p).acr).write(acr);
+        core::ptr::addr_of_mut!((*p).loader).write(loader);
+        core::ptr::addr_of_mut!((*p).pages).write(pages);
+        core::ptr::addr_of_mut!((*p).hs_image).write(hs_image);
+    }
     Ok(())
 }
 
@@ -656,15 +877,16 @@ pub(crate) fn stage_c_prepare(
     pack: &Pack<'_>,
     chip_id: u32,
     config: &PreGspConfig,
+    fb: &mut FbOwner,
 ) -> Result<StageCPrepared, StageCError> {
     let mut slot = core::mem::MaybeUninit::<StageCPrepared>::uninit();
-    stage_c_prepare_into(bar0, pack, chip_id, config, slot.as_mut_ptr())?;
+    stage_c_prepare_into(bar0, pack, chip_id, config, fb, slot.as_mut_ptr())?;
     Ok(unsafe { slot.assume_init() })
 }
 
 /// Uploads the prepared WPR primary/shadow, ACR HS image and SEC2 page tables
-/// through the PRAMIN window. Writes framebuffer memory only; no Falcon is
-/// started and no WPR1/engine register is programmed.
+/// through the PRAMIN window to their real VRAM addresses. Writes framebuffer
+/// memory only; no Falcon is started and no WPR1/engine register is programmed.
 #[inline(never)]
 pub(crate) fn stage_c_upload(
     prepared: &mut StageCPrepared,
@@ -682,7 +904,7 @@ pub(crate) fn stage_c_upload(
         region,
         gp106_upload::Images {
             hs: acr_image,
-            wpr: prepared.wpr_primary.as_mut_slice(),
+            wpr: prepared.wpr_image.as_mut_slice(),
             logical_bytes: prepared.wpr_total_bytes,
             pages,
         },
@@ -803,15 +1025,53 @@ fn run_stage_c_runner(
     })
 }
 
-/// Drives `gp104_pmu_init::start` with the Stage D plan, a Pascal transport and
-/// 1 us poll pauses. The transport lives in a contiguous pool allocation rather
-/// than on the kernel stack. Returns `(falcon_value, cpu_frequency_hz)`.
+struct PraminBar<'a>(&'a mut MappedBar0);
+
+impl nv_win_core::mmu::pramin::Registers for PraminBar<'_> {
+    fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        self.0.read32(offset)
+    }
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+        self.0.write32(offset, value)
+    }
+}
+
+/// Zeroes a 4 KiB-aligned VRAM range through the PRAMIN window (the PMU
+/// instance/surface must be clean before `gp104_pmu_init::start`).
+#[inline(never)]
+fn zero_fb_range(bar0: &mut MappedBar0, address: u64, bytes: u64) -> Result<(), StageCError> {
+    if address & 3 != 0 || bytes & 3 != 0 {
+        return Err(StageCError::new(ERR_PMU_START, 0x102));
+    }
+    let zeros = [0u8; 256];
+    let mut window = Window::new();
+    let mut done = 0u64;
+    let mut bus = PraminBar(bar0);
+    while done < bytes {
+        let chunk = (bytes - done).min(256) as usize;
+        window
+            .write(&mut bus, address + done, &zeros[..chunk])
+            .map_err(|_| StageCError::new(ERR_PMU_START, 0x101))?;
+        done += chunk as u64;
+    }
+    Ok(())
+}
+
+/// Drives `gp104_pmu_init::start` with the Stage D VRAM plan, a Pascal
+/// transport and 1 us poll pauses. The instance/surface VRAM range is zeroed
+/// through PRAMIN first; the transport lives in a contiguous pool allocation
+/// rather than on the kernel stack. Returns `(falcon_value, cpu_frequency_hz)`.
 #[inline(never)]
 fn pmu_start_with(
     bar0: &mut MappedBar0,
     plan: &pmu_plan::PmuPlan,
     tables: &[u8],
 ) -> Result<(u16, u32), StageCError> {
+    zero_fb_range(
+        bar0,
+        plan.framebuffer.instance,
+        plan.framebuffer.end - plan.framebuffer.instance,
+    )?;
     let mut transport_alloc = unsafe {
         DmaAllocation::alloc_coherent(size_of::<pmu_fbq::Transport>(), DEFAULT_DMA_MAX_PHYS)
     }
@@ -831,26 +1091,31 @@ fn pmu_start_with(
 }
 
 /// Stage D PMU start, called only after a verified SEC2 receipt. Allocates the
-/// Stage D instance/surface DMA plan and tables, then drives `pmu_start_with`.
+/// Stage D instance/surface VRAM lease and CPU table image, drives
+/// `pmu_start_with`, then releases the VRAM lease.
 #[inline(never)]
 fn run_stage_d_pmu_start(
     bar0: &mut MappedBar0,
     pack: &Pack<'_>,
     chip_id: u32,
     config: &PreGspConfig,
+    fb: &mut FbOwner,
 ) -> Result<(u16, u32), StageCError> {
     if let Some(register) = config.first_unreadable() {
         return Err(StageCError::new(ERR_PMU_START, register));
     }
-    let prepared = stage_d_prepare(pack, chip_id)?;
-    let table_bytes = gp104_pmu_init::INSTANCE_BYTES as usize;
-    let tables = &prepared.buffer.as_slice()[..table_bytes];
-    pmu_start_with(bar0, &prepared.plan, tables)
+    let mut prepared = stage_d_prepare(pack, chip_id, fb)?;
+    let result = pmu_start_with(bar0, &prepared.plan, prepared.tables.as_slice());
+    prepared.release_vram(fb);
+    result
 }
 
 /// StartDevice hook for the Stage C preparation. Called only when
-/// `Trial\PreGspStageC` is present; logs `PreGspStageC` with a result code,
-/// WPR addresses and total/clients (success) or error code/detail (failure).
+/// `Trial\PreGspStageC` is present; it first runs the reversible VRAM/WPR
+/// selector discovery (`FbOwner`) to allocate real VRAM for WPR primary/shadow,
+/// the six SEC2 page-table pages and the HS image. Logs `PreGspStageC` with a
+/// result code, WPR addresses and total/clients (success) or error
+/// code/detail (failure).
 /// When `upload` is true (`Trial\PreGspStageCUpload` also present), the prepared
 /// images are uploaded through the PRAMIN window and `PreGspUpload` is logged.
 /// When `run_sec2` is also true (`Trial\PreGspStageCRun`), the kernel SEC2
@@ -884,6 +1149,20 @@ pub(crate) unsafe fn run_stage_c_entry(
         }
     };
     let config = PreGspConfig::read(bar0);
+    let mut fb = match FbOwner::discover(bar0) {
+        Ok(fb) => fb,
+        Err(error) => {
+            let error = fb_error(error);
+            klog::record(
+                b"PreGspStageC",
+                3,
+                u64::from(error.code),
+                u64::from(error.detail),
+                0,
+            );
+            return;
+        }
+    };
     let Some(mut storage) = (unsafe {
         DmaAllocation::alloc_coherent(size_of::<StageCPrepared>(), DEFAULT_DMA_MAX_PHYS)
     }) else {
@@ -891,9 +1170,14 @@ pub(crate) unsafe fn run_stage_c_entry(
         return;
     };
     let prepared = unsafe { &mut *storage.as_mut_ptr().cast::<StageCPrepared>() };
-    if let Err(error) =
-        stage_c_prepare_into(bar0, &pack, identity.boot_id.chip_id, &config, prepared)
-    {
+    if let Err(error) = stage_c_prepare_into(
+        bar0,
+        &pack,
+        identity.boot_id.chip_id,
+        &config,
+        &mut fb,
+        prepared,
+    ) {
         klog::record(
             b"PreGspStageC",
             3,
@@ -943,6 +1227,7 @@ pub(crate) unsafe fn run_stage_c_entry(
                                         &pack,
                                         identity.boot_id.chip_id,
                                         &config,
+                                        &mut fb,
                                     ) {
                                         Ok((falcon, frequency)) => klog::record(
                                             b"PreGspPmuStart",
@@ -991,6 +1276,7 @@ pub(crate) unsafe fn run_stage_c_entry(
     } else if run_sec2 {
         klog::record(b"PreGspSec2", 0, u64::from(ERR_SEC2), 0x14, 0);
     }
+    prepared.release_vram(&mut fb);
     unsafe { core::ptr::drop_in_place(prepared) };
     drop(storage);
 }

@@ -221,10 +221,37 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
       stand-ins, GP107 PTOP/SEC2 input read and PMU start are not hardware-verified;
       `PreGspStageCRun`/`PreGspStageDRun` are diagnostic Trial gates only and must not be
       enabled before a real VRAM/FB allocator owner and approved hardware test.
-- Gap: the six-client PMU ACR shadow and SEC2 runner/PMU start are staged/wired offline,
-  but live hardware readiness still needs a real VRAM/FB allocation owner (instead of DMA
-  host-memory stand-ins), kernel DMA/IOMMU + BAR2/PRAMIN ownership, WPR bounds reads, and
-  hardware verification of the GP107 PTOP/SEC2/PMU sequences.
+  - Fourth follow-up (real VRAM/FB owner):
+    - `kernel-wddm/src/fb.rs`: `FbOwner::discover` runs `vram::Probe::discover` through a
+      `RegisterIo`/`pramin::Registers` adapter (reversible VPR/WPR selector writes restored
+      before return; probe failure attempts recovery and reports `Probe` vs `Recovery`),
+      builds `gp106_bootstrap::Heap<8>` over usable VRAM minus VGA `0x40000` and both WPR
+      protected ranges; `FbAllocation` tokens expose VRAM `address`/`bytes`; idempotent
+      `FbOwner::release` retains failed releases. Host tests `tests/miniport/fb.rs`: 4 GiB
+      discovery selector restore, heap exclusion of VGA/WPR, aligned non-overlapping WPR
+      (`0xe0000`/`0x20000`), PMU (`0x20f000`/`0x1000`), pages (`0x6000`), HS (`0x5000`),
+      release/double-release/exhaustion (`NoSpace`), probe/recovery failures.
+    - Stage C (`stage_c_prepare_into`/`stage_c_prepare_body`) now allocates real VRAM leases
+      for WPR primary/shadow, six page-table pages and HS image; composes into CPU staging
+      with `region_base = primary.address()`, patches ACR with VRAM WPR addresses, builds
+      `Mapping`/descriptor via `build_mapping_and_descriptor` (keeps descriptor/mapping out
+      of the large frame), rolls back all leases on error, `StageCPrepared::release_vram`
+      releases on completion. Host tests check VRAM alignment/no-overlap/free-range equality
+      and low-VRAM `ERR_FB=14` detail `0x100` failure with no leak.
+    - Stage D `stage_d_prepare` allocates PMU instance/surface in VRAM + 7-page CPU table
+      image; `pmu_start_with` zeroes the VRAM range through PRAMIN (`zero_fb_range`) before
+      PMU start; `stage_d_pmu_acr_prepare` allocates two VRAM `0x100000`/`0x40000`-aligned
+      GP107 PMU ACR shadow leases with CPU image staging; `run_stage_d_entry` discovers
+      `FbOwner` and releases leases. Stack kept at 888 B after moving mapping/descriptor
+      construction into a helper and writing `StageCPrepared` fields directly.
+    - Live caveat: heap excludes only VGA + discovered WPR ranges (not display/console/BAR
+      pages), so live path assumes exclusive framebuffer ownership with stock driver
+      unbound; Stage C/D gates now perform reversible selector writes; PTOP/SEC2/PMU
+      sequence still not hardware-verified -> Trial run keys remain not approved for use.
+- Gap: the six-client PMU ACR shadow, SEC2 runner/PMU start and VRAM owner are staged/wired
+  offline, but live hardware readiness still needs exclusive framebuffer ownership/display
+  reservation policy, kernel DMA/IOMMU + BAR2/PRAMIN ownership, and hardware verification of
+  the GP107 PTOP/SEC2/PMU sequences.
 - Validation after Stage B (`[V]`, `target\validate-after-stageb-final.log`):
   `tools\validate_all.ps1` with LLVM on `PATH` **ALL 6/6 GATES PASSED** (fmt, clippy
   `-D warnings`, workspace + miniport 443 tests + Python gate tests, release `.sys`
@@ -306,6 +333,13 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
   PE gate `passed: true`, largest stack 936 B after moving `StageCPrepared` to pool memory
   via `stage_c_prepare_into` and `Transport` to a pool allocation — was 1304 B with them
   on the stack, 0 SIMD).
+- Validation after real VRAM/FB owner (`[V]`, `target\validate-after-fb-owner.log`):
+  `tools\validate_all.ps1` with LLVM on `PATH` **ALL 6/6 GATES PASSED** (fmt, clippy
+  `-D warnings`, workspace tests + miniport 458 tests + Python gate tests, release `.sys`
+  730,624 bytes, PE gate `passed: true`, largest stack 888 B, 0 SIMD). With
+  `NV_WIN_PASCAL_FIRMWARE=target\pascal-fw\pascal_gp10x.bin`: miniport `fb` 2 tests,
+  `pregsp` 9 tests (including low-VRAM rollback and VRAM lease placement/release for Stage
+  C/D/ACR) passed. 0 Rust warnings in the kernel build.
 
 ## Work plan
 

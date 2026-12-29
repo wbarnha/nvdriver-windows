@@ -64,6 +64,14 @@ returns `STATUS_NOT_SUPPORTED` (Code 43). Everything below M0 is planned work.
   `PmuIo`, pooled `Transport`) runs only after a verified `PreGspSec2` receipt. Host
   tests cover a full simulated-bus runner success/recovery. Still no live writes enabled;
   real VRAM/FB allocation ownership is required before these Trial keys are safe.
+- Fourth follow-up (2026-12-29): `kernel-wddm/src/fb.rs` `FbOwner` real VRAM/FB allocation
+  owner (reversible `vram::Probe::discover` selector probe + `gp106_bootstrap::Heap<8>`
+  excluding VGA and WPR protected ranges, owned allocation tokens/release). Stage C WPR
+  primary/shadow, six page-table pages and HS image; Stage D PMU instance/surface; and GP107
+  PMU ACR shadow now use real VRAM leases (CPU DMA buffers only for staging); PMU start
+  zeroes its VRAM range via PRAMIN. Host tests cover discovery/recovery, aligned non-
+  overlapping allocations, release/rollback and low-VRAM failure. Still Trial-gated/Code 43;
+  live exclusive FB ownership and hardware verification remain open.
 - Ported but not wired to StartDevice: `gp106_acr`, `gp106_wpr`, `wpr_blob`,
   `gp106_sec2_boot/control/run`, `gp106_upload`, `acr_load`, `gp104_pmu_init`,
   `gp104_sec2`, `gp106_gr_init`, `gr_fecs_start`, `gr_golden`, etc. (offline/unit-tested).

@@ -145,38 +145,48 @@ Create under the driver's `Parameters` key (exact path per installer); use
    nonzero. Read-only.
 2. `Trial\PreGspStageD` -> `PreGspPmu` tag 2 with
    `[instance_address, surface_address, image_bytes | 0x5e00<<32]`; expect
-   image bytes `300288`, distinct 4 KiB-aligned instance, surface at
-   `instance + 0x7000`; all allocations released before return.
+   image bytes `300288`, distinct 4 KiB-aligned VRAM instance from the
+   discovered heap, surface at `instance + 0x7000`; all VRAM leases and CPU
+   allocations released before return. This now runs `FbOwner::discover`
+   (reversible writes of the VPR/WPR selector registers `0x100cd0`/`0x100cd4`,
+   restored to original values) and logs `PreGspPmuAcr`; no engine register
+   writes or uploads occur.
 3. `Trial\PreGspStageC` alone -> `PreGspStageC` tag 2 with
    `[primary, shadow, logical_bytes | clients<<32]`; expect WPR `0xe0000`
-   aligned distinct addresses, logical `0xc6000`, 5 clients. Read-only (ACR
-   fuse reads are read-only).
+   aligned distinct VRAM addresses from the discovered heap, logical `0xc6000`,
+   5 clients. This runs the same reversible VPR/WPR selector discovery
+   (`FbOwner`) and releases all VRAM leases before return; the ACR fuse reads
+   remain read-only. No engine register write or upload occurs.
 4. `Trial\PreGspStageC` + `Trial\PreGspStageCUpload` -> `PreGspStageC` tag 2
-   plus `PreGspUpload` tag 1 `[primary, shadow, 0xc6000]`. This writes
-   framebuffer memory through PRAMIN only (no Falcon start, no WPR1/engine
-   register). If the dock misbehaves, power-cycle the dock PSU.
+   plus `PreGspUpload` tag 1 `[primary, shadow, 0xc6000]`. This writes the
+   prepared images to the real VRAM allocations through PRAMIN only (no Falcon
+   start, no WPR1/engine register). If the dock misbehaves, power-cycle the dock
+   PSU.
 
 Do not add `Trial\PreGspStageCRun` or `Trial\PreGspStageDRun` in Phase 2:
 `PreGspStageCRun` (requires Stage C + Stage CUpload) actually runs the SEC2 HS
 runner (register writes, reset/bind/load/start/halt) and logs `PreGspSec2`;
-`PreGspStageDRun` additionally starts the Stage D PMU only after `PreGspSec2`
-reports a verified receipt (`[1, 0, 0, saved_irq | word_582<<32 | verified bit 63]`)
-and logs `PreGspPmuStart`. Both are implemented and host-mocked offline, but
-Stage C still uses `DmaAllocation` host-memory regions as stand-ins for VRAM and
-the GP107 PTOP/PMU start sequence is not hardware-verified; do not enable either
-key on real hardware until the VRAM/FB allocator ownership and a reviewed live
-test are in place.
+`PreGspStageDRun` additionally starts the Stage D PMU (zeroes the PMU VRAM range
+through PRAMIN, writes the instance image/surface address and starts the Falcon)
+only after `PreGspSec2` reports a verified receipt
+(`[1, 0, 0, saved_irq | word_582<<32 | verified bit 63]`) and logs
+`PreGspPmuStart`. Both are implemented and host-mocked offline with real VRAM
+leases, but the VRAM heap reserves only VGA `0x40000` and discovered WPR ranges
+(not display/console/BAR pages), the stock driver must be unbound to own the
+framebuffer, and the GP107 PTOP/SEC2/PMU sequence is not hardware-verified; do
+not enable either key on real hardware until those ownership assumptions and a
+reviewed live test are in place.
 
 ### Phase 3 — future live stages (not yet ready; do not attempt yet)
 
-Only after the VRAM/FB allocation owner exists (Stage C currently uses DMA
-host memory placeholders) and each stage is reviewed: `Trial\PreGspStageCRun`
-(SEC2 HS runner: reset, bind, PDB publish, loader, start, halt; logs
-`PreGspSec2`), `Trial\PreGspStageDRun` (PMU start only after `PreGspSec2`
-verified receipts; logs `PreGspPmuStart`), MC/devinit writes, FECS/GPCCS and
-GR, then Stage F publication. Each stage requires a fresh boot with one new
-receipt, clean unwinding, and dock PSU power-cycle on hang. No live hardware
-writes have been validated yet.
+Only after the exclusive framebuffer ownership assumptions and each stage are
+reviewed: `Trial\PreGspStageCRun` (SEC2 HS runner: reset, bind, PDB publish,
+loader, start, halt; logs `PreGspSec2`), `Trial\PreGspStageDRun` (PMU start only
+after `PreGspSec2` verified receipts; logs `PreGspPmuStart`), MC/devinit writes,
+FECS/GPCCS and GR, then Stage F publication. Each stage requires a fresh boot
+with one new receipt, clean unwinding, and dock PSU power-cycle on hang. No live
+hardware writes have been validated yet, and enabling any `PreGspStage*` key now
+performs the reversible VPR/WPR selector probe.
 
 ## 4. Data to record per run
 
