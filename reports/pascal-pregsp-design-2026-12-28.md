@@ -944,6 +944,28 @@ workspace lib 6151 passed / 164 ignored, miniport 530 passed, `.sys` 878,080 byt
 SHA-256 `e28cdf99fe7a86bbcfc6e3d31fe04d996e09b484131d1f818f4e87aca56bc201`,
 largest stack 1016 B, 0 SIMD.
 
+**Stage F display-console maximum top extra included conservatively
+(`display_plan.rs`, `stage_f.rs`, `contracts.rs`, `[V]` host-tested):**
+`_nv044084rm` reads the display-console size/alignment from `OBJDISP+0x1068`,
+rejects sizes above `0x40000`, inserts the bottom console region `[0, size)`
+when `GPU+0x990` is set, and adds the size into `MemorySystem+0x1388` when
+`GPU+0x98e` is set. The `OBJDISP+0x1068` slot binding and those GPU config
+flags are not derived pre-GSP, so
+`display_plan::PASCAL_EVO_CONSOLE_MAX_BYTES = 0x40000` is now added to the
+derived reserved-region extra and to the unreadable-register fallback; the
+bottom `[0, size)` region remains covered by the fixed 256 KiB
+`VGA_DISPLAY_RANGE`. Derived baseline becomes `0x20000 + 0x40000 = 0x60000`
+reserved + `0x240000` ISO heap = `0x2a0000`; a 256 KiB VGA extra gives
+`0x2e0000`; fallback gives `0x290000` with no VGA extra and `0x390000` for an
+unreadable VGA register. Host tests updated: `display_plan` reserved-range and
+conservative-range assertions and miniport contracts (`0x2a0000`, `0x2e0000`,
+`0x390000`, `0x290000`, huge extra -> Display 6). Still open: live
+`OBJDISP+0x1068`/GPU flag values and exact console size/alignment. Validation:
+`target\validate-after-pascal-console-max.log` ALL 6/6 gates passed; workspace
+lib 6151 passed / 164 ignored, miniport 530 passed, `.sys` 878,080 bytes
+SHA-256 `04aeae89e7a887c6f84c668ed962b08fd3a14b8eb900dffaaed16154285195ee`,
+largest stack 1016 B, 0 SIMD.
+
 ### Stage F - WDDM adapter publication
 Only after the pre-GSP receipt proves MC/ACR/PMU/FECS and memory are owned can StartDevice
 attempt the existing WDDM publication path (VidMm VRAM/MMU segments, BARs, interrupts,

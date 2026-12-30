@@ -381,11 +381,13 @@ and `_nv043815rm` with the known runlist/USERD/context lower-bound terms; tag 0
 `PreGspDispRes` (`[1, start,
 end, bytes]` for the combined Pascal EVO top-of-VRAM reservation: derived
 reserved region + 4-head ISO heap `0x240000` when the registers are readable
-(EVO display prefix `0x8000` -> baseline `0x20000 + 0x240000 = 0x260000` with
-no hidden window; `0x2a0000` with a 256 KiB VGA extra), or fallback `0x250000`
-+ VGA extra when a register is unreadable (`0x350000` for an unreadable VGA
-register); tag 0 `[0, detail, 0, 0]` on failure, including detail 6 for a
-reserved region reaching 1 MiB),
+(the derived reserved region includes the conservative `_nv044084rm` maximum
+`0x40000` console top extra because the `OBJDISP+0x1068` slot binding and GPU
+console flags are not derived pre-GSP; EVO display prefix `0x8000` -> baseline
+`0x60000 + 0x240000 = 0x2a0000` with no hidden window; `0x2e0000` with a
+256 KiB VGA extra), or fallback `0x290000` with no VGA extra / `0x390000` for
+an unreadable VGA register when a register is unreadable; tag 0 `[0, detail,
+0, 0]` on failure, including detail 6 for a reserved region reaching 1 MiB),
 `PreGspPub` tag 1 `[fb_bytes, local_bytes, aperture_bytes]` (on a flat mock
 4 GiB board with the 256 MiB GP107 reserve, `local_bytes = 3840 MiB - 256 KiB`
 for the VGA/display aperture; real discovery also subtracts both WPR ranges and

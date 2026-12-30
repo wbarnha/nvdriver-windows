@@ -750,6 +750,18 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
       `0x2a0000` with 256 KiB VGA extra). Host tests updated: `display_plan`
       internal/VGA/reserved-range tests, `gp106` EVO-prefix case, miniport
       contracts (`0x260000`, `0x2a0000`, fallback `0x350000`/`0x250000`).
+    - Stage F display-console maximum top extra included conservatively (`[V]`
+      host-tested): `_nv044084rm` reads console size/alignment from
+      `OBJDISP+0x1068`, rejects sizes >0x40000, inserts bottom `[0,size)` when
+      `GPU+0x990` set, and adds size to `MemorySystem+0x1388` when `GPU+0x98e`
+      set. Slot binding/GPU flags not derived pre-GSP, so
+      `PASCAL_EVO_CONSOLE_MAX_BYTES=0x40000` is added to derived reserved extra
+      and unreadable-register fallback; bottom `[0,size)` remains covered by
+      fixed 256 KiB `VGA_DISPLAY_RANGE`. Baseline `0x20000+0x40000=0x60000`
+      reserved + 0x240000 ISO = 0x2a0000; 256 KiB VGA extra -> 0x2e0000;
+      fallback 0x290000 (no VGA extra) / 0x390000 (unreadable VGA). Tests
+      updated: `display_plan` reserved/conservative ranges, miniport contracts
+      (`0x2a0000`, `0x2e0000`, `0x390000`, `0x290000`, huge extra -> Display 6).
     - Stage F hardware GPU UUID wiring (`[V]` host-tested behind `Trial\PreGspPublish`):
       `pre_gsp_publish` now calls `complete_pre_gsp_gpu_init` instead of passing `[0; 16]`.
       `dxgk::pre_gsp_gpu_uuid` reads the nine silicon fuse + PMC boot words through BAR0
@@ -1132,6 +1144,18 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
   `contracts::pre_gsp_stage_f_excludes_post_display_console_range_and_fails_closed`,
   Python stage-Pascal 31 / install-driver 25 cases, release `.sys` 878,080 bytes
   SHA-256 `e28cdf99fe7a86bbcfc6e3d31fe04d996e09b484131d1f818f4e87aca56bc201`, PE gate
+  `passed: true`, largest stack 1016 B, 0 SIMD, 0 errors; kernel build has only the
+  pre-existing LNK4216 linker-info warning). `Trial\PreGspStageERun`,
+  `Trial\PreGspStageE`, `Trial\PreGspPublish`, `Trial\PreGspIntr` and
+  `Trial\PreGspGrOwn` remain host-tested only and are not enabled on the dock.
+- Validation after conservative display-console maximum top extra (`[V]`,
+  `target\validate-after-pascal-console-max.log`): `tools\validate_all.ps1` with
+  LLVM on `PATH` **ALL 6/6 GATES PASSED** (fmt, clippy `-D warnings`, workspace lib
+  6151 passed / 164 ignored incl. updated `display_plan` tests, miniport 530 tests
+  incl. updated
+  `contracts::pre_gsp_stage_f_excludes_post_display_console_range_and_fails_closed`,
+  Python stage-Pascal 31 / install-driver 25 cases, release `.sys` 878,080 bytes
+  SHA-256 `04aeae89e7a887c6f84c668ed962b08fd3a14b8eb900dffaaed16154285195ee`, PE gate
   `passed: true`, largest stack 1016 B, 0 SIMD, 0 errors; kernel build has only the
   pre-existing LNK4216 linker-info warning). `Trial\PreGspStageERun`,
   `Trial\PreGspStageE`, `Trial\PreGspPublish`, `Trial\PreGspIntr` and

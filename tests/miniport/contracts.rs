@@ -5155,9 +5155,10 @@ fn pre_gsp_stage_f_excludes_post_display_console_range_and_fails_closed() {
         physical_address: BAR1_PA + 0x0100_0000,
     };
     // EVO display prefix 0x8000 + BAR1/BAR2 blocks + BAR2 levels with zero
-    // hidden window: pre-init 0x1e000 -> 0x20000 reserved region, plus the
-    // 4-head ISO heap 0x240000 = 0x260000.
-    let internal = 0x26_0000u64;
+    // hidden window: pre-init 0x1e000 -> 0x20000 aligned, plus the
+    // conservative 0x40000 console top extra = 0x60000 reserved, plus the
+    // 4-head ISO heap 0x240000 = 0x2a0000.
+    let internal = 0x2a_0000u64;
     let (plan, _owner) = PreGspRuntime::prepare_owned_with_display(
         &mut mapped,
         BAR1_BYTES,
@@ -5217,7 +5218,7 @@ fn pre_gsp_stage_f_excludes_post_display_console_range_and_fails_closed() {
     .unwrap();
     assert_eq!(
         plan.memory.excluded_bytes,
-        wddm_plan::VGA_DISPLAY_BYTES + 0x2a_0000
+        wddm_plan::VGA_DISPLAY_BYTES + 0x2e_0000
     );
 
     // Fused-off/headless display: no internal display reservation and the VGA
@@ -5250,12 +5251,12 @@ fn pre_gsp_stage_f_excludes_post_display_console_range_and_fails_closed() {
     .unwrap();
     assert_eq!(
         plan.memory.excluded_bytes,
-        wddm_plan::VGA_DISPLAY_BYTES + 0x35_0000
+        wddm_plan::VGA_DISPLAY_BYTES + 0x39_0000
     );
 
     // An unreadable fault-buffer entry register also falls back to the
-    // conservative 0x248000 display-instance + ISO-heap range, rounded to
-    // 64 KiB (0x250000).
+    // conservative 0x248000 display-instance + ISO-heap + 0x40000 console
+    // range, rounded to 64 KiB (0x290000).
     nv_win_core::gpu::MmioAccess::write32(&mut mapped, 0x0061_9f04, 0);
     nv_win_core::gpu::MmioAccess::write32(&mut mapped, 0x0000_2a78, u32::MAX);
     let (plan, _owner) = PreGspRuntime::prepare_owned_with_display(
@@ -5271,7 +5272,7 @@ fn pre_gsp_stage_f_excludes_post_display_console_range_and_fails_closed() {
     .unwrap();
     assert_eq!(
         plan.memory.excluded_bytes,
-        wddm_plan::VGA_DISPLAY_BYTES + 0x25_0000
+        wddm_plan::VGA_DISPLAY_BYTES + 0x29_0000
     );
     nv_win_core::gpu::MmioAccess::write32(&mut mapped, 0x0000_2a78, 0);
 
