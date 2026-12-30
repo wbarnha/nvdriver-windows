@@ -103,9 +103,55 @@ pub(crate) enum StageFError {
     /// WDDM POST-display/console reservation geometry or range failure:
     /// 1 invalid geometry, 2 arithmetic overflow, 3 outside BAR1, 4 outside
     /// reported VRAM, 5 unreadable display fuse, 6 GP106/Pascal reserved-region
-    /// derivation failure, 7 BAR1 is not in physical mode, 8 the system did not
-    /// answer the POST display query.
+    /// derivation failure (including an aligned reserved region reaching the
+    /// 1 MiB refusal), 7 BAR1 is not in physical mode, 8 the system did not
+    /// answer the POST display query, 9 an essential reservation register
+    /// (`0x619f04` or `0x2a78`) did not answer.
     Display(u32),
+}
+
+/// Test-only root-replacement failure injection points. Production builds
+/// compile [`injected_failure`] to `false`.
+pub(crate) const ROOT_FAIL_VRAM_ALLOC: u32 = 1;
+pub(crate) const ROOT_FAIL_PDE_WRITE: u32 = 2;
+pub(crate) const ROOT_FAIL_GR_PREPARE: u32 = 3;
+pub(crate) const ROOT_FAIL_ROOT_SHIM: u32 = 4;
+pub(crate) const ROOT_FAIL_POSTED_FLUSH: u32 = 5;
+pub(crate) const ROOT_FAIL_PDB_INVALIDATE: u32 = 6;
+pub(crate) const ROOT_FAIL_CHANNEL_REBIND: u32 = 7;
+pub(crate) const ROOT_FAIL_ROOT_MAP: u32 = 8;
+
+pub(crate) fn injected_failure(step: u32) -> bool {
+    #[cfg(test)]
+    {
+        root_failure::take(step)
+    }
+    #[cfg(not(test))]
+    {
+        let _ = step;
+        false
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod root_failure {
+    use core::cell::Cell;
+    std::thread_local! {
+        static NEXT: Cell<u32> = const { Cell::new(0) };
+    }
+    pub(crate) fn fail_next(step: u32) {
+        NEXT.with(|next| next.set(step));
+    }
+    pub(crate) fn take(step: u32) -> bool {
+        NEXT.with(|next| {
+            if next.get() == step {
+                next.set(0);
+                true
+            } else {
+                false
+            }
+        })
+    }
 }
 
 fn display_error_detail(error: display_plan::Error) -> u32 {
@@ -115,14 +161,18 @@ fn display_error_detail(error: display_plan::Error) -> u32 {
         display_plan::Error::OutsideBar1 => 3,
         display_plan::Error::OutsideFramebuffer => 4,
         display_plan::Error::ReservedRegion => 6,
+        display_plan::Error::UnreadableRegister => 9,
     }
 }
 
 /// Reads the Pascal EVO VGA-workspace base (`0x619f04`) and GP106 fault-buffer
 /// entry count (`0x2a78`), logs `PreGspVga`/`PreGspResv`, and returns the
-/// top-of-VRAM display reservation: the GP106 reserved-region chain (with the
-/// maximum `0x40000` console top extra) plus the 4-head ISO heap. The layout is
-/// derived from both words, so an unreadable one refuses publication.
+/// top-of-VRAM display reservation. Readable words use the GP106
+/// reserved-region chain (derived reserved region + 4-head ISO heap, with the
+/// conservative `0x40000` console top extra and the 1 MiB reserved-region
+/// refusal). An unreadable register word fails publication closed
+/// (`Display(9)`): no fallback can prove it covers every supported hidden BAR2
+/// window and alignment requirement.
 #[inline(never)]
 fn pascal_evo_display_reservation(
     bar0: &MappedBar0,
@@ -132,20 +182,42 @@ fn pascal_evo_display_reservation(
         nv_win_core::gpu::MmioAccess::read32(bar0, display_plan::PASCAL_EVO_VGA_WORKSPACE_BASE);
     let raw_fault =
         nv_win_core::gpu::MmioAccess::read32(bar0, nv_win_core::mmu::gp106::FAULT_BUFFER_ENTRIES);
-    if display_plan::vga_register_unreadable(raw_vga)
-        || display_plan::vga_register_unreadable(raw_fault)
-    {
+    let vga_unreadable = display_plan::vga_register_unreadable(raw_vga);
+    let fault_unreadable = display_plan::vga_register_unreadable(raw_fault);
+    let vga_extra = if vga_unreadable {
+        crate::klog::record(b"PreGspVga", 0, u64::from(raw_vga), 0, 0);
+        None
+    } else {
+        match display_plan::pascal_evo_vga_workspace_extra_bytes(fb_bytes, raw_vga) {
+            Ok(extra) => {
+                crate::klog::record(b"PreGspVga", 1, u64::from(raw_vga), extra, 0);
+                Some(extra)
+            }
+            Err(error) => {
+                crate::klog::record(
+                    b"PreGspVga",
+                    0,
+                    u64::from(raw_vga),
+                    0,
+                    u64::from(display_error_detail(error)),
+                );
+                return Err(error);
+            }
+        }
+    };
+    if vga_unreadable || fault_unreadable {
         crate::klog::record(
             b"PreGspResv",
             0,
             u64::from(raw_fault),
-            u64::from(raw_vga),
-            1,
+            u64::from(vga_unreadable),
+            u64::from(display_error_detail(
+                display_plan::Error::UnreadableRegister,
+            )),
         );
-        return Err(display_plan::Error::ReservedRegion);
+        return Err(display_plan::Error::UnreadableRegister);
     }
-    let vga_extra = display_plan::pascal_evo_vga_workspace_extra_bytes(fb_bytes, raw_vga);
-    crate::klog::record(b"PreGspVga", 1, u64::from(raw_vga), vga_extra, 0);
+    let vga_extra = vga_extra.unwrap_or(0);
     match display_plan::pascal_evo_reserved_display_range(fb_bytes, raw_fault, vga_extra) {
         Ok((range, reserved)) => {
             crate::klog::record(
@@ -1227,12 +1299,17 @@ impl PreGspRuntime {
     }
 
     /// Adapter-wide recovery of a removed device: nothing is left that could
-    /// read or write memory, so only the software records are ended.
-    /// `settle` must end every fence they hold; they are dropped after it.
-    pub(crate) fn end_removed(&mut self, settle: impl FnOnce(&NewestFences)) {
+    /// read or write memory, so only the software records are ended. The
+    /// synchronized commit must succeed before pending fences are cleared; on
+    /// failure the pending records and scheduler state stay intact for a retry
+    /// and the caller must not report a successful reset.
+    pub(crate) fn end_removed(&mut self, commit: impl FnOnce(&NewestFences) -> bool) -> bool {
         let _guard = unsafe { (&*(&raw const self.lock)).lock_raise_to_dpc() };
-        settle(&self.newest_fences_locked());
+        if !commit(&self.newest_fences_locked()) {
+            return false;
+        }
         self.pending_len = 0;
+        true
     }
 
     fn newest_fences_locked(&self) -> NewestFences {
@@ -1338,6 +1415,9 @@ impl PreGspRuntime {
     ) -> Result<FbAllocation, StageFError> {
         if !self.published || self.owner.is_empty() {
             return Err(StageFError::NotPublished);
+        }
+        if injected_failure(ROOT_FAIL_VRAM_ALLOC) {
+            return Err(StageFError::Reserve);
         }
         let mut lease = self
             .owner
@@ -1699,6 +1779,9 @@ impl PreGspRuntime {
     ) -> Result<(), StageFError> {
         if !self.gr.owned {
             return Ok(());
+        }
+        if injected_failure(ROOT_FAIL_GR_PREPARE) {
+            return Err(StageFError::Root(7));
         }
         let tables_fb = self.root_tables[table_index].tables_fb;
         let channel = self.roots[slot_index].channel;
@@ -2121,13 +2204,80 @@ impl PreGspRuntime {
         }
     }
 
+    /// Aborts a failed root replacement after [`Self::begin_root_replacement`]:
+    /// stops the channel when bound (a failed stop leaves it bound and
+    /// quarantined), retires the slot's root claim and table reference without
+    /// touching any former WDDM root page, and leaves the slot disabled, not
+    /// accepting and with no current root. Shared tables stay live for other
+    /// claiming contexts and lose only this slot's mappings once its channel is
+    /// no longer bound. A later successful SetRootPageTable recovers the slot.
+    #[inline(never)]
+    pub(crate) fn abort_root_replacement(
+        &mut self,
+        bar0: &mut MappedBar0,
+        handle: u32,
+    ) -> Result<(), StageFError> {
+        let Some(index) = self.handle_index(handle) else {
+            return Ok(());
+        };
+        let stop_result = if self.roots[index].bound {
+            self.stop_slot(bar0, index)
+        } else {
+            Ok(())
+        };
+        let _guard = unsafe { (&*(&raw const self.lock)).lock_raise_to_dpc() };
+        let Some(index) = self.handle_index(handle) else {
+            return stop_result;
+        };
+        let slot = self.roots[index];
+        self.roots[index].accepting = false;
+        self.roots[index].enabled = false;
+        self.drop_root_claim(index);
+        if slot.tables_fb != 0
+            && let Some(table_index) = self
+                .root_tables
+                .iter()
+                .position(|table| table.used && table.tables_fb == slot.tables_fb)
+        {
+            let table = self.root_tables[table_index];
+            self.root_tables[table_index].users = table.users.saturating_sub(1);
+            if self.root_tables[table_index].live_users == 0 {
+                self.root_tables[table_index].retired = true;
+            }
+            // A shared table still belongs to other live contexts: drop this
+            // channel's per-channel entries only after the channel stopped.
+            if !self.roots[index].bound && !self.root_tables[table_index].retired {
+                if table.gr_tables_fb != 0 && slot.gr_ctx_fb != 0 && slot.gr_ctx_bytes != 0 {
+                    let _ = crate::pascal_mmu::clear_gr_context(
+                        bar0,
+                        table.tables_fb,
+                        table.gr_tables_fb,
+                        slot.channel,
+                    );
+                }
+                let _ = crate::pascal_mmu::clear_slot_mappings(bar0, table.tables_fb, slot.channel);
+            }
+        }
+        // Never leave the failed slot pointing at a former WDDM root or its
+        // table set: a stale physical address must not authorize reuse.
+        self.roots[index].root_pa = 0;
+        self.roots[index].tables_fb = 0;
+        self.roots[index].claims_root = false;
+        stop_result
+    }
+
     /// Last step of a root update: the channel is enabled in CCSR and on the
-    /// published runlist.
+    /// published runlist, with a claimed root table.
     pub(crate) fn open_submissions(&mut self, handle: u32) -> Result<(), StageFError> {
         let _guard = unsafe { (&*(&raw const self.lock)).lock_raise_to_dpc() };
         let index = self.handle_index(handle).ok_or(StageFError::Root(2))?;
         let slot = &mut self.roots[index];
-        if !slot.bound || !slot.enabled {
+        if !slot.bound
+            || !slot.enabled
+            || !slot.claims_root
+            || slot.root_pa == 0
+            || slot.tables_fb == 0
+        {
             return Err(StageFError::Root(6));
         }
         slot.accepting = true;
@@ -2164,7 +2314,16 @@ impl PreGspRuntime {
         let Some(index) = self.slot_index(system, handle) else {
             return Err(StageFError::Root(2));
         };
-        self.roots[index].root_pa = root_pa;
+        if self.roots[index].root_pa != 0
+            && (self.roots[index].root_pa != root_pa
+                || self.roots[index].tables_fb == 0
+                || !self.roots[index].claims_root)
+        {
+            return Err(StageFError::Root(1));
+        }
+        if self.roots[index].root_pa == 0 {
+            self.roots[index].root_pa = root_pa;
+        }
         self.roots[index].entries = entries;
         if !self.roots[index].bound {
             self.roots[index].put = 0;

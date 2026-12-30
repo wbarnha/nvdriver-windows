@@ -1826,6 +1826,81 @@ fn quarantined_channel_root_is_not_reused_for_a_reused_physical_address() {
 }
 
 #[test]
+fn gpfifo_ring_wraparound_preserves_entries_and_rejects_full_ring() {
+    use nv_win_core::fifo::pascal_channel;
+    use nv_win_core::gpu::MmioAccess;
+    let (mut runtime, mut mapped) = runtime_with_bound_system_channel(0x1234_5000);
+    runtime.open_submissions(0).unwrap();
+    let pr = |address: u64| 0x0070_0000u32 + (address & 0xffff) as u32;
+    let system = runtime.root_for_handle(0).unwrap();
+    // Two GPFIFO entries per submission (DMA buffer and its release). With
+    // put=510 and GP_GET=1 exactly two slots are free, so one submission fits
+    // across the ring end and the next is refused as a full ring.
+    runtime.roots[0].put = 510;
+    MmioAccess::write32(&mut mapped, pr(system.userd_fb + 0x88), 1);
+    let wrapped = runtime
+        .submit_gpfifo(&mut mapped, 0, 0x1000, 16, false)
+        .unwrap();
+    assert_eq!(
+        wrapped.gpfifo_offset,
+        510 * pascal_channel::GPFIFO_ENTRY_BYTES
+    );
+    assert_eq!(wrapped.put, 0);
+    assert_eq!(
+        runtime.submit_gpfifo(&mut mapped, 0, 0x2000, 16, false),
+        Err(StageFError::Submit(2))
+    );
+    // After GP_GET wraps to 0, slots 0 and 1 are usable again.
+    MmioAccess::write32(&mut mapped, pr(system.userd_fb + 0x88), 0);
+    let next = runtime
+        .submit_gpfifo(&mut mapped, 0, 0x2000, 16, false)
+        .unwrap();
+    assert_eq!(next.gpfifo_offset, 0);
+    assert_eq!(next.put, 2);
+    let gpfifo_pramin = 0x0070_0000 + (system.gpfifo_fb & 0xffff) as u32;
+    assert_eq!(MmioAccess::read32(&mapped, gpfifo_pramin + 510 * 8), 0x1000);
+    assert_eq!(MmioAccess::read32(&mapped, gpfifo_pramin), 0x2000);
+    let completion_va =
+        nv_win_core::mmu::pascal_wddm::channel_completion_va(system.channel).unwrap();
+    assert_eq!(
+        MmioAccess::read32(&mapped, gpfifo_pramin + 511 * 8),
+        (completion_va + u64::from(pascal_channel::RELEASE_BYTES)) as u32
+    );
+    assert_eq!(
+        MmioAccess::read32(&mapped, gpfifo_pramin + 8),
+        (completion_va + 2 * u64::from(pascal_channel::RELEASE_BYTES)) as u32
+    );
+    runtime.unpublish(&mut mapped).unwrap();
+    unsafe { mapped.unmap() };
+}
+
+#[test]
+fn unpublish_retains_outstanding_hardware_fence_until_channel_stops() {
+    use nv_win_core::gpu::MmioAccess;
+    let (mut runtime, mut mapped) = runtime_with_bound_system_channel(0x1234_5000);
+    runtime.open_submissions(0).unwrap();
+    assert!(matches!(
+        runtime.submit_command_atomic(&mut mapped, 0, 0x4000, 16, 11, 3, 0),
+        Ok(SubmissionOutcome::Submitted(_))
+    ));
+    let free = runtime.owner_free_ranges().to_vec();
+    // The channel is busy, so teardown cannot prove hardware references are
+    // gone: memory, binding and the pending hardware fence are retained.
+    MmioAccess::write32(&mut mapped, 0x0080_0004, 0x1100_0001);
+    assert_eq!(runtime.unpublish(&mut mapped), Err(StageFError::Root(6)));
+    assert!(runtime.published);
+    assert_eq!(runtime.pending_count(), 1);
+    assert_eq!(runtime.owner_free_ranges(), &free[..]);
+    assert!(runtime.root_for_handle(0).unwrap().bound);
+    // Once the channel stops, teardown completes and drops the record.
+    MmioAccess::write32(&mut mapped, 0x0080_0004, 0);
+    runtime.unpublish(&mut mapped).unwrap();
+    assert!(runtime.is_empty());
+    assert_eq!(runtime.pending_count(), 0);
+    unsafe { mapped.unmap() };
+}
+
+#[test]
 fn completion_records_are_ordered_unique_and_never_overwritten() {
     let (mut runtime, mut mapped) = published_runtime(0x0100_0000);
     // Sequence numbers wrap inside this run.

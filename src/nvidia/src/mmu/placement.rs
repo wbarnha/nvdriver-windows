@@ -394,11 +394,19 @@ pub fn init_reserved<const N: usize>(
     usable: &mut u64,
     inputs: BaseInputs,
 ) -> Result<Base, Error> {
+    let checked_up = |value: u64| {
+        value
+            .checked_add(BIG_PAGE - 1)
+            .map(|rounded| rounded & !(BIG_PAGE - 1))
+            .ok_or(Error::Regions)
+    };
     let mut size = inputs.reserved_bytes;
     if inputs.extra_bytes != 0 {
-        size = up(size, BIG_PAGE).wrapping_add(inputs.extra_bytes);
+        size = checked_up(size)?
+            .checked_add(inputs.extra_bytes)
+            .ok_or(Error::Regions)?;
     }
-    size = up(size, BIG_PAGE);
+    size = checked_up(size)?;
     // MemoryManager+320 _nv043823rm.
     if size >= MEGABYTE {
         return Err(Error::Status(0x1a));
@@ -412,7 +420,10 @@ pub fn init_reserved<const N: usize>(
         base = chosen.map_or(0, |index| up(table.regions[index].base, PAGE));
         size = up(size, PAGE);
     } else {
-        let mut top = inputs.megabytes << 20;
+        let mut top = inputs
+            .megabytes
+            .checked_mul(1 << 20)
+            .ok_or(Error::Regions)?;
         if let Some(index) = chosen {
             top = top.min(table.regions[index].limit.wrapping_add(1));
         }

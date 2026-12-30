@@ -158,6 +158,9 @@ impl RootPage {
         if root_pa == 0 || root_pa & 0xfff != 0 {
             return Err(StageFError::Root(1));
         }
+        if crate::stage_f::injected_failure(crate::stage_f::ROOT_FAIL_ROOT_MAP) {
+            return Err(StageFError::Root(5));
+        }
         let ptr = unsafe { crate::nt::MmMapIoSpaceEx(root_pa, 0x1000, crate::nt::PAGE_READWRITE) };
         if ptr.is_null() {
             return Err(StageFError::Root(5));
@@ -170,6 +173,9 @@ impl RootPage {
     /// clears the entry).
     pub(crate) fn write_channel_entry(&mut self, pde: u64) -> Result<(), StageFError> {
         if self.ptr.is_null() {
+            return Err(StageFError::Root(5));
+        }
+        if crate::stage_f::injected_failure(crate::stage_f::ROOT_FAIL_PDE_WRITE) {
             return Err(StageFError::Root(5));
         }
         let index = pascal_wddm::CHANNEL_PD2_INDEX as usize;

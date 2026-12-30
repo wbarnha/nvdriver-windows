@@ -1611,6 +1611,9 @@ fn pre_gsp_level3_updates_preserve_the_private_channel_pde2_entry() {
             size: 0x0100_0000,
         };
         ctx.bar0_map = unsafe { MappedBar0::map(bar) }.expect("mock BAR0");
+        // PRI FIFO space/empty bits for the per-PDB TLB invalidate and CCSR
+        // status already enabled for the host mock.
+        MmioAccess::write32(&mut ctx.bar0_map, 0x0010_0c80, 0x0020_8001);
         MmioAccess::write32(&mut ctx.bar0_map, 0x0080_0004, 0x0000_0001);
         let mut root: DxgkArgSetRootPageTable = unsafe { core::mem::zeroed() };
         // The host MmGetPhysicalAddress mock reports 0x1000 for stack/CPU
@@ -5442,6 +5445,32 @@ const POST_MODE: DxgkDisplayInformation = DxgkDisplayInformation {
     acpi_id: 0x8001_0400,
 };
 
+/// Maps a mock BAR0 in the current POSTed/display-enabled/BAR1-physical state
+/// and installs `info` as the acquired POST display plus its tracked child.
+fn arm_post_display(ctx: &mut WddmAdapterContext, info: DxgkDisplayInformation) {
+    use nv_win_core::gpu::MmioAccess;
+    let bar = nv_win_abi::wddm::PciResourceBar {
+        bar_index: 0,
+        flags: 0,
+        physical_address: 0x2000_0000,
+        size: 0x0080_0000,
+    };
+    ctx.bar0_map = unsafe { MappedBar0::map(bar) }.expect("mock BAR0");
+    ctx.bar1_pa = 0x5000_0000;
+    ctx.bar1_size = 256 << 20;
+    ctx.fb_bytes = 4 << 30;
+    for (offset, value) in [
+        (0x0002_240c, 2),    // devinit completed / POSTed
+        (0x0010_0ce0, 0x2b), // 4 GiB usable VRAM
+        (0x0002_1c04, 0),    // display fuse enabled
+        (0x0000_1704, 0),    // BAR1 in physical mode
+    ] {
+        MmioAccess::write32(&mut ctx.bar0_map, offset, value);
+    }
+    ctx.display.heads[0].connected = info.establishes_display();
+    ctx.post_display = info;
+}
+
 /// No connectivity source exists (no hot-plug or DDC read), so the release
 /// refuses whatever the acquired mode, the requested target or the software
 /// display state say, and leaves the output and the adapter alone.
@@ -5531,6 +5560,121 @@ fn post_display_release_leaves_a_failing_stop_to_stop_device() {
             unsafe { dxgk_ddi_stop_device(from_mut(ctx).cast()) },
             NtStatus::UNSUCCESSFUL.raw()
         );
+        unsafe { ctx.bar0_map.unmap() };
+    });
+}
+
+#[test]
+fn post_display_release_validation_requires_target_and_current_evidence() {
+    use nv_win_core::gpu::MmioAccess;
+    // Target and acquired-mode handling is pure and does not by itself
+    // authorize a handoff.
+    let after_boot = DxgkDisplayInformation {
+        target_id: u32::MAX,
+        acpi_id: 0,
+        ..POST_MODE
+    };
+    assert_eq!(POST_MODE.released(0x1100), Some(POST_MODE));
+    assert_eq!(POST_MODE.released(0x2200), None);
+    let filled = after_boot.released(0x2200).unwrap();
+    assert_eq!((filled.target_id, filled.acpi_id), (0x2200, 0));
+    assert_eq!(after_boot.released(u32::MAX), None);
+    assert_eq!(DxgkDisplayInformation::default().released(0x1100), None);
+    assert_eq!(
+        DxgkDisplayInformation {
+            pitch: 1000,
+            ..POST_MODE
+        }
+        .released(0x1100),
+        None
+    );
+    assert_eq!(
+        DxgkDisplayInformation {
+            color_format: 20,
+            ..POST_MODE
+        }
+        .released(0x1100),
+        None
+    );
+
+    // Valid current evidence passes the future-handoff preflight.
+    with_adapter(|ctx| {
+        arm_post_display(ctx, POST_MODE);
+        assert!(post_display_current(ctx));
+        assert!(DxgkDisplayInformation {
+            target_id: u32::MAX,
+            ..POST_MODE
+        }
+        .establishes_display());
+        unsafe { ctx.bar0_map.unmap() };
+    });
+
+    // Each single broken piece of current evidence must refuse the preflight
+    // and the production release gate still refuses without touching it.
+    let cases: [(&str, fn(&mut WddmAdapterContext)); 9] = [
+        ("disconnected child", |ctx| {
+            ctx.display.heads[0].connected = false;
+        }),
+        ("display fused off", |ctx| {
+            MmioAccess::write32(&mut ctx.bar0_map, 0x0002_1c04, 1);
+        }),
+        ("unreadable display fuse", |ctx| {
+            MmioAccess::write32(&mut ctx.bar0_map, 0x0002_1c04, 0xbadf_1100);
+        }),
+        ("BAR1 block unreadable", |ctx| {
+            MmioAccess::write32(&mut ctx.bar0_map, 0x0000_1704, u32::MAX);
+        }),
+        ("BAR1 translated without published binding", |ctx| {
+            MmioAccess::write32(&mut ctx.bar0_map, 0x0000_1704, 1 << 31);
+        }),
+        ("stale VRAM size", |ctx| {
+            MmioAccess::write32(&mut ctx.bar0_map, 0x0010_0ce0, 0x120);
+        }),
+        ("stale framebuffer address", |ctx| {
+            ctx.post_display.physical_address = 0x4f00_0000;
+        }),
+        ("unreadable VRAM size", |ctx| {
+            MmioAccess::write32(&mut ctx.bar0_map, 0x0010_0ce0, u32::MAX);
+        }),
+        ("device no longer POSTed", |ctx| {
+            MmioAccess::write32(&mut ctx.bar0_map, 0x0002_240c, 0);
+        }),
+    ];
+    for (name, break_state) in cases {
+        with_adapter(|ctx| {
+            arm_post_display(ctx, POST_MODE);
+            break_state(ctx);
+            assert!(!post_display_current(ctx), "{name}");
+            let before = ctx.post_display;
+            assert_eq!(
+                release_post_display(ctx, 0x1100),
+                (NtStatus::NOT_SUPPORTED.raw(), DISPLAY_SENTINEL),
+                "{name}"
+            );
+            assert_eq!(ctx.post_display, before, "{name}: cached info kept");
+            unsafe { ctx.bar0_map.unmap() };
+        });
+    }
+
+    // A cached framebuffer that is valid on the hardware but is not the range
+    // the published plan excluded is stale and must not pass the preflight.
+    with_adapter(|ctx| {
+        publish_with_post_framebuffer(ctx);
+        ctx.bar1_pa = 0x5000_0000;
+        ctx.bar1_size = 256 << 20;
+        ctx.fb_bytes = 4 << 30;
+        ctx.display.heads[0].connected = true;
+        ctx.post_display = DxgkDisplayInformation {
+            physical_address: 0x5200_0000,
+            ..POST_MODE
+        };
+        let before = ctx.post_display;
+        assert!(!post_display_current(ctx));
+        assert_eq!(
+            release_post_display(ctx, 0x1100),
+            (NtStatus::NOT_SUPPORTED.raw(), DISPLAY_SENTINEL)
+        );
+        assert_eq!(ctx.post_display, before);
         unsafe { ctx.bar0_map.unmap() };
     });
 }
@@ -5714,6 +5858,197 @@ fn pre_gsp_driver_allocations_never_intersect_a_reservation() {
             unsafe { mapped.unmap() };
         });
     }
+}
+
+#[test]
+fn pre_gsp_display_reservation_allocations_never_overlap_display_memory() {
+    use nv_win_core::gpu::pre_gsp::display_plan::PostDisplayInfo;
+    use nv_win_core::gpu::pre_gsp::wddm_plan;
+    use nv_win_core::gpu::MmioAccess;
+
+    for (vram_raw, fb_bytes) in [(0x88u32, 2u64 << 30), (0x2b, 4u64 << 30)] {
+        let bar = nv_win_abi::wddm::PciResourceBar {
+            bar_index: 0,
+            flags: 0,
+            physical_address: 0x2000_0000,
+            size: 0x0080_0000,
+        };
+        let mut mapped = unsafe { MappedBar0::map(bar) }.expect("mock BAR0");
+        for (offset, value) in [
+            (0x0002_240c, 2),
+            (0x0010_0ce0, vram_raw),
+            (0x0012_006c, 2),
+            (0x0017_e3f4, 0x401c_0002),
+            // Protected WPR/VPR selectors: the mock returns their own writes,
+            // so discovery sees a protected range inside the VGA aperture.
+            (0x0010_0cd0, 7),
+            (0x0010_0cd4, 5),
+        ] {
+            MmioAccess::write32(&mut mapped, offset, value);
+        }
+        const BAR1_PA: u64 = 0x5000_0000;
+        const BAR1_BYTES: u64 = 256 << 20;
+        // VGA workspace at top - 256 KiB: reserved 0xa0000 + ISO heap
+        // 0x240000 = 0x2e0000 top-of-VRAM display range.
+        let vga = (((fb_bytes - 0x4_0000) >> 16) as u32) << 8 | 0x8;
+        MmioAccess::write32(&mut mapped, 0x0061_9f04, vga);
+        let none = PostDisplayInfo::default();
+        let mut plan = wddm_plan::PublicationPlan::EMPTY;
+        let owner = PreGspRuntime::prepare_owned_with_display(
+            &mut mapped,
+            BAR1_BYTES,
+            16 << 30,
+            None,
+            wddm_plan::GP107_RESERVED_BYTES,
+            BAR1_PA,
+            Some(&none),
+            true,
+            &mut plan,
+        )
+        .unwrap();
+        let display = nv_win_core::mmu::vram::Range {
+            start: fb_bytes - 0x2e_0000,
+            end: fb_bytes,
+        };
+        // WPR/VPR ranges inside the VGA aperture merge without double count.
+        assert_eq!(
+            plan.memory.excluded_bytes,
+            wddm_plan::VGA_DISPLAY_BYTES + 0x2e_0000
+        );
+        assert!(owner
+            .free_ranges()
+            .iter()
+            .all(|&(start, end)| end <= display.start || start >= display.end));
+
+        let mut runtime = PreGspRuntime::default();
+        runtime.activate(&plan, owner).unwrap();
+        let system = runtime.roots()[0];
+        for address in [
+            runtime.userd_pool_fb(),
+            runtime.bar1_fb(),
+            runtime.runlist_fb(),
+            system.shim_fb,
+            system.instance_fb,
+            system.gpfifo_fb,
+            system.userd_fb,
+            system.completion_fb,
+        ] {
+            assert!(
+                address < display.start || address >= display.end,
+                "driver allocation {address:#x} inside display range"
+            );
+        }
+        for _ in 0..256 {
+            let Ok(lease) = runtime.allocate_vram(0x1_0000, 0x1_0000) else {
+                break;
+            };
+            let start = lease.address();
+            let end = start + lease.bytes();
+            assert!(
+                end <= display.start || start >= display.end,
+                "later allocation {start:#x}..{end:#x} inside display range"
+            );
+        }
+        assert!(runtime
+            .owner_free_ranges()
+            .iter()
+            .all(|&(start, end)| end <= display.start || start >= display.end));
+        runtime.unpublish(&mut mapped).unwrap();
+        unsafe { mapped.unmap() };
+    }
+}
+
+#[test]
+fn pre_gsp_display_reservations_merge_overlapping_and_adjacent_without_double_count() {
+    use nv_win_core::gpu::pre_gsp::display_plan::PostDisplayInfo;
+    use nv_win_core::gpu::pre_gsp::wddm_plan;
+    use nv_win_core::gpu::MmioAccess;
+
+    const BAR1_PA: u64 = 0x5000_0000;
+    const FB_BYTES: u64 = 768 << 20;
+    const BAR1_BYTES: u64 = 768 << 20;
+    let bar = nv_win_abi::wddm::PciResourceBar {
+        bar_index: 0,
+        flags: 0,
+        physical_address: 0x2000_0000,
+        size: 0x0080_0000,
+    };
+    let mut mapped = unsafe { MappedBar0::map(bar) }.expect("mock BAR0");
+    for (offset, value) in [
+        (0x0002_240c, 2),
+        (0x0010_0ce0, 0x38), // 3 << (8 + 20) = 768 MiB
+        (0x0012_006c, 2),
+        (0x0017_e3f4, 0x401c_0002),
+        (0x0010_0cd0, 7),
+        (0x0010_0cd4, 5),
+        (0x0061_9f04, 0),
+    ] {
+        MmioAccess::write32(&mut mapped, offset, value);
+    }
+    let display_start = FB_BYTES - 0x2a_0000;
+    // 1024x768 at pitch 1024 -> 0xc0000 bytes inside the top display range.
+    let overlapping = PostDisplayInfo {
+        width: 1024,
+        height: 768,
+        pitch: 1024,
+        color_format: 22,
+        physical_address: BAR1_PA + display_start + 0x10_0000,
+    };
+    assert!(overlapping.physical_address + 0xc_0000 <= BAR1_PA + FB_BYTES);
+    let mut plan = wddm_plan::PublicationPlan::EMPTY;
+    let owner = PreGspRuntime::prepare_owned_with_display(
+        &mut mapped,
+        BAR1_BYTES,
+        16 << 30,
+        None,
+        wddm_plan::GP107_RESERVED_BYTES,
+        BAR1_PA,
+        Some(&overlapping),
+        true,
+        &mut plan,
+    )
+    .unwrap();
+    assert_eq!(
+        plan.memory.excluded_bytes,
+        wddm_plan::VGA_DISPLAY_BYTES + 0x2a_0000
+    );
+    assert!(owner
+        .free_ranges()
+        .iter()
+        .all(|&(start, end)| end <= display_start || start >= FB_BYTES));
+
+    // 1024x1024 at pitch 1024 -> 0x100000 bytes ending exactly at the display
+    // range start: adjacent exclusions merge into one interval.
+    let adjacent = PostDisplayInfo {
+        width: 1024,
+        height: 1024,
+        pitch: 1024,
+        color_format: 22,
+        physical_address: BAR1_PA + display_start - 0x10_0000,
+    };
+    let mut plan = wddm_plan::PublicationPlan::EMPTY;
+    let owner = PreGspRuntime::prepare_owned_with_display(
+        &mut mapped,
+        BAR1_BYTES,
+        16 << 30,
+        None,
+        wddm_plan::GP107_RESERVED_BYTES,
+        BAR1_PA,
+        Some(&adjacent),
+        true,
+        &mut plan,
+    )
+    .unwrap();
+    assert_eq!(
+        plan.memory.excluded_bytes,
+        wddm_plan::VGA_DISPLAY_BYTES + 0x3a_0000
+    );
+    let merged_start = display_start - 0x10_0000;
+    assert!(owner
+        .free_ranges()
+        .iter()
+        .all(|&(start, end)| end <= merged_start || start >= FB_BYTES));
+    unsafe { mapped.unmap() };
 }
 
 #[test]
@@ -5906,29 +6241,55 @@ fn pre_gsp_stage_f_excludes_post_display_console_range_and_fails_closed() {
                 true,
                 &mut wddm_plan::PublicationPlan::default(),
             ),
-            Err(crate::stage_f::StageFError::Display(6))
+            Err(crate::stage_f::StageFError::Display(9))
         ));
     }
     nv_win_core::gpu::MmioAccess::write32(&mut mapped, 0x0000_2a78, 0);
 
-    // A readable VGA workspace base at top - 0xF0000 yields extra 0xF0000;
-    // the derived reserved region reaches 1 MiB and fails closed (Display 6).
-    let vga_huge = (((0x1_0000_0000u64 - 0xF_0000) >> 16) as u32) << 8 | 0x8;
-    nv_win_core::gpu::MmioAccess::write32(&mut mapped, 0x0061_9f04, vga_huge);
-    assert!(matches!(
-        PreGspRuntime::prepare_owned_with_display(
-            &mut mapped,
-            BAR1_BYTES,
-            16 << 30,
-            None,
-            wddm_plan::GP107_RESERVED_BYTES,
-            BAR1_PA,
-            Some(&none),
-            true,
-            &mut wddm_plan::PublicationPlan::default(),
-        ),
-        Err(crate::stage_f::StageFError::Display(6))
-    ));
+    // A readable VGA workspace base at top - 0x90000 yields extra 0x90000;
+    // with console 0x40000 the reserved region is 0xf0000 (< 1 MiB) and the
+    // combined reservation is 0x330000.
+    let vga_max = (((0x1_0000_0000u64 - 0x9_0000) >> 16) as u32) << 8 | 0x8;
+    nv_win_core::gpu::MmioAccess::write32(&mut mapped, 0x0061_9f04, vga_max);
+    let mut plan = wddm_plan::PublicationPlan::EMPTY;
+    let _owner = PreGspRuntime::prepare_owned_with_display(
+        &mut mapped,
+        BAR1_BYTES,
+        16 << 30,
+        None,
+        wddm_plan::GP107_RESERVED_BYTES,
+        BAR1_PA,
+        Some(&none),
+        true,
+        &mut plan,
+    )
+    .unwrap();
+    assert_eq!(
+        plan.memory.excluded_bytes,
+        wddm_plan::VGA_DISPLAY_BYTES + 0x33_0000
+    );
+
+    // A readable VGA workspace base at top - 0xA0000 yields extra 0xA0000;
+    // with console 0x40000 the derived reserved region reaches 1 MiB and
+    // fails closed (Display 6). 0xF0000 is also refused.
+    for offset in [0xa_0000u64, 0xf_0000] {
+        let vga_huge = (((0x1_0000_0000u64 - offset) >> 16) as u32) << 8 | 0x8;
+        nv_win_core::gpu::MmioAccess::write32(&mut mapped, 0x0061_9f04, vga_huge);
+        assert!(matches!(
+            PreGspRuntime::prepare_owned_with_display(
+                &mut mapped,
+                BAR1_BYTES,
+                16 << 30,
+                None,
+                wddm_plan::GP107_RESERVED_BYTES,
+                BAR1_PA,
+                Some(&none),
+                true,
+                &mut wddm_plan::PublicationPlan::default(),
+            ),
+            Err(crate::stage_f::StageFError::Display(6))
+        ));
+    }
     nv_win_core::gpu::MmioAccess::write32(&mut mapped, 0x0061_9f04, 0);
 
     // Malformed POST-display geometry fails closed before any plan is built.
@@ -12386,7 +12747,12 @@ fn pre_gsp_failed_root_replacement_takes_no_work_against_the_old_root() {
             root.segment_offset = 0x3333_3000;
             root.num_entries = 512;
             unsafe { dxgk_ddi_set_root_page_table(from_mut(ctx).cast(), &root) };
-            assert!(ctx.pre_gsp.root_for_handle(0x55).unwrap().bound);
+            let failed = ctx.pre_gsp.root_for_handle(0x55).unwrap();
+            assert!(!failed.accepting && !failed.enabled);
+            assert_eq!((failed.root_pa, failed.tables_fb), (0, 0));
+            assert!(!failed.claims_root);
+            assert_eq!(ctx.pre_gsp.root_entry_for_pa(0x2222_2000), None);
+            assert_eq!(ctx.pre_gsp.root_entry_for_pa(0x3333_3000), None);
             assert_pre_gsp_refuses_work(ctx, raw, 11);
 
             // A complete replacement admits work again, on the new root.
@@ -12420,10 +12786,10 @@ fn pre_gsp_private_entry(ctx: &WddmAdapterContext, handle: u32) -> u64 {
 #[test]
 fn pre_gsp_failed_root_replacement_drops_the_old_root_claim() {
     use nv_win_core::gpu::MmioAccess;
-    // Refused arguments, a busy channel, a runlist update that never completes
-    // and VRAM exhausted before a table set can be built fail before the new
-    // root is attached; the TLB invalidate fails after, so only that case
-    // claims the new root.
+    // Refused arguments, a busy channel, a runlist update that never completes,
+    // VRAM exhausted before a table set can be built, and a failed TLB
+    // invalidate all abort the transition: old and new roots are both retired
+    // and the slot holds no root ownership until a later complete replacement.
     for (segment, register, value, exhaust_vram) in [
         (1u32, 0u32, 0u32, false),
         (0, 0x0080_000c, 0x1100_0001, false),
@@ -12434,6 +12800,7 @@ fn pre_gsp_failed_root_replacement_drops_the_old_root_claim() {
         with_adapter(|ctx| {
             let raw = pre_gsp_running_context(ctx);
             let old = pre_gsp_slot(ctx, 0x55);
+            let old_table = old.tables_fb;
             let good = MmioAccess::read32(&ctx.bar0_map, register);
             let mut hoard = std::vec::Vec::new();
             if exhaust_vram {
@@ -12458,22 +12825,16 @@ fn pre_gsp_failed_root_replacement_drops_the_old_root_claim() {
                 unsafe { dxgk_ddi_set_root_page_table(from_mut(ctx).cast(), &root) };
 
                 let slot = pre_gsp_slot(ctx, 0x55);
-                assert!(!slot.accepting);
+                assert!(!slot.accepting && !slot.enabled);
+                assert_eq!((slot.root_pa, slot.tables_fb), (0, 0));
+                assert!(!slot.claims_root);
                 assert_eq!(ctx.pre_gsp.root_entry_for_pa(0x2222_2000), None);
-                if value == 0 && register != 0 {
-                    assert_eq!(slot.root_pa, 0x3333_3000);
-                    assert_eq!(
-                        ctx.pre_gsp.root_entry_for_pa(0x3333_3000),
-                        Some(pre_gsp_private_entry(ctx, 0x55))
-                    );
-                } else {
-                    assert_eq!(slot.root_pa, old.root_pa);
-                    assert_eq!(slot.tables_fb, old.tables_fb);
-                    assert!(!slot.claims_root);
-                    assert_eq!(ctx.pre_gsp.root_entry_for_pa(0x3333_3000), None);
-                    let table = pre_gsp_tables_of(ctx, 0x55);
-                    assert_eq!((table.users, table.live_users), (1, 0));
-                }
+                assert_eq!(ctx.pre_gsp.root_entry_for_pa(0x3333_3000), None);
+                assert!(ctx
+                    .pre_gsp
+                    .root_tables()
+                    .iter()
+                    .any(|table| { table.used && table.retired && table.tables_fb == old_table }));
                 assert_pre_gsp_refuses_work(ctx, raw, 11);
             }
 
@@ -12499,23 +12860,36 @@ fn pre_gsp_failed_root_replacement_drops_the_old_root_claim() {
 }
 
 #[test]
-fn pre_gsp_failed_runlist_publication_claims_only_the_new_root() {
+fn pre_gsp_failed_runlist_publication_retires_both_roots() {
     use nv_win_core::gpu::MmioAccess;
     with_adapter(|ctx| {
         let raw = pre_gsp_running_context(ctx);
+        let good = MmioAccess::read32(&ctx.bar0_map, 0x0000_2284);
         // An unbound slot skips the suspend, so the last publication is the
         // first one that meets the stuck runlist.
         ctx.pre_gsp.stop_channel(&mut ctx.bar0_map, 0x55).unwrap();
         MmioAccess::write32(&mut ctx.bar0_map, 0x0000_2284, 0x0010_0000);
         pre_gsp_set_root(ctx, raw, 0x3333_3000);
         let slot = pre_gsp_slot(ctx, 0x55);
-        assert!(!slot.accepting && slot.claims_root && slot.root_pa == 0x3333_3000);
+        assert!(!slot.accepting && !slot.enabled);
+        assert_eq!((slot.root_pa, slot.tables_fb), (0, 0));
+        assert!(!slot.claims_root);
         assert_eq!(ctx.pre_gsp.root_entry_for_pa(0x2222_2000), None);
+        assert_eq!(ctx.pre_gsp.root_entry_for_pa(0x3333_3000), None);
+        assert!(ctx.pre_gsp.root_tables().iter().any(|table| {
+            table.used && table.retired && table.root_pa == 0x3333_3000 && table.live_users == 0
+        }));
+        assert_pre_gsp_refuses_work(ctx, raw, 11);
+
+        // Once the runlist answers, a later replacement recovers the slot.
+        MmioAccess::write32(&mut ctx.bar0_map, 0x0000_2284, good);
+        pre_gsp_set_root(ctx, raw, 0x4444_4000);
+        let recovered = pre_gsp_slot(ctx, 0x55);
+        assert!(recovered.accepting && recovered.root_pa == 0x4444_4000);
         assert_eq!(
-            ctx.pre_gsp.root_entry_for_pa(0x3333_3000),
+            ctx.pre_gsp.root_entry_for_pa(0x4444_4000),
             Some(pre_gsp_private_entry(ctx, 0x55))
         );
-        assert_pre_gsp_refuses_work(ctx, raw, 11);
         unsafe { ctx.bar0_map.unmap() };
     });
 }
@@ -12576,9 +12950,14 @@ fn pre_gsp_shared_root_stays_claimed_by_the_context_that_kept_it() {
             root.num_entries = 512;
             for _ in 0..2 {
                 unsafe { dxgk_ddi_set_root_page_table(from_mut(ctx).cast(), &root) };
-                let table = pre_gsp_tables_of(ctx, 0x66);
-                assert_eq!((table.users, table.live_users), (2, 1));
-                assert_eq!(ctx.pre_gsp.root_entry_for_pa(0x2222_2000), Some(table.pde));
+                let shared = pre_gsp_tables_of(ctx, 0x66);
+                // The refused call aborts: the failed slot drops its claim and
+                // reference, while the sibling keeps the shared table live.
+                assert_eq!((shared.users, shared.live_users), (1, 1));
+                assert_eq!(ctx.pre_gsp.root_entry_for_pa(0x2222_2000), Some(shared.pde));
+                let failed = pre_gsp_slot(ctx, 0x55);
+                assert!(!failed.accepting && !failed.claims_root);
+                assert_eq!((failed.root_pa, failed.tables_fb), (0, 0));
             }
             assert!(pre_gsp_slot(ctx, 0x66).accepting);
 
@@ -12606,7 +12985,7 @@ fn pre_gsp_shared_root_stays_claimed_by_the_context_that_kept_it() {
 }
 
 #[test]
-fn pre_gsp_set_root_takes_its_own_table_set_back() {
+fn pre_gsp_set_root_same_root_reuses_table_and_failed_replacement_gets_fresh_one() {
     with_adapter(|ctx| {
         let raw = pre_gsp_running_context(ctx);
         let tables_fb = pre_gsp_slot(ctx, 0x55).tables_fb;
@@ -12618,22 +12997,44 @@ fn pre_gsp_set_root_takes_its_own_table_set_back() {
                 .count()
         };
         let count = used(ctx);
-        // The same root again, after a success and after a refused call.
-        for segment in [0u32, 1] {
-            let mut root: DxgkArgSetRootPageTable = unsafe { core::mem::zeroed() };
-            root.h_context = raw.cast();
-            root.segment_id = segment as _;
-            root.segment_offset = 0x2222_2000;
-            root.num_entries = 512;
-            unsafe { dxgk_ddi_set_root_page_table(from_mut(ctx).cast(), &root) };
-            pre_gsp_set_root(ctx, raw, 0x2222_2000);
-            let slot = pre_gsp_slot(ctx, 0x55);
-            assert!(slot.accepting && slot.claims_root);
-            assert_eq!(slot.tables_fb, tables_fb);
-            assert_eq!(used(ctx), count);
-            let table = pre_gsp_tables_of(ctx, 0x55);
-            assert_eq!((table.users, table.live_users), (1, 1));
-        }
+        // The same root again reuses the slot's own table set.
+        pre_gsp_set_root(ctx, raw, 0x2222_2000);
+        let slot = pre_gsp_slot(ctx, 0x55);
+        assert!(slot.accepting && slot.claims_root);
+        assert_eq!(slot.tables_fb, tables_fb);
+        assert_eq!(used(ctx), count);
+        let table = pre_gsp_tables_of(ctx, 0x55);
+        assert_eq!((table.users, table.live_users), (1, 1));
+
+        // A refused replacement aborts and retires the table set.
+        let mut root: DxgkArgSetRootPageTable = unsafe { core::mem::zeroed() };
+        root.h_context = raw.cast();
+        root.segment_id = 1;
+        root.segment_offset = 0x2222_2000;
+        root.num_entries = 512;
+        unsafe { dxgk_ddi_set_root_page_table(from_mut(ctx).cast(), &root) };
+        let failed = pre_gsp_slot(ctx, 0x55);
+        assert!(!failed.accepting && !failed.claims_root);
+        assert_eq!((failed.root_pa, failed.tables_fb), (0, 0));
+        assert_eq!(ctx.pre_gsp.root_entry_for_pa(0x2222_2000), None);
+        assert!(ctx
+            .pre_gsp
+            .root_tables()
+            .iter()
+            .any(|entry| { entry.used && entry.retired && entry.tables_fb == tables_fb }));
+
+        // Recovery takes a fresh table set for the same physical root.
+        pre_gsp_set_root(ctx, raw, 0x2222_2000);
+        let recovered = pre_gsp_slot(ctx, 0x55);
+        assert!(recovered.accepting && recovered.claims_root);
+        assert_ne!(recovered.tables_fb, tables_fb);
+        assert_eq!(used(ctx), count + 1);
+        assert_eq!(
+            ctx.pre_gsp.root_entry_for_pa(0x2222_2000),
+            Some(pre_gsp_private_entry(ctx, 0x55))
+        );
+        let table = pre_gsp_tables_of(ctx, 0x55);
+        assert_eq!((table.users, table.live_users), (1, 1));
         unsafe { ctx.bar0_map.unmap() };
     });
 }
@@ -12651,6 +13052,7 @@ fn pre_gsp_failed_replacement_leaves_later_updates_of_the_old_root_alone() {
             size: 0x0100_0000,
         };
         ctx.bar0_map = unsafe { MappedBar0::map(bar) }.expect("mock BAR0");
+        MmioAccess::write32(&mut ctx.bar0_map, 0x0010_0c80, 0x0020_8001);
         MmioAccess::write32(&mut ctx.bar0_map, 0x0080_0004, 0x0000_0001);
         let mut root: DxgkArgSetRootPageTable = unsafe { core::mem::zeroed() };
         // The MmGetPhysicalAddress mock reports 0x1000 for CPU pointers.
@@ -12661,6 +13063,7 @@ fn pre_gsp_failed_replacement_leaves_later_updates_of_the_old_root_alone() {
         root.segment_offset = 0x3000;
         root.segment_id = 1;
         unsafe { dxgk_ddi_set_root_page_table(from_mut(ctx).cast(), &root) };
+        assert_eq!(ctx.pre_gsp.root_entry_for_pa(0x1000), None);
 
         // The old page may now be any root: VidMm's entry is written as given.
         let entries = [DxgkPte {
@@ -12691,6 +13094,214 @@ fn pre_gsp_failed_replacement_leaves_later_updates_of_the_old_root_alone() {
             0
         );
         assert_eq!(out[3], 0);
+        unsafe { ctx.bar0_map.unmap() };
+    });
+}
+
+#[test]
+fn pre_gsp_root_injection_points_retire_ownership_and_recover() {
+    use crate::stage_f::{
+        ROOT_FAIL_CHANNEL_REBIND, ROOT_FAIL_PDB_INVALIDATE, ROOT_FAIL_PDE_WRITE,
+        ROOT_FAIL_POSTED_FLUSH, ROOT_FAIL_ROOT_MAP, ROOT_FAIL_ROOT_SHIM, ROOT_FAIL_VRAM_ALLOC,
+    };
+    for step in [
+        ROOT_FAIL_ROOT_MAP,
+        ROOT_FAIL_VRAM_ALLOC,
+        ROOT_FAIL_PDE_WRITE,
+        ROOT_FAIL_ROOT_SHIM,
+        ROOT_FAIL_POSTED_FLUSH,
+        ROOT_FAIL_PDB_INVALIDATE,
+        ROOT_FAIL_CHANNEL_REBIND,
+    ] {
+        with_adapter(|ctx| {
+            let raw = pre_gsp_running_context(ctx);
+            let old_table = pre_gsp_slot(ctx, 0x55).tables_fb;
+            crate::stage_f::root_failure::fail_next(step);
+            pre_gsp_set_root(ctx, raw, 0x3333_3000);
+            let failed = pre_gsp_slot(ctx, 0x55);
+            assert!(!failed.accepting && !failed.enabled, "step {step}");
+            assert_eq!((failed.root_pa, failed.tables_fb), (0, 0), "step {step}");
+            assert!(!failed.claims_root, "step {step}");
+            assert_eq!(
+                ctx.pre_gsp.root_entry_for_pa(0x2222_2000),
+                None,
+                "step {step}"
+            );
+            assert_eq!(
+                ctx.pre_gsp.root_entry_for_pa(0x3333_3000),
+                None,
+                "step {step}"
+            );
+            assert!(
+                ctx.pre_gsp.root_tables().iter().any(|table| {
+                    table.used
+                        && table.retired
+                        && table.tables_fb == old_table
+                        && table.live_users == 0
+                }),
+                "step {step}: old table retired"
+            );
+            assert_pre_gsp_refuses_work(ctx, raw, 11);
+
+            // A subsequent successful SetRootPageTable recovers the same slot.
+            pre_gsp_set_root(ctx, raw, 0x3333_3000);
+            let recovered = pre_gsp_slot(ctx, 0x55);
+            assert!(
+                recovered.bound
+                    && recovered.enabled
+                    && recovered.accepting
+                    && recovered.claims_root,
+                "step {step}"
+            );
+            assert_eq!(recovered.root_pa, 0x3333_3000, "step {step}");
+            assert_eq!(
+                ctx.pre_gsp.root_entry_for_pa(0x3333_3000),
+                Some(pre_gsp_private_entry(ctx, 0x55)),
+                "step {step}"
+            );
+            pre_gsp_submit(ctx, raw, 12, 16);
+            assert_eq!(
+                pre_gsp_slot(ctx, 0x55).put,
+                recovered.put + 2,
+                "step {step}: submissions resume on the recovered root"
+            );
+            unsafe { ctx.bar0_map.unmap() };
+        });
+    }
+}
+
+#[test]
+fn pre_gsp_root_gr_prepare_failure_retires_ownership_and_recovers() {
+    use nv_win_core::gpu::pre_gsp::{gr_boot, gr_plan::GrPlan};
+    with_adapter(|ctx| {
+        let raw = pre_gsp_running_context(ctx);
+        let old_table = pre_gsp_slot(ctx, 0x55).tables_fb;
+        let plan = GrPlan {
+            total_bytes: 0x26c000,
+            golden_ctx_bytes: 0x20_0000,
+            ..GrPlan::EMPTY
+        };
+        let bytes = plan.mapped_bytes() + plan.page_table_bytes().unwrap();
+        let vram = ctx.pre_gsp.allocate_vram(bytes, 0x1000).unwrap();
+        let sizes = gr_boot::GrContextSizes {
+            main: 0x2000,
+            zcull: 0x1000,
+            pm: 0x1000,
+            preempt: 0x1000,
+        };
+        let topology = nv_win_core::gpu::gp106_gr_init::Topology::EMPTY;
+        ctx.pre_gsp
+            .retain_gr(plan, vram, gr_boot::MmuState::EMPTY, sizes, topology, 7)
+            .unwrap();
+
+        crate::stage_f::root_failure::fail_next(crate::stage_f::ROOT_FAIL_GR_PREPARE);
+        pre_gsp_set_root(ctx, raw, 0x3333_3000);
+        let failed = pre_gsp_slot(ctx, 0x55);
+        assert!(!failed.accepting && !failed.enabled);
+        assert_eq!((failed.root_pa, failed.tables_fb), (0, 0));
+        assert!(!failed.claims_root);
+        assert_eq!(ctx.pre_gsp.root_entry_for_pa(0x2222_2000), None);
+        assert_eq!(ctx.pre_gsp.root_entry_for_pa(0x3333_3000), None);
+        assert!(ctx.pre_gsp.root_tables().iter().any(|table| {
+            table.used && table.retired && table.tables_fb == old_table && table.live_users == 0
+        }));
+
+        // Recovery prepares the GR mapping on a fresh table set.
+        pre_gsp_set_root(ctx, raw, 0x4444_4000);
+        let recovered = pre_gsp_slot(ctx, 0x55);
+        assert!(
+            recovered.accepting
+                && recovered.claims_root
+                && recovered.gr_ctx_ready
+                && recovered.root_pa == 0x4444_4000
+        );
+        assert_eq!(
+            ctx.pre_gsp.root_entry_for_pa(0x4444_4000),
+            Some(pre_gsp_private_entry(ctx, 0x55))
+        );
+        unsafe { ctx.bar0_map.unmap() };
+    });
+}
+
+#[test]
+fn pre_gsp_failed_root_replacement_preserves_shared_roots_and_fresh_reuse() {
+    with_adapter(|ctx| {
+        let raw = pre_gsp_running_context(ctx);
+        nv_win_core::gpu::MmioAccess::write32(&mut ctx.bar0_map, 0x0080_0014, 1);
+        let _other = pre_gsp_second_context(ctx, 0x66, 4, 0x2222_2000);
+        let shared = pre_gsp_tables_of(ctx, 0x66);
+        assert_eq!((shared.users, shared.live_users), (2, 2));
+        let shared_pde = ctx.pre_gsp.root_entry_for_pa(0x2222_2000).unwrap();
+
+        crate::stage_f::root_failure::fail_next(crate::stage_f::ROOT_FAIL_ROOT_SHIM);
+        pre_gsp_set_root(ctx, raw, 0x3333_3000);
+        let failed = pre_gsp_slot(ctx, 0x55);
+        assert!(!failed.accepting && !failed.enabled && !failed.claims_root);
+        assert_eq!((failed.root_pa, failed.tables_fb), (0, 0));
+        // The shared table stays owned by the other live context.
+        let still_shared = ctx
+            .pre_gsp
+            .root_tables()
+            .iter()
+            .find(|table| table.tables_fb == shared.tables_fb)
+            .copied()
+            .unwrap();
+        assert!(still_shared.used && !still_shared.retired);
+        assert_eq!((still_shared.users, still_shared.live_users), (1, 1));
+        assert_eq!(ctx.pre_gsp.root_entry_for_pa(0x2222_2000), Some(shared_pde));
+        assert_eq!(ctx.pre_gsp.root_entry_for_pa(0x3333_3000), None);
+        let other_slot = pre_gsp_slot(ctx, 0x66);
+        assert!(other_slot.accepting && other_slot.claims_root);
+
+        // Recovery can rejoin the shared root and restores its live count.
+        pre_gsp_set_root(ctx, raw, 0x2222_2000);
+        let recovered = pre_gsp_slot(ctx, 0x55);
+        assert!(recovered.accepting && recovered.claims_root);
+        assert_ne!(ctx.pre_gsp.root_entry_for_pa(0x2222_2000), None);
+        let rejoined = ctx
+            .pre_gsp
+            .root_tables()
+            .iter()
+            .find(|table| table.tables_fb == shared.tables_fb)
+            .copied()
+            .unwrap();
+        assert_eq!((rejoined.users, rejoined.live_users), (2, 2));
+        unsafe { ctx.bar0_map.unmap() };
+    });
+
+    // A reused physical root address after a failed replacement gets a fresh
+    // table set; the retired old set is never matched again.
+    with_adapter(|ctx| {
+        let raw = pre_gsp_running_context(ctx);
+        let old_table = pre_gsp_slot(ctx, 0x55).tables_fb;
+        crate::stage_f::root_failure::fail_next(crate::stage_f::ROOT_FAIL_POSTED_FLUSH);
+        pre_gsp_set_root(ctx, raw, 0x3333_3000);
+        assert_eq!(ctx.pre_gsp.root_entry_for_pa(0x2222_2000), None);
+        assert!(ctx
+            .pre_gsp
+            .root_tables()
+            .iter()
+            .any(|table| { table.used && table.retired && table.tables_fb == old_table }));
+
+        nv_win_core::gpu::MmioAccess::write32(&mut ctx.bar0_map, 0x0080_0014, 1);
+        let _reused = pre_gsp_second_context(ctx, 0x77, 4, 0x2222_2000);
+        let slot = pre_gsp_slot(ctx, 0x77);
+        assert!(slot.accepting && slot.claims_root);
+        assert_ne!(slot.tables_fb, old_table);
+        assert_eq!(
+            ctx.pre_gsp.root_entry_for_pa(0x2222_2000),
+            Some(crate::host::io_page_word(0x2222_2000, 3))
+        );
+        assert!(ctx
+            .pre_gsp
+            .root_tables()
+            .iter()
+            .any(|table| { table.used && table.retired && table.tables_fb == old_table }));
+        // The failed context recovers by joining the fresh shared table.
+        pre_gsp_set_root(ctx, raw, 0x2222_2000);
+        let recovered = pre_gsp_slot(ctx, 0x55);
+        assert!(recovered.accepting && recovered.tables_fb == slot.tables_fb);
+        let _ = _reused;
         unsafe { ctx.bar0_map.unmap() };
     });
 }
@@ -12781,7 +13392,7 @@ fn pre_gsp_release(ctx: &mut WddmAdapterContext, handle: u32, value: u32) {
 /// The GPU executed the first `count` DMA buffers of context 0x55. Each one is
 /// its GPFIFO entry and the release behind it; payloads count from 1.
 fn pre_gsp_consume(ctx: &mut WddmAdapterContext, count: u32) {
-    pre_gsp_fetch(ctx, 0x55, 2 * count % 512);
+    pre_gsp_fetch(ctx, 0x55, count.wrapping_mul(2) % 512);
     pre_gsp_release(ctx, 0x55, count);
 }
 
@@ -14224,7 +14835,7 @@ fn set_synchronization(
 }
 
 #[test]
-fn pre_gsp_removed_adapter_reset_ends_every_fence_however_synchronization_behaves() {
+fn pre_gsp_removed_adapter_reset_propagates_sync_failure_and_recovers() {
     for sync in [
         Synchronization::Works,
         Synchronization::Refused,
@@ -14245,12 +14856,36 @@ fn pre_gsp_removed_adapter_reset_ends_every_fence_however_synchronization_behave
             // Submissions after the removal have no record.
             pre_gsp_submit(ctx, raw, 12, 16);
             pre_gsp_submit_on(ctx, other, 4, 1, 16);
+            let sync_callback = ctx.dxgk_interface.dxgk_cb_synchronize_execution;
             set_synchronization(ctx, &mut trace, sync);
             let epoch = ctx.pre_gsp.reset_epoch().load(Ordering::Acquire);
             let before = device_accesses();
             assert_eq!(ctx.pre_gsp.bar1_window_word(0), None);
+            let works = matches!(sync, Synchronization::Works);
+            if !works {
+                // Failed synchronized retirement propagates failure, keeps
+                // pending records and lanes, and does not advance the epoch.
+                assert_eq!(
+                    unsafe { reset_from_timeout(from_mut(ctx).cast()) },
+                    NtStatus::UNSUCCESSFUL.raw(),
+                    "{sync:?}"
+                );
+                assert_eq!(ctx.pre_gsp.pending_count(), 2, "{sync:?}");
+                assert_eq!(pre_gsp_lane(ctx, 3), (12, 0), "{sync:?}");
+                assert_eq!(pre_gsp_lane(ctx, 4), (1, 0), "{sync:?}");
+                assert_eq!(ctx.lanes[3 * 8].preemption.pending(), Some(77));
+                assert_eq!(ctx.pre_gsp.reset_epoch().load(Ordering::Acquire), epoch);
+                assert!(trace.packets.is_empty(), "{sync:?}");
+                trace.fail_sync = false;
+                trace.skip_routine = false;
+                ctx.dxgk_interface.dxgk_cb_synchronize_execution = sync_callback;
+            }
             for _ in 0..2 {
-                assert_eq!(unsafe { reset_from_timeout(from_mut(ctx).cast()) }, 0);
+                assert_eq!(
+                    unsafe { reset_from_timeout(from_mut(ctx).cast()) },
+                    0,
+                    "{sync:?}"
+                );
                 assert_eq!(pre_gsp_lane(ctx, 3), (12, 12), "{sync:?}");
                 assert_eq!(pre_gsp_lane(ctx, 4), (1, 1), "{sync:?}");
                 assert_eq!(ctx.pre_gsp.pending_count(), 0);
@@ -14273,10 +14908,9 @@ fn pre_gsp_removed_adapter_reset_ends_every_fence_however_synchronization_behave
 }
 
 #[test]
-fn pre_gsp_removal_inside_reset_or_delivery_ends_every_fence_without_synchronization() {
+fn pre_gsp_removal_inside_reset_or_delivery_keeps_pending_until_sync_succeeds() {
     type Op = fn(&mut WddmAdapterContext);
     let reset: Op = |ctx| {
-        // With synchronization refused only the removal lets the reset pass.
         unsafe { reset_from_timeout(from_mut(ctx).cast()) };
     };
     let delivery: Op = |ctx| {
@@ -14308,6 +14942,17 @@ fn pre_gsp_removal_inside_reset_or_delivery_ends_every_fence_without_synchroniza
                 trace.fail_sync = true;
                 op(ctx);
                 assert!(ctx.surprise_removed.load(Ordering::Acquire), "{name} {at}");
+                let pending = ctx.pre_gsp.pending_count();
+                if pending > 0 {
+                    assert_eq!(
+                        unsafe { reset_from_timeout(from_mut(ctx).cast()) },
+                        NtStatus::UNSUCCESSFUL.raw(),
+                        "{name} {at}"
+                    );
+                    assert_eq!(ctx.pre_gsp.pending_count(), pending, "{name} {at}");
+                }
+                trace.fail_sync = false;
+                trace.skip_routine = false;
                 assert_eq!(unsafe { reset_from_timeout(from_mut(ctx).cast()) }, 0);
                 assert_eq!(pre_gsp_lane(ctx, 3), (11, 11), "{name} {at}");
                 assert_eq!(pre_gsp_lane(ctx, 4), (21, 21), "{name} {at}");
@@ -14317,6 +14962,73 @@ fn pre_gsp_removal_inside_reset_or_delivery_ends_every_fence_without_synchroniza
             });
         }
     }
+}
+
+#[test]
+fn pre_gsp_end_removed_propagates_sync_failure_and_retries() {
+    // Callback failure: pending fences and lanes stay intact until retry.
+    with_adapter(|ctx| {
+        let raw = pre_gsp_running_context(ctx);
+        let mut trace = InterruptTrace::default();
+        set_trace(ctx, &mut trace);
+        pre_gsp_submit(ctx, raw, 11, 0);
+        pre_gsp_surprise(ctx);
+        let epoch = ctx.pre_gsp.reset_epoch().load(Ordering::Acquire);
+        trace.fail_sync = true;
+        assert_eq!(
+            unsafe { reset_from_timeout(from_mut(ctx).cast()) },
+            NtStatus::UNSUCCESSFUL.raw()
+        );
+        assert_eq!(ctx.pre_gsp.pending_count(), 1);
+        assert_eq!(pre_gsp_lane(ctx, 3), (11, 0));
+        assert_eq!(ctx.pre_gsp.reset_epoch().load(Ordering::Acquire), epoch);
+        assert!(trace.packets.is_empty());
+
+        trace.fail_sync = false;
+        assert_eq!(unsafe { reset_from_timeout(from_mut(ctx).cast()) }, 0);
+        assert_eq!(ctx.pre_gsp.pending_count(), 0);
+        assert_eq!(pre_gsp_lane(ctx, 3), (11, 11));
+        assert_eq!(
+            ctx.pre_gsp.reset_epoch().load(Ordering::Acquire),
+            epoch.wrapping_add(1)
+        );
+        assert!(trace.packets.is_empty());
+        // A repeated reset is idempotent and notifies nothing.
+        assert_eq!(unsafe { reset_from_timeout(from_mut(ctx).cast()) }, 0);
+        assert_eq!(pre_gsp_lane(ctx, 3), (11, 11));
+        assert!(trace.packets.is_empty());
+    });
+
+    // Missing DxgkCbSynchronizeExecution: fail closed, then recover when the
+    // callback is present again.
+    with_adapter(|ctx| {
+        let raw = pre_gsp_running_context(ctx);
+        let mut trace = InterruptTrace::default();
+        set_trace(ctx, &mut trace);
+        pre_gsp_submit(ctx, raw, 11, 0);
+        pre_gsp_surprise(ctx);
+        let sync = ctx.dxgk_interface.dxgk_cb_synchronize_execution;
+        ctx.dxgk_interface.dxgk_cb_synchronize_execution = None;
+        let epoch = ctx.pre_gsp.reset_epoch().load(Ordering::Acquire);
+        assert_eq!(
+            unsafe { reset_from_timeout(from_mut(ctx).cast()) },
+            NtStatus::UNSUCCESSFUL.raw()
+        );
+        assert_eq!(ctx.pre_gsp.pending_count(), 1);
+        assert_eq!(pre_gsp_lane(ctx, 3), (11, 0));
+        assert_eq!(ctx.pre_gsp.reset_epoch().load(Ordering::Acquire), epoch);
+        assert!(trace.packets.is_empty());
+
+        ctx.dxgk_interface.dxgk_cb_synchronize_execution = sync;
+        assert_eq!(unsafe { reset_from_timeout(from_mut(ctx).cast()) }, 0);
+        assert_eq!(ctx.pre_gsp.pending_count(), 0);
+        assert_eq!(pre_gsp_lane(ctx, 3), (11, 11));
+        assert_eq!(
+            ctx.pre_gsp.reset_epoch().load(Ordering::Acquire),
+            epoch.wrapping_add(1)
+        );
+        assert!(trace.packets.is_empty());
+    });
 }
 
 /// The GPU has executed all work of both contexts.
