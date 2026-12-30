@@ -252,13 +252,16 @@ returns `STATUS_NOT_SUPPORTED` (Code 43). Everything below M0 is planned work.
   reports the firmware/previous-owner framebuffer; a BAR1-mapped framebuffer reserves
   `Pitch * Height` rounded to 64 KiB and logs `PreGspDisp`/`PreGspCons`, gated by the
   Pascal display fuse (`0x21c04`), with malformed geometry/VRAM crossings failing closed
-  (`PreGspPub` code 13). Pascal EVO internal display reservations and the EVO
-  VGA-workspace register are now derived too: display-present adds 64 KiB
-  display-instance memory plus the 4-head ISO heap (`0x24_0000`) and the
-  `_nv044084rm` VGA-workspace extra from register `0x619f04` (`_nv060396rm`;
-  NvDisplay `0x625f04` remains unused for Pascal EVO) as a top-of-VRAM exclusion
-  (`PreGspVga`/`PreGspDispRes`), removed from the driver heap; an unreadable
-  register reserves the 1 MiB worst case. Stage F publication now also reads the nine silicon fuse/PMC words through
+  (`PreGspPub` code 13). Pascal EVO display reservations are now derived too:
+  the GP106/Pascal reserved region is built from the 64 KiB display-instance
+  prefix, BAR1/BAR2 instance blocks, BAR2 page levels from the `0x2a78`
+  fault-buffer entry count, and the `_nv044084rm` VGA-workspace extra from
+  register `0x619f04` (`_nv060396rm`; NvDisplay `0x625f04` remains unused for
+  Pascal EVO), then combined with the 4-head ISO heap (`0x24_0000`) as a
+  top-of-VRAM exclusion (`PreGspVga`/`PreGspResv`/`PreGspDispRes`), removed
+  from the driver heap; unreadable register words fall back to the
+  conservative `0x250000` + VGA-extra range and a derived reserved region
+  reaching 1 MiB fails closed. Stage F publication now also reads the nine silicon fuse/PMC words through
   BAR0 and completes GPU init with the 580.178.04 `_nv048788rm` SHA-1 hardware GPU UUID
   (`PreGspUuid` tag 1 `[uuid_lo, uuid_hi, 0]`), falling back to the zero placeholder
   (`PreGspUuid` tag 0, UUID/GID controls `NOT_READY`) when any read is a PRI-error or

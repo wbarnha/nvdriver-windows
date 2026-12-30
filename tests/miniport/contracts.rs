@@ -5153,7 +5153,10 @@ fn pre_gsp_stage_f_excludes_post_display_console_range_and_fails_closed() {
         color_format: 22,
         physical_address: BAR1_PA + 0x0100_0000,
     };
-    let internal = nv_win_core::gpu::pre_gsp::display_plan::pascal_evo_internal_display_bytes();
+    // Display prefix 0x10000 + BAR1/BAR2 blocks + BAR2 levels with zero
+    // hidden window: pre-init 0x26000 -> 0x30000 reserved region, plus the
+    // 4-head ISO heap 0x240000 = 0x270000.
+    let internal = 0x27_0000u64;
     let (plan, _owner) = PreGspRuntime::prepare_owned_with_display(
         &mut mapped,
         BAR1_BYTES,
@@ -5213,7 +5216,7 @@ fn pre_gsp_stage_f_excludes_post_display_console_range_and_fails_closed() {
     .unwrap();
     assert_eq!(
         plan.memory.excluded_bytes,
-        wddm_plan::VGA_DISPLAY_BYTES + 0x29_0000
+        wddm_plan::VGA_DISPLAY_BYTES + 0x2b_0000
     );
 
     // Fused-off/headless display: no internal display reservation and the VGA
@@ -5248,6 +5251,45 @@ fn pre_gsp_stage_f_excludes_post_display_console_range_and_fails_closed() {
         plan.memory.excluded_bytes,
         wddm_plan::VGA_DISPLAY_BYTES + 0x35_0000
     );
+
+    // An unreadable fault-buffer entry register also falls back to the
+    // conservative 0x250000 display-instance + ISO-heap range.
+    nv_win_core::gpu::MmioAccess::write32(&mut mapped, 0x0061_9f04, 0);
+    nv_win_core::gpu::MmioAccess::write32(&mut mapped, 0x0000_2a78, u32::MAX);
+    let (plan, _owner) = PreGspRuntime::prepare_owned_with_display(
+        &mut mapped,
+        BAR1_BYTES,
+        16 << 30,
+        None,
+        wddm_plan::GP107_RESERVED_BYTES,
+        BAR1_PA,
+        Some(&system),
+        true,
+    )
+    .unwrap();
+    assert_eq!(
+        plan.memory.excluded_bytes,
+        wddm_plan::VGA_DISPLAY_BYTES + 0x25_0000
+    );
+    nv_win_core::gpu::MmioAccess::write32(&mut mapped, 0x0000_2a78, 0);
+
+    // A readable VGA workspace base at top - 0xF0000 yields extra 0xF0000;
+    // the derived reserved region reaches 1 MiB and fails closed (Display 6).
+    let vga_huge = (((0x1_0000_0000u64 - 0xF_0000) >> 16) as u32) << 8 | 0x8;
+    nv_win_core::gpu::MmioAccess::write32(&mut mapped, 0x0061_9f04, vga_huge);
+    assert!(matches!(
+        PreGspRuntime::prepare_owned_with_display(
+            &mut mapped,
+            BAR1_BYTES,
+            16 << 30,
+            None,
+            wddm_plan::GP107_RESERVED_BYTES,
+            BAR1_PA,
+            Some(&system),
+            true,
+        ),
+        Err(crate::stage_f::StageFError::Display(6))
+    ));
     nv_win_core::gpu::MmioAccess::write32(&mut mapped, 0x0061_9f04, 0);
 
     // Malformed POST-display geometry fails closed before any plan is built.

@@ -694,6 +694,31 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
       `contracts::pre_gsp_stage_f_excludes_post_display_console_range_and_fails_closed`
       now covers valid workspace (`0x290000`), fused-off ignore, and unreadable worst case
       (`0x350000`). Live register value/placement remains unverified on silicon.
+    - Stage F GP106/Pascal reserved-region derivation (`[V]` host-tested behind
+      `Trial\PreGspPublish`): `gp106::reserved_region` computes `_nv039315rm` hidden
+      BAR2 bytes from the `0x2a78` fault-buffer entry count
+      (`round_up(entries * 0x20, 4 KiB)`, `HiddenConfig::PHYSICAL`), the default
+      visible limit `0x1ffffff`, `bar2_setup::level_sizes` (4 directory pages + one
+      4 KiB table per 2 MiB), `pre_init_reserved_from_offset` (display prefix
+      `0x10000`, BAR1/BAR2 instance blocks, page directory/tables) and `_nv043997rm`
+      (`init_reserved` with the readable `_nv044084rm` VGA extra; `_nv043823rm`
+      refuses an aligned size >= 1 MiB with status `0x1a`).
+      `display_plan::pascal_evo_reserved_display_range` combines the derived reserved
+      region with the 4-head ISO heap `0x240000`. Stage F reads `0x2a78` when display
+      is fused on: readable `0x619f04`/`0x2a78` words log `PreGspResv` tag 1
+      `[reserved_base, reserved_size, hidden_bytes]` and use the derived range
+      (baseline `0x270000` with no hidden window, `0x2b0000` with a 256 KiB VGA
+      extra); unreadable words log `PreGspResv` tag 0 `[raw_2a78, vga_unreadable, 0]`
+      and fall back to `0x250000` + VGA extra (`0x350000` for unreadable VGA).
+      Readable inputs that fail derivation log `PreGspResv` tag 0 and fail closed as
+      `StageFError::Display(6)` (`PreGspPub` code 13). Host tests: core `gp106`
+      `reserved_region_matches_stock_chain_for_display_and_vga_extra` and
+      `display_plan` `pascal_evo_reserved_display_range_uses_gp106_reserved_chain`;
+      miniport contracts test covers baseline `0x270000`, 256 KiB VGA -> `0x2b0000`,
+      fused-off ignore, unreadable VGA -> `0x350000`, unreadable `0x2a78` ->
+      `0x250000`, and `0xf0000` extra -> Display 6. Live `0x2a78`/reserved values on
+      the dock remain unverified; the `GPU+0x98e` display-console top-extra path and
+      full internal-heap/attribute sizing remain open.
     - Stage F hardware GPU UUID wiring (`[V]` host-tested behind `Trial\PreGspPublish`):
       `pre_gsp_publish` now calls `complete_pre_gsp_gpu_init` instead of passing `[0; 16]`.
       `dxgk::pre_gsp_gpu_uuid` reads the nine silicon fuse + PMC boot words through BAR0
@@ -713,13 +738,15 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
 - Gap: the six-client PMU ACR shadow, SEC2 runner/PMU start, VRAM owner, persistent GR
   ownership, host-mocked per-channel GR context creation, per-PDB channel TLB invalidation,
   host-tested 2 MiB large-page PTE encoding, host-tested Stage F VGA/display, WPR/VPR,
-  POST-display/console, Pascal EVO display-instance/ISO and EVO VGA-workspace (`0x619f04`)
-  segment exclusions and interrupt path are staged/wired offline, but live hardware
-  readiness still needs exclusive framebuffer ownership/display reservation policy (the
-  derived EVO VGA-workspace register and WDDM POST console/display-instance/ISO ranges are
-  host-tested only; NvDisplay `0x625f04` is not used), kernel DMA/IOMMU + BAR2/PRAMIN
-  ownership, and hardware verification of the GP107 PTOP/SEC2/PMU/GR/interrupt sequences,
-  per-channel GR context binding and large-page allocation behaviour.
+  POST-display/console, Pascal EVO display-instance/ISO, EVO VGA-workspace (`0x619f04`)
+  and GP106/Pascal reserved-region (`0x2a78` + BAR2 levels) segment exclusions and
+  interrupt path are staged/wired offline, but live hardware readiness still needs
+  exclusive framebuffer ownership/display reservation policy (the derived EVO
+  VGA-workspace and GP106 reserved-region values and WDDM POST
+  console/display-instance/ISO ranges are host-tested only; NvDisplay `0x625f04` is
+  not used), kernel DMA/IOMMU + BAR2/PRAMIN ownership, and hardware verification of
+  the GP107 PTOP/SEC2/PMU/GR/interrupt sequences, per-channel GR context binding and
+  large-page allocation behaviour.
 - Validation after Stage B (`[V]`, `target\validate-after-stageb-final.log`):
   `tools\validate_all.ps1` with LLVM on `PATH` **ALL 6/6 GATES PASSED** (fmt, clippy
   `-D warnings`, workspace + miniport 443 tests + Python gate tests, release `.sys`
@@ -1035,6 +1062,20 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
   `contracts::pre_gsp_stage_f_excludes_post_display_console_range_and_fails_closed`,
   Python stage-Pascal 31 / install-driver 25 cases, release `.sys` 874,496 bytes
   SHA-256 `aace6b103a0bee91f63510ae7e60fc56a0ee3a28ab12a2639bbf0d763c1f87d4`, PE gate
+  `passed: true`, largest stack 1016 B, 0 SIMD, 0 errors; kernel build has only the
+  pre-existing LNK4216 linker-info warning). `Trial\PreGspStageERun`,
+  `Trial\PreGspStageE`, `Trial\PreGspPublish`, `Trial\PreGspIntr` and
+  `Trial\PreGspGrOwn` remain host-tested only and are not enabled on the dock.
+- Validation after Stage F GP106/Pascal reserved-region derivation (`[V]`,
+  `target\validate-after-pascal-reserved-region.log`): `tools\validate_all.ps1` with
+  LLVM on `PATH` **ALL 6/6 GATES PASSED** (fmt, clippy `-D warnings`, workspace lib
+  6150 passed / 164 ignored incl. `gp106`
+  `reserved_region_matches_stock_chain_for_display_and_vga_extra` and
+  `display_plan` `pascal_evo_reserved_display_range_uses_gp106_reserved_chain`,
+  miniport 530 tests incl. updated
+  `contracts::pre_gsp_stage_f_excludes_post_display_console_range_and_fails_closed`,
+  Python stage-Pascal 31 / install-driver 25 cases, release `.sys` 877,056 bytes
+  SHA-256 `f9431f2545ea95cc9b48bb5c0aa184bb9d5786b26d0fe898dae983289ae536d2`, PE gate
   `passed: true`, largest stack 1016 B, 0 SIMD, 0 errors; kernel build has only the
   pre-existing LNK4216 linker-info warning). `Trial\PreGspStageERun`,
   `Trial\PreGspStageE`, `Trial\PreGspPublish`, `Trial\PreGspIntr` and
