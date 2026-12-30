@@ -316,7 +316,7 @@ const _: () = {
 /// WDDM `DXGK_DISPLAY_INFORMATION` x64 layout (`0x20` bytes). Used by
 /// `DxgkCbAcquirePostDisplayOwnership` to describe the POST framebuffer.
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DxgkDisplayInformation {
     pub width: u32,
     pub height: u32,
@@ -328,10 +328,62 @@ pub struct DxgkDisplayInformation {
 }
 const _: () = {
     assert!(size_of::<DxgkDisplayInformation>() == 0x20);
+    assert!(offset_of!(DxgkDisplayInformation, width) == 0x00);
+    assert!(offset_of!(DxgkDisplayInformation, height) == 0x04);
+    assert!(offset_of!(DxgkDisplayInformation, pitch) == 0x08);
+    assert!(offset_of!(DxgkDisplayInformation, color_format) == 0x0c);
     assert!(offset_of!(DxgkDisplayInformation, physical_address) == 0x10);
     assert!(offset_of!(DxgkDisplayInformation, target_id) == 0x18);
     assert!(offset_of!(DxgkDisplayInformation, acpi_id) == 0x1c);
 };
+
+impl DxgkDisplayInformation {
+    /// `D3DDDI_ID_UNINITIALIZED`: the usual `TargetId` after a system boot.
+    const TARGET_UNINITIALIZED: u32 = u32::MAX;
+    /// `D3DDDIFMT_A8R8G8B8` and `D3DDDIFMT_X8R8G8B8`, the only two formats a
+    /// driver may hand back when it releases the POST display.
+    const RELEASE_FORMATS: [u32; 2] = [21, 22];
+
+    fn geometry(&self) -> nv_win_core::gpu::pre_gsp::display_plan::PostDisplayInfo {
+        nv_win_core::gpu::pre_gsp::display_plan::PostDisplayInfo {
+            width: self.width,
+            height: self.height,
+            pitch: self.pitch,
+            color_format: self.color_format,
+            physical_address: self.physical_address,
+        }
+    }
+
+    /// True when the acquired mode has valid geometry and a color format the
+    /// release contract can hand back. Does not by itself prove the target is
+    /// still connected or scanned out.
+    fn establishes_display(&self) -> bool {
+        let scanned_out = matches!(self.geometry().reservation_bytes(), Ok(bytes) if bytes != 0);
+        scanned_out && Self::RELEASE_FORMATS.contains(&self.color_format)
+    }
+
+    /// What the driver returns when it releases the display it acquired, or
+    /// `None` when it holds no display information it could truthfully return.
+    /// A `TargetId` the system never initialized is replaced by the target the
+    /// system names in the release call; a release call without a valid target
+    /// or one naming a different target than the acquired display is refused.
+    fn released(&self, target_id: u32) -> Option<Self> {
+        if !self.establishes_display() || target_id == Self::TARGET_UNINITIALIZED {
+            return None;
+        }
+        if self.target_id != Self::TARGET_UNINITIALIZED && self.target_id != target_id {
+            return None;
+        }
+        Some(Self {
+            target_id: if self.target_id == Self::TARGET_UNINITIALIZED {
+                target_id
+            } else {
+                self.target_id
+            },
+            ..*self
+        })
+    }
+}
 
 type AcquirePostDisplayFn =
     unsafe extern "system" fn(Handle, *mut DxgkDisplayInformation) -> NtStatusRaw;
@@ -645,7 +697,7 @@ pub struct WddmAdapterContext {
     surprise_removed: AtomicBool,
     /// Last read-only WDDM POST-display information for Stage F (all-zero
     /// means no POST framebuffer/range).
-    post_display: nv_win_core::gpu::pre_gsp::display_plan::PostDisplayInfo,
+    post_display: DxgkDisplayInformation,
     /// Notification event signaled whenever fallback retry work is queued for this adapter.
     cuda_limit_retry_wake: core::cell::UnsafeCell<KEvent>,
     /// Lifecycle-managed system thread (`PsCreateSystemThread` + `KeWaitForSingleObject` join +
@@ -1479,7 +1531,7 @@ pub struct DriverInitializationData {
     pub dxgk_ddi_reset_engine: Option<unsafe extern "system" fn(Pvoid, Pvoid) -> NtStatusRaw>,
     /// `+0x258` (slot 75): `DxgkDdiStopDeviceAndReleasePostDisplayOwnership`
     pub dxgk_ddi_stop_device_and_release_post_display_ownership:
-        Option<unsafe extern "system" fn(Pvoid, u32, Pvoid) -> NtStatusRaw>,
+        Option<unsafe extern "system" fn(Pvoid, u32, *mut DxgkDisplayInformation) -> NtStatusRaw>,
     /// `+0x260` (slot 76): `DxgkDdiSystemDisplayEnable`
     pub dxgk_ddi_system_display_enable: Option<
         unsafe extern "system" fn(Pvoid, u32, Pvoid, *mut u32, *mut u32, *mut u32) -> NtStatusRaw,
@@ -2367,6 +2419,22 @@ unsafe fn capture_device_info(ctx: &mut WddmAdapterContext) -> NtStatusRaw {
     st
 }
 
+impl WddmAdapterContext {
+    /// The device was surprise-removed since the last StartDevice.
+    fn removed(&self) -> bool {
+        self.surprise_removed.load(Ordering::Acquire)
+    }
+}
+
+/// [`WddmAdapterContext::removed`] for a path that forms no reference to the
+/// whole context.
+///
+/// # Safety
+/// `ctx` points to a live adapter context.
+unsafe fn adapter_removed(ctx: *const WddmAdapterContext) -> bool {
+    unsafe { &*(&raw const (*ctx).surprise_removed) }.load(Ordering::Acquire)
+}
+
 /// 141938158 -> 141937530. PASSIVE_LEVEL after users have stopped,
 /// including unwind of partial StartDevice initialization. On a pre-GSP
 /// channel stop failure the GPU-visible owner, BAR0 mapping and channel
@@ -2385,9 +2453,10 @@ unsafe fn release_device_info(
             0,
         );
     }
-    if ctx.surprise_removed.load(Ordering::Acquire) {
-        ctx.pre_gsp.abandon_after_surprise_removal();
-    } else if let Err(error) = ctx.pre_gsp.unpublish(&mut ctx.bar0_map) {
+    if !ctx.removed()
+        && let Err(error) = ctx.pre_gsp.unpublish(&mut ctx.bar0_map)
+        && !ctx.removed()
+    {
         klog::record(
             b"PreGspHeld",
             u64::from(error.code()),
@@ -2396,6 +2465,9 @@ unsafe fn release_device_info(
             0,
         );
         return Err(error);
+    }
+    if ctx.removed() {
+        ctx.pre_gsp.abandon_after_surprise_removal();
     }
     ctx.pregsp_intr.reset();
     // 1400F6871/6886 and 1400F53FB/5402 withdraw the object before
@@ -2409,6 +2481,7 @@ unsafe fn release_device_info(
     ctx.bar1_pa = 0;
     ctx.bar1_size = 0;
     ctx.fb_bytes = 0;
+    ctx.post_display = DxgkDisplayInformation::default();
     Ok(())
 }
 
@@ -2577,7 +2650,7 @@ unsafe fn admit_start(
     ctx.d3d_q_head.store(0, Ordering::Release);
     ctx.d3d_q_tail.store(0, Ordering::Release);
     ctx.gsp_lock.word.store(0, Ordering::Release);
-    ctx.post_display = nv_win_core::gpu::pre_gsp::display_plan::PostDisplayInfo::default();
+    ctx.post_display = DxgkDisplayInformation::default();
     ctx.surprise_removed.store(false, Ordering::Release);
     // No completion thread of this adapter exists here (checked above).
     unsafe { ctx.gsp_lock.intr.open() };
@@ -2898,6 +2971,9 @@ unsafe fn start_runtime(
     if !unsafe { ctx.bar0_map.map_ranges(bar0, bar1, 0) } {
         return NtStatus::INSUFFICIENT_RESOURCES.raw();
     }
+    // SAFETY: the flag lives in the adapter context, as the mapping does.
+    let presence = unsafe { crate::pci::Presence::of(&raw const ctx.surprise_removed) };
+    ctx.bar0_map.bind_presence(presence);
     // 1418B4965 initializes the provider. 14193A623 then preserves
     // the adapter choice if a type-29 query already published one.
     // StartDevice owns the context exclusively at PASSIVE_LEVEL.
@@ -4056,12 +4132,17 @@ unsafe extern "system" fn dxgk_ddi_query_engine_status(
         };
         let ctx = miniport_device_context.cast::<WddmAdapterContext>();
         if unsafe { (&raw const (*ctx).pre_gsp.published).read() } {
-            let readable = unsafe {
+            // Unfinished work must have moved within the TDR limit; an
+            // unreadable register is never progress.
+            let mut hz = 0;
+            let progress = unsafe {
                 (&mut *(&raw mut (*ctx).pre_gsp))
-                    .engine_status_readable(&mut *(&raw mut (*ctx).bar0_map))
+                    .node_progress(&mut *(&raw mut (*ctx).bar0_map), i / 8)
             };
+            let now = unsafe { crate::nt::KeQueryPerformanceCounter(&mut hz) };
             let old = unsafe { *w.add(2) };
-            unsafe { *w.add(2) = (old & !1) | u32::from(readable) };
+            let status = progress.map_or(old & !1, |progress| progress.status(old, now, hz));
+            unsafe { *w.add(2) = status };
             return NtStatus::SUCCESS.raw();
         }
         let mut hz = 0;
@@ -4136,6 +4217,79 @@ fn pending_channel_dma(hw: Option<&HwExecManager>, pair: Option<(u32, u32)>) -> 
     })
 }
 
+struct PreGspResetSync<'a> {
+    epoch: &'a AtomicU32,
+    lanes: &'a [SchedulerLane; GP_LANES],
+    newest: &'a crate::stage_f::NewestFences,
+    /// One node of a per-engine reset, or every node.
+    node: Option<usize>,
+    /// The last fence of `node` that the reset ended.
+    aborted: u32,
+    done: bool,
+}
+
+/// DIRQL. Settles the lanes of a pre-GSP reset. Completion and preemption
+/// notifications run in the same synchronized position, so each is either
+/// entirely before this or finds its batch or its request withdrawn.
+unsafe extern "system" fn sync_pre_gsp_reset(data: Pvoid) -> u8 {
+    let Some(p) = (unsafe { data.cast::<PreGspResetSync<'_>>().as_mut() }) else {
+        return 0;
+    };
+    p.epoch.fetch_add(1, Ordering::AcqRel);
+    for (node, newest) in p.newest.iter().enumerate() {
+        if p.node.is_some_and(|only| only != node) {
+            continue;
+        }
+        let lane = &p.lanes[node * 8];
+        // A record can be ahead of the lane for a moment: the submission
+        // commits it first.
+        if let Some(fence) = *newest {
+            crate::stage_f::advance_fence(&lane.submitted, fence);
+        }
+        // Windows does the same on its side: after an engine reset the last
+        // completed fence is the returned one, after an adapter reset it is
+        // the last submitted one of every node. This is scheduler bookkeeping,
+        // not a hardware completion, and nothing is notified.
+        let ended = lane.submitted.load(Ordering::Acquire);
+        lane.completed.store(ended, Ordering::Release);
+        lane.preemption.reset_engine();
+        p.aborted = ended;
+    }
+    p.done = true;
+    1
+}
+
+/// Runs [`sync_pre_gsp_reset`]; the last fence ended, or `None` if the
+/// callback did not run.
+unsafe fn commit_pre_gsp_reset(
+    interface: &DxgkInterface,
+    epoch: &AtomicU32,
+    lanes: &[SchedulerLane; GP_LANES],
+    newest: &crate::stage_f::NewestFences,
+    node: Option<usize>,
+) -> Option<u32> {
+    let sync = interface.dxgk_cb_synchronize_execution?;
+    let mut payload = PreGspResetSync {
+        epoch,
+        lanes,
+        newest,
+        node,
+        aborted: 0,
+        done: false,
+    };
+    let mut returned = 0u8;
+    unsafe {
+        sync(
+            interface.device_handle,
+            sync_pre_gsp_reset,
+            core::ptr::from_mut(&mut payload).cast(),
+            0,
+            &mut returned,
+        )
+    };
+    payload.done.then_some(payload.aborted)
+}
+
 /// PASSIVE_LEVEL. 140e55ed0. DXGKARG_RESETENGINE words 0 and 1
 /// select the lane. Word 2 is an output only after a true callback.
 unsafe extern "system" fn dxgk_ddi_reset_engine(
@@ -4164,17 +4318,20 @@ unsafe extern "system" fn dxgk_ddi_reset_engine(
     };
     // 140e7c23e waits for the adapter mutex; an owner is waited for.
     if ctx.pre_gsp.published {
-        if !ctx.pre_gsp.quiesce_for_reset(&mut ctx.bar0_map) {
+        // A refusal changes nothing: Windows goes on to the adapter-wide
+        // reset with every node as it was.
+        let (epoch, lanes) = (ctx.pre_gsp.reset_epoch().as_ptr(), &ctx.lanes);
+        let mut aborted = None;
+        let reset = ctx.pre_gsp.reset_node(&mut ctx.bar0_map, i / 8, |newest| {
+            let epoch = unsafe { AtomicU32::from_ptr(epoch) };
+            aborted = unsafe { commit_pre_gsp_reset(iface, epoch, lanes, newest, Some(i / 8)) };
+            aborted.is_some()
+        });
+        let Some(fence) = aborted.filter(|_| reset) else {
             return NtStatus::UNSUCCESSFUL.raw();
-        }
-        // No verified per-engine Pascal reset sequence exists pre-GSP.
-        // Quiescence stopped every channel and dropped their queued
-        // notifications, so no lane may wait on a discarded fence for a
-        // later preemption acknowledgement.
-        for lane in &ctx.lanes {
-            let completed = lane.completed.load(Ordering::Acquire);
-            lane.submitted.store(completed, Ordering::Release);
-        }
+        };
+        unsafe { *w.add(2) = fence };
+        return NtStatus::SUCCESS.raw();
     }
     let _owner = unsafe { GspLockGuard::acquire_passive(&ctx.gsp_lock) };
     let device_busy = pending_channel_dma(unsafe { ctx.hw_exec.as_ref() }, Some((node, engine)));
@@ -4275,9 +4432,10 @@ pub(crate) fn complete_pre_gsp_gpu_init(rm_server: &mut RmServer, bar0: &impl Mm
 /// Read-only display/POST framebuffer discovery for Stage F. The Pascal
 /// display fuse gates display absence; when display is fused on and the WDDM
 /// interface exposes `DxgkCbAcquirePostDisplayOwnership` (+0xd8), the callback
-/// reports the current POST framebuffer. A non-success callback status means
-/// no representable POST framebuffer (no console VRAM reservation); an
-/// unreadable display fuse fails closed. Returns whether display is fused on
+/// reports the current POST framebuffer. A success with a zero mode is the
+/// documented "no POST display" answer. If the callback is missing or fails, a
+/// framebuffer may be scanned out from an unknown place, so publication fails
+/// closed, as it does for an unreadable display fuse. Returns whether display is fused on
 /// (true) so Stage F can apply the Pascal EVO internal display reservations;
 /// fused-off returns false. Calling Acquire claims POST display ownership;
 /// `DxgkDdiStopDeviceAndReleasePostDisplayOwnership` releases it during the
@@ -4286,7 +4444,7 @@ pub(crate) fn complete_pre_gsp_gpu_init(rm_server: &mut RmServer, bar0: &impl Mm
 unsafe fn pre_gsp_post_display(
     ctx: &mut WddmAdapterContext,
 ) -> Result<bool, crate::stage_f::StageFError> {
-    ctx.post_display = nv_win_core::gpu::pre_gsp::display_plan::PostDisplayInfo::default();
+    ctx.post_display = DxgkDisplayInformation::default();
     let fuse = MmioAccess::read32(
         &ctx.bar0_map,
         nv_win_core::gpu::display::profile::REG_FUSE_STATUS_OPT_DISPLAY,
@@ -4301,7 +4459,7 @@ unsafe fn pre_gsp_post_display(
     }
     let Some(acquire) = ctx.acquire_post_display else {
         klog::record(b"PreGspDisp", 1, 0, 0, u64::from(fuse));
-        return Ok(true);
+        return Err(crate::stage_f::StageFError::Display(8));
     };
     let mut raw = DxgkDisplayInformation::default();
     let status = unsafe { acquire(ctx.dxgk_interface.device_handle, &mut raw) };
@@ -4312,17 +4470,40 @@ unsafe fn pre_gsp_post_display(
         u64::from(raw.height) | (u64::from(raw.pitch) << 32),
         raw.physical_address,
     );
-    if status < 0 {
-        return Ok(true);
+    if status != NtStatus::SUCCESS.raw() {
+        return Err(crate::stage_f::StageFError::Display(8));
     }
-    ctx.post_display = nv_win_core::gpu::pre_gsp::display_plan::PostDisplayInfo {
-        width: raw.width,
-        height: raw.height,
-        pitch: raw.pitch,
-        color_format: raw.color_format,
-        physical_address: raw.physical_address,
-    };
+    ctx.post_display = raw;
+    // Track the single reported video-output child (ChildUid 0x100 / head 0)
+    // from the acquired POST display. This cached state is never proof of a
+    // currently connected display; release still refuses without a verified
+    // current-connectivity source.
+    ctx.display.heads[0].connected = raw.establishes_display();
     Ok(true)
+}
+
+/// Builds the publication plan and hands it and the VRAM owner to
+/// `ctx.pre_gsp`. Out of line: both are large, and their copies must not stay
+/// on the StartDevice stack for the rest of the publication.
+#[inline(never)]
+fn pre_gsp_activate(
+    ctx: &mut WddmAdapterContext,
+    host: Option<segments::HostAperture>,
+    display_present: bool,
+) -> Result<(), crate::stage_f::StageFError> {
+    let mut plan = nv_win_core::gpu::pre_gsp::wddm_plan::PublicationPlan::EMPTY;
+    let owner = crate::stage_f::PreGspRuntime::prepare_owned_with_display(
+        &mut ctx.bar0_map,
+        ctx.bar1_size,
+        ctx.rm_server.system_memory_bytes,
+        host,
+        nv_win_core::gpu::pre_gsp::wddm_plan::GP107_RESERVED_BYTES,
+        ctx.bar1_pa,
+        Some(&ctx.post_display.geometry()),
+        display_present,
+        &mut plan,
+    )?;
+    ctx.pre_gsp.activate(&plan, owner)
 }
 
 /// Stage F pre-GSP publication attempt, gated by `Trial\PreGspPublish`.
@@ -4338,7 +4519,6 @@ unsafe fn pre_gsp_publish(
     if identity.arch_family != ArchFamily::Pascal {
         return NtStatus::NOT_SUPPORTED.raw();
     }
-    let reserved = nv_win_core::gpu::pre_gsp::wddm_plan::GP107_RESERVED_BYTES;
     // The pre-GSP Pascal BAR1 owner publishes `[0, aperture)` of BAR1 as the
     // local segment CPU host aperture; the GSP `ctx.bar1` owner is unbound.
     let host = nv_win_core::mmu::pascal_wddm::bar1_host_aperture(ctx.bar1_pa, ctx.bar1_size);
@@ -4397,28 +4577,17 @@ unsafe fn pre_gsp_publish(
             return NtStatus::NOT_SUPPORTED.raw();
         }
     };
-    let (plan, owner) = match crate::stage_f::PreGspRuntime::prepare_owned_with_display(
-        &mut ctx.bar0_map,
-        ctx.bar1_size,
-        ctx.rm_server.system_memory_bytes,
-        host,
-        reserved,
-        ctx.bar1_pa,
-        Some(&ctx.post_display),
-        display_present,
-    ) {
-        Ok(value) => value,
-        Err(error) => {
-            klog::record(
-                b"PreGspPub",
-                0,
-                u64::from(error.code()),
-                u64::from(error.detail()),
-                0,
-            );
-            return NtStatus::NOT_SUPPORTED.raw();
-        }
-    };
+    if let Err(error) = pre_gsp_activate(ctx, host, display_present) {
+        klog::record(
+            b"PreGspPub",
+            0,
+            u64::from(error.code()),
+            u64::from(error.detail()),
+            0,
+        );
+        return NtStatus::NOT_SUPPORTED.raw();
+    }
+    let fb_bytes = ctx.pre_gsp.plan.memory.fb_bytes;
     // Read-only VBIOS probes as on the normal start path.
     ctx.adapter.probe_vbios_version(&ctx.bar0_map);
     ctx.rm_server
@@ -4435,8 +4604,8 @@ unsafe fn pre_gsp_publish(
     );
     // Pre-GSP identity/VRAM/RM values consumed by query_adapter_info.
     ctx.adapter.identity = Some(*identity);
-    ctx.rm_server.set_vram_total(plan.memory.fb_bytes);
-    ctx.fb_bytes = plan.memory.fb_bytes;
+    ctx.rm_server.set_vram_total(fb_bytes);
+    ctx.fb_bytes = fb_bytes;
     ctx.reservation_extra = 0;
     ctx.preemption_caps = nv_win_core::rmapi::native_preemption_for_model(
         *identity,
@@ -4456,16 +4625,6 @@ unsafe fn pre_gsp_publish(
         u64::from(host.is_some()),
         u64::from(masks.len() as u32),
     );
-    if let Err(error) = ctx.pre_gsp.activate(plan, owner) {
-        klog::record(
-            b"PreGspPub",
-            0,
-            u64::from(error.code()),
-            u64::from(error.detail()),
-            0,
-        );
-        return NtStatus::NOT_SUPPORTED.raw();
-    }
     if let Err(error) = ctx
         .pre_gsp
         .bind_bar1(&mut ctx.bar0_map, ctx.bar1_pa, ctx.bar1_size)
@@ -4522,17 +4681,17 @@ unsafe fn pre_gsp_publish(
         klog::record(
             b"PreGspVram",
             shim,
-            plan.segments.local_bytes,
-            plan.memory.fb_bytes,
+            ctx.pre_gsp.plan.segments.local_bytes,
+            fb_bytes,
             ctx.pre_gsp.owner_bytes(),
         );
     }
     klog::record(
         b"PreGspPub",
         1,
-        plan.memory.fb_bytes,
-        plan.segments.local_bytes,
-        plan.segments.aperture_bytes,
+        fb_bytes,
+        ctx.pre_gsp.plan.segments.local_bytes,
+        ctx.pre_gsp.plan.segments.aperture_bytes,
     );
     complete_pre_gsp_gpu_init(&mut ctx.rm_server, &ctx.bar0_map);
     NtStatus::SUCCESS.raw()
@@ -4543,6 +4702,16 @@ fn local_segment_budget(ctx: &WddmAdapterContext) -> u64 {
         ctx.pre_gsp.plan.segments.local_bytes
     } else {
         segments::local_bytes(segments::local_span(ctx.adapter.bar1.size, ctx.fb_bytes))
+    }
+}
+
+/// Largest allocation the local segment can hold. Pre-GSP the segment extent
+/// also contains pages reported to Windows as invalid.
+fn usable_local_bytes(ctx: &WddmAdapterContext) -> u64 {
+    if ctx.pre_gsp.published {
+        ctx.pre_gsp.plan.memory.windows_local_upper_bound
+    } else {
+        local_segment_budget(ctx)
     }
 }
 
@@ -4602,6 +4771,69 @@ pub(crate) unsafe fn write_pre_gsp_segments(
         if let Err(status) = seg.write_segment(index, format, out) {
             return NtStatus::from_nv_status(status).raw();
         }
+    }
+    NtStatus::SUCCESS.raw()
+}
+
+/// `DXGK_QUERYSEGMENTMEMORYSTATE`, WDK 10.0.26100 `d3dkmddi.h`.
+#[repr(C)]
+struct QuerySegmentMemoryState {
+    /// In, one-based.
+    driver_segment_id: u16,
+    /// In.
+    physical_adapter_index: u16,
+    /// In: entries at `ranges`, the count published in the descriptor.
+    count: u32,
+    ranges: *mut MemoryRange,
+}
+
+/// `DXGK_MEMORYRANGE`: both members in whole segment pages.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct MemoryRange {
+    segment_offset: u64,
+    size_in_bytes: u64,
+}
+const _: () = {
+    assert!(offset_of!(QuerySegmentMemoryState, count) == 4);
+    assert!(offset_of!(QuerySegmentMemoryState, ranges) == 8);
+    assert!(size_of::<QuerySegmentMemoryState>() == 0x10);
+    assert!(size_of::<MemoryRange>() == 0x10);
+};
+
+/// `DXGKQAITYPE_SEGMENTMEMORYSTATE`: the ranges counted by
+/// `NumInvalidMemoryRanges` in the local descriptor. A request that does not
+/// ask for exactly those ranges fails, and with it the adapter start: Windows
+/// must not run with an incomplete list.
+///
+/// # Safety
+/// `query` is readable, and `ranges` holds `count` writable entries.
+unsafe fn write_invalid_ranges(
+    seg: &nv_win_core::gpu::pre_gsp::wddm_plan::SegmentPlan,
+    query: *const QuerySegmentMemoryState,
+) -> NtStatusRaw {
+    let query = unsafe { query.read_unaligned() };
+    let invalid = seg.invalid.ranges();
+    if u32::from(query.driver_segment_id) != segments::LOCAL
+        || query.physical_adapter_index != 0
+        || query.count as usize != invalid.len()
+        || query.ranges.is_null()
+    {
+        klog::record(
+            b"PreGspBadMem",
+            u64::from(query.driver_segment_id),
+            u64::from(query.physical_adapter_index),
+            u64::from(query.count),
+            invalid.len() as u64,
+        );
+        return NtStatus::INVALID_PARAMETER.raw();
+    }
+    for (index, range) in invalid.iter().enumerate() {
+        let entry = MemoryRange {
+            segment_offset: range.start,
+            size_in_bytes: range.end - range.start,
+        };
+        unsafe { query.ranges.add(index).write_unaligned(entry) };
     }
     NtStatus::SUCCESS.raw()
 }
@@ -4837,7 +5069,14 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                     ctx.preemption_caps,
                     None,
                     ctx.model.adapter(),
-                ) {
+                )
+                .and_then(|()| {
+                    if ctx.pre_gsp.published {
+                        nv_win_core::rmapi::limit_hw_queue(out, ctx.model.adapter())
+                    } else {
+                        Ok(())
+                    }
+                }) {
                     Ok(()) => NtStatus::SUCCESS.raw(),
                     Err(nv_err) => NtStatus::from_nv_status(nv_err).raw(),
                 }
@@ -5111,6 +5350,8 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
         Some(QueryAdapterInfoType::SegmentMemoryState) => {
             if q.output_data.is_null() || q.output_data_size < 0x10 {
                 NtStatus::INVALID_PARAMETER.raw()
+            } else if ctx.pre_gsp.published {
+                unsafe { write_invalid_ranges(&ctx.pre_gsp.plan.segments, q.output_data.cast()) }
             } else {
                 let out = unsafe {
                     core::slice::from_raw_parts_mut(
@@ -5572,7 +5813,7 @@ unsafe fn create_allocation_record(
     let placement = policy.placement;
     if !placement.fits(
         input.size,
-        local_segment_budget(ctx),
+        usable_local_bytes(ctx),
         aperture_segment_budget(ctx),
     ) {
         return Err(NtStatus::NO_MEMORY);
@@ -6054,6 +6295,8 @@ enum PreGspIntrSwitch {
     Enable,
     Rearm,
     Mask,
+    /// The device is gone: software state only, no register is touched.
+    Withdraw,
 }
 
 struct PreGspIntrSync {
@@ -6079,6 +6322,7 @@ unsafe extern "system" fn sync_pre_gsp_intr_switch(context: Pvoid) -> u8 {
             let _ = state.rearm_hw(&mut io);
         }
         PreGspIntrSwitch::Mask => state.mask_hw(&mut io),
+        PreGspIntrSwitch::Withdraw => state.reset(),
     }
     1
 }
@@ -6725,8 +6969,15 @@ const PRE_GSP_NOTIFY_BATCH: usize = 8;
 struct PreGspNotify {
     interface: *const DxgkInterface,
     dpc: *const scheduler::dpc::Delivery,
+    lanes: *const [SchedulerLane; GP_LANES],
+    removed: *const AtomicBool,
+    reset_epoch: *const AtomicU32,
+    /// The value of `reset_epoch` before these records were collected.
+    epoch: u32,
     records: [crate::stage_f::CompletedFence; PRE_GSP_NOTIFY_BATCH],
     count: usize,
+    /// Set once the packets of this batch have been handed to Dxgkrnl.
+    delivered: bool,
 }
 
 /// Runs at the synchronized DIRQL position: publishes one DMA_COMPLETED (or
@@ -6737,6 +6988,14 @@ unsafe extern "system" fn sync_pre_gsp_notify(data: Pvoid) -> u8 {
     };
     let iface = unsafe { &*s.interface };
     let dpc = unsafe { &*s.dpc };
+    let lanes = unsafe { &*s.lanes };
+    if unsafe { &*s.removed }.load(Ordering::Acquire) {
+        return 0;
+    }
+    // A reset has ended these fences in the meantime.
+    if unsafe { &*s.reset_epoch }.load(Ordering::Acquire) != s.epoch {
+        return 0;
+    }
     let (Some(notify), Some(queue)) = (iface.dxgk_cb_notify_interrupt, iface.dxgk_cb_queue_dpc)
     else {
         return 0;
@@ -6763,7 +7022,11 @@ unsafe extern "system" fn sync_pre_gsp_notify(data: Pvoid) -> u8 {
         };
         unsafe { notify(iface.device_handle, &mut packet) };
         dpc.published();
+        if let Some(node) = scheduler_node(record.node, record.engine) {
+            crate::stage_f::advance_fence(&lanes[node * 8].completed, record.fence);
+        }
     }
+    s.delivered = true;
     unsafe { queue(iface.device_handle) };
     1
 }
@@ -6771,6 +7034,7 @@ unsafe extern "system" fn sync_pre_gsp_notify(data: Pvoid) -> u8 {
 unsafe fn deliver_pre_gsp_completions(
     ctx: &WddmAdapterContext,
     records: &[crate::stage_f::CompletedFence],
+    epoch: u32,
 ) -> bool {
     let Some(sync) = ctx.dxgk_interface.dxgk_cb_synchronize_execution else {
         return false;
@@ -6781,14 +7045,19 @@ unsafe fn deliver_pre_gsp_completions(
     let mut payload = PreGspNotify {
         interface: &ctx.dxgk_interface,
         dpc: &ctx.dpc,
+        lanes: &ctx.lanes,
+        removed: &ctx.surprise_removed,
+        reset_epoch: ctx.pre_gsp.reset_epoch(),
+        epoch,
         records: [crate::stage_f::CompletedFence::EMPTY; PRE_GSP_NOTIFY_BATCH],
         count: records.len(),
+        delivered: false,
     };
     for (index, &record) in records.iter().enumerate() {
         payload.records[index] = record;
     }
     let mut returned = 0u8;
-    let status = unsafe {
+    unsafe {
         sync(
             ctx.dxgk_interface.device_handle,
             sync_pre_gsp_notify,
@@ -6797,7 +7066,8 @@ unsafe fn deliver_pre_gsp_completions(
             &mut returned,
         )
     };
-    status >= 0 && returned != 0
+    // The callback's own word, not the status: a batch is delivered once.
+    payload.delivered
 }
 
 /// Polls completed pre-GSP fences and delivers them through the synchronized
@@ -6807,22 +7077,24 @@ unsafe fn deliver_pre_gsp_completions(
 unsafe fn service_pre_gsp_completions(ctx: &mut WddmAdapterContext) -> bool {
     let mut batch = [crate::stage_f::CompletedFence::EMPTY; PRE_GSP_NOTIFY_BATCH];
     loop {
+        // GP_GET of an absent device says nothing about its fences.
+        if ctx.removed() {
+            return false;
+        }
+        let epoch = ctx.pre_gsp.reset_epoch().load(Ordering::Acquire);
         let count = match ctx.pre_gsp.poll_completions(&mut ctx.bar0_map, &mut batch) {
-            // Polling through PRAMIN may temporarily fail; retain pending records
-            // and retry on the next bounded poller pass.
             Ok(0) => break,
             Ok(count) => count,
             Err(_) => break,
         };
-        if !unsafe { deliver_pre_gsp_completions(ctx, &batch[..count]) } {
+        // A refused callback notified nothing: every record stays queued and
+        // the next pass reports it again.
+        if !unsafe { deliver_pre_gsp_completions(ctx, &batch[..count], epoch) } {
             break;
         }
         let mut seqs = [0u32; PRE_GSP_NOTIFY_BATCH];
         for (index, record) in batch[..count].iter().enumerate() {
             seqs[index] = record.seq;
-            if let Some(node) = scheduler_node(record.node, record.engine) {
-                crate::stage_f::advance_fence(&ctx.lanes[node * 8].completed, record.fence);
-            }
         }
         ctx.pre_gsp.ack_completions(&seqs[..count]);
     }
@@ -6995,6 +7267,15 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
     );
     if ctx.pre_gsp.published {
         let system = arg.h_context.is_null();
+        // Windows considers the new root current when this call returns, and
+        // the call has no status. Until the whole update has succeeded the
+        // context takes no work, so nothing runs against the previous root,
+        // and it claims no root, so a later page at the old address does not
+        // inherit the private mapping.
+        ctx.pre_gsp.begin_root_replacement(ctx_h);
+        if ctx.removed() {
+            return;
+        }
         if arg.segment_id != 0
             || arg.segment_offset == 0
             || arg.segment_offset & 0xfff != 0
@@ -7008,6 +7289,7 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
                 u64::from(arg.segment_id),
                 arg.segment_offset,
             );
+            let _ = ctx.pre_gsp.abort_root_replacement(&mut ctx.bar0_map, ctx_h);
             return;
         }
         let slot = match ctx.pre_gsp.ensure_channel(system, ctx_h) {
@@ -7020,6 +7302,7 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
                     u64::from(error.detail()),
                     0,
                 );
+                let _ = ctx.pre_gsp.abort_root_replacement(&mut ctx.bar0_map, ctx_h);
                 return;
             }
         };
@@ -7036,6 +7319,7 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
                     u64::from(error.detail()),
                     0,
                 );
+                let _ = ctx.pre_gsp.abort_root_replacement(&mut ctx.bar0_map, ctx_h);
                 return;
             }
         }
@@ -7054,12 +7338,15 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
                     u64::from(error.detail()),
                     0,
                 );
+                let _ = ctx.pre_gsp.abort_root_replacement(&mut ctx.bar0_map, ctx_h);
                 return;
             }
         };
         let slot = ctx.pre_gsp.root_for_handle(ctx_h).unwrap_or(slot);
         let pages = crate::stage_f::PreGspRuntime::channel_pages(&slot, tables_fb);
-        let written =
+        let written = if crate::stage_f::injected_failure(crate::stage_f::ROOT_FAIL_ROOT_SHIM) {
+            Err(crate::stage_f::StageFError::Root(4))
+        } else {
             crate::pascal_mmu::write_root_shim(&mut ctx.bar0_map, slot.shim_fb, arg.segment_offset)
                 .and_then(|()| {
                     if slot.bound {
@@ -7067,7 +7354,8 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
                     } else {
                         crate::pascal_mmu::write_channel(&mut ctx.bar0_map, &pages)
                     }
-                });
+                })
+        };
         if let Err(error) = written {
             klog::record(
                 b"PreGspRoot",
@@ -7076,10 +7364,14 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
                 u64::from(error.detail()),
                 0,
             );
+            let _ = ctx.pre_gsp.abort_root_replacement(&mut ctx.bar0_map, ctx_h);
             return;
         }
-        if !crate::pascal_mmu::flush_posted_writes(&mut ctx.bar0_map) {
+        if !crate::pascal_mmu::flush_posted_writes(&mut ctx.bar0_map)
+            || crate::stage_f::injected_failure(crate::stage_f::ROOT_FAIL_POSTED_FLUSH)
+        {
             klog::record(b"PreGspRoot", 0, 6, 4, 0);
+            let _ = ctx.pre_gsp.abort_root_replacement(&mut ctx.bar0_map, ctx_h);
             return;
         }
         // With persistent GR ownership, bind this channel's cloned MAIN
@@ -7097,18 +7389,24 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
                     u64::from(error.detail()),
                     0,
                 );
+                let _ = ctx.pre_gsp.abort_root_replacement(&mut ctx.bar0_map, ctx_h);
                 return;
             }
             if !crate::pascal_mmu::flush_posted_writes(&mut ctx.bar0_map) {
                 klog::record(b"PreGspRoot", 0, 6, 8, 0);
+                let _ = ctx.pre_gsp.abort_root_replacement(&mut ctx.bar0_map, ctx_h);
                 return;
             }
         }
         // Make the new tables visible before the channel is enabled. The shim
         // page and channel VAs are reused across contexts and roots.
-        if let Err(status) =
-            crate::pascal_mmu::invalidate_channel_pdb(&mut ctx.bar0_map, slot.shim_fb)
-        {
+        let invalidated =
+            if crate::stage_f::injected_failure(crate::stage_f::ROOT_FAIL_PDB_INVALIDATE) {
+                Err(nv_win_abi::NvStatus::TIMEOUT)
+            } else {
+                crate::pascal_mmu::invalidate_channel_pdb(&mut ctx.bar0_map, slot.shim_fb)
+            };
+        if let Err(status) = invalidated {
             klog::record(
                 b"PreGspRoot",
                 0,
@@ -7116,20 +7414,36 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
                 u64::from(0x1000u32 | (status.0 as u32 & 0xfff)),
                 0,
             );
+            let _ = ctx.pre_gsp.abort_root_replacement(&mut ctx.bar0_map, ctx_h);
             return;
         }
         {
             let mut bar0 = unsafe { crate::pci::RawBar0::of(&raw const ctx.bar0_map) };
-            let bound = if slot.bound {
-                Ok(())
-            } else {
+            let bound = ctx.pre_gsp.begin_bind(ctx_h).and_then(|()| {
+                if slot.bound {
+                    return Ok(());
+                }
                 crate::pascal_mmu::bind_channel(&mut bar0, slot.channel, slot.instance_fb)
-            };
-            let started =
-                bound.and_then(|()| crate::pascal_mmu::enable_channel(&mut bar0, slot.channel));
+            });
+            let started = bound.and_then(|()| {
+                if crate::stage_f::injected_failure(crate::stage_f::ROOT_FAIL_CHANNEL_REBIND) {
+                    Err(crate::stage_f::StageFError::Root(6))
+                } else {
+                    crate::pascal_mmu::enable_channel(&mut bar0, slot.channel)
+                }
+            });
             if let Err(error) = started {
-                if !slot.bound {
-                    let _ = crate::pascal_mmu::unbind_channel(&mut bar0, slot.channel);
+                // On failure the transition is aborted: hardware references
+                // are stopped when possible, root ownership is retired and the
+                // slot stays out of the runlist for a safe later retry.
+                if let Err(held) = ctx.pre_gsp.abort_root_replacement(&mut ctx.bar0_map, ctx_h) {
+                    klog::record(
+                        b"PreGspHeld",
+                        u64::from(held.code()),
+                        u64::from(held.detail()),
+                        u64::from(ctx_h),
+                        0,
+                    );
                 }
                 klog::record(
                     b"PreGspChan",
@@ -7152,6 +7466,7 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
                 u64::from(error.detail()),
                 0,
             );
+            let _ = ctx.pre_gsp.abort_root_replacement(&mut ctx.bar0_map, ctx_h);
             return;
         }
         if let Err(error) = ctx.pre_gsp.publish_runlist(&mut ctx.bar0_map) {
@@ -7162,13 +7477,13 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
                 0,
                 0,
             );
-            if let Err(error) = ctx.pre_gsp.stop_channel(&mut ctx.bar0_map, ctx_h) {
+            if let Err(held) = ctx.pre_gsp.abort_root_replacement(&mut ctx.bar0_map, ctx_h) {
                 klog::record(
-                    b"PreGspChan",
-                    u64::MAX,
-                    u64::from(error.code()),
-                    u64::from(error.detail()),
+                    b"PreGspHeld",
+                    u64::from(held.code()),
+                    u64::from(held.detail()),
                     u64::from(ctx_h),
+                    0,
                 );
             }
             klog::record(
@@ -7178,6 +7493,17 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
                 u64::from(error.detail()),
                 0,
             );
+            return;
+        }
+        if let Err(error) = ctx.pre_gsp.open_submissions(ctx_h) {
+            klog::record(
+                b"PreGspRoot",
+                0,
+                u64::from(error.code()),
+                u64::from(error.detail()),
+                0,
+            );
+            let _ = ctx.pre_gsp.abort_root_replacement(&mut ctx.bar0_map, ctx_h);
             return;
         }
         klog::record(
@@ -7365,9 +7691,11 @@ unsafe extern "system" fn dxgk_ddi_map_cpu_host_aperture(
         let mut bytes = 0u64;
         let mut ok = true;
         for run in map_runs(aperture, segment) {
+            // An absent device has no aperture to map; its accesses go nowhere.
             if pre
                 .map_cpu_host_aperture(bar0, run.aperture_page, run.segment_page, run.pages, limit)
                 .is_err()
+                && !unsafe { adapter_removed(ctx) }
             {
                 klog::record(
                     b"HostApMapErr",
@@ -7381,7 +7709,9 @@ unsafe extern "system" fn dxgk_ddi_map_cpu_host_aperture(
             }
             bytes += u64::from(run.pages) << 16;
         }
-        if let Err(error) = pre.invalidate_bar1(bar0) {
+        if let Err(error) = pre.invalidate_bar1(bar0)
+            && !unsafe { adapter_removed(ctx) }
+        {
             klog::record(
                 b"HostApMapErr",
                 u64::from(error.code()),
@@ -7505,7 +7835,9 @@ unsafe extern "system" fn dxgk_ddi_unmap_cpu_host_aperture(
         let bar0 = unsafe { &mut *(&raw mut (*ctx).bar0_map) };
         let mut ok = true;
         for run in unmap_runs(aperture) {
-            if let Err(error) = pre.unmap_cpu_host_aperture(bar0, run.aperture_page, run.pages) {
+            if let Err(error) = pre.unmap_cpu_host_aperture(bar0, run.aperture_page, run.pages)
+                && !unsafe { adapter_removed(ctx) }
+            {
                 klog::record(
                     b"HostApUnmapErr",
                     u64::from(run.aperture_page),
@@ -8095,7 +8427,11 @@ unsafe extern "system" fn dxgk_ddi_destroy_context(h_context: Pvoid) -> NtStatus
                 u64::from(ctx.lanes[lane].completed.load(Ordering::Acquire)),
             );
         }
-        if ctx.pre_gsp.published {
+        if ctx.pre_gsp.published && ctx.removed() {
+            // Nothing can be stopped or detached on an absent device. The
+            // slot takes no more work and goes with the adapter's state.
+            ctx.pre_gsp.quarantine_channel(w.handle);
+        } else if ctx.pre_gsp.published {
             // A channel that could not be stopped keeps its slot and pages:
             // the GPU can still fetch from them. Mark the slot orphaned so
             // its root ownership no longer vouches for a later root allocated
@@ -8438,6 +8774,30 @@ unsafe fn run_paging_manager(
     status
 }
 
+/// The whole-TLB invalidate of a paging operation that names no root, with
+/// the running architecture's sequence: the GB202 registers do not exist on
+/// Pascal. A failure fails the operation, as the pre-GSP `FlushTlb` does.
+///
+/// # Safety
+/// PASSIVE_LEVEL, as `DxgkDdiBuildPagingBuffer`.
+unsafe fn invalidate_all_tlbs(ctx: &mut WddmAdapterContext) -> Result<(), NtStatusRaw> {
+    if !ctx.pre_gsp.published {
+        crate::hw_exec::flush_tlb_gb202(&mut ctx.bar0_map);
+        return Ok(());
+    }
+    if ctx.removed() {
+        return Ok(());
+    }
+    let _guard = GspLockGuard::acquire(&ctx.gsp_lock);
+    if let Err(status) = crate::pascal_mmu::flush_all(&mut ctx.bar0_map)
+        && !ctx.removed()
+    {
+        klog::record(b"PreGspTlb", u64::from(status.0), 0, 0, 0);
+        return Err(NtStatus::UNSUCCESSFUL.raw());
+    }
+    Ok(())
+}
+
 #[inline(never)]
 unsafe fn dispatch_paging(
     ctx: &mut WddmAdapterContext,
@@ -8518,14 +8878,18 @@ unsafe fn dispatch_paging(
         }
         PagingOperation::MapAperture | PagingOperation::UnmapAperture => {
             // Aperture map/unmap. WDDM 2.6 does not expose MAP_APERTURE_SEGMENT2.
-            crate::hw_exec::flush_tlb_gb202(&mut ctx.bar0_map);
+            if let Err(status) = unsafe { invalidate_all_tlbs(ctx) } {
+                return status;
+            }
         }
         PagingOperation::InitContextResource => {
             // DXGK_OPERATION_INIT_CONTEXT_RESOURCE (stock 0x14194aeee)
         }
         PagingOperation::UpdateContextAllocation => {
             // DXGK_OPERATION_UPDATE_CONTEXT_ALLOCATION (stock 0x14194af08)
-            crate::hw_exec::flush_tlb_gb202(&mut ctx.bar0_map);
+            if let Err(status) = unsafe { invalidate_all_tlbs(ctx) } {
+                return status;
+            }
         }
         PagingOperation::NotifyResidency => {
             // 1419977c0 starts the builder even on the CPU-only route.
@@ -8566,127 +8930,69 @@ fn wake_at_exit(miniport_device_context: Pvoid) -> intr::WakeAtExit {
     })
 }
 
-/// Records a fence accepted by the pre-GSP completion queue in the lane's
-/// submitted cursor. The caller only invokes this after a queue record or
-/// bounded overflow latch was committed for the same fence.
-#[inline]
-fn pre_gsp_mark_submitted(ctx: &WddmAdapterContext, node_ord: u32, engine_ord: u32, fence: u32) {
-    if let Some(node) = scheduler_node(node_ord, engine_ord) {
-        crate::stage_f::advance_fence(&ctx.lanes[node * 8].submitted, fence);
-    }
-}
-
-/// Pre-GSP `DxgkDdiSubmitCommand` path. Completion capacity is reserved
-/// atomically before the GPFIFO/doorbell write and the lane's submitted fence
-/// is advanced only when a completion record (hardware, software or faulted)
-/// was actually committed. When the queue is full the submission is not
-/// issued to hardware and is latched as a bounded per-node faulted completion
-/// rather than overwriting an outstanding record or silently dropping the
-/// fence. Return status remains SUCCESS as required by the WDDM SubmitCommand
-/// contract.
+/// Pre-GSP submission from either submit DDI. Every fence for which this
+/// returns success has a completion record, and the lane's submitted fence
+/// advances only then, so the fences of a node complete in order.
+/// `pushbuffer` is the GPU VA and length of the DMA buffer, or why it cannot
+/// be issued; such work completes as a fault.
+///
+/// `STATUS_UNSUCCESSFUL` means that no record could be kept. Windows answers
+/// it with bugcheck 0x119, which is the intended end of a broken invariant: it
+/// takes more packets than the reported `HwQueuePacketCap` allows, and
+/// success would lose the fence without a trace.
 #[inline(never)]
-unsafe fn pre_gsp_submit_command(
+unsafe fn pre_gsp_submit(
     ctx: &mut WddmAdapterContext,
     ch: u32,
     node_ord: u32,
-    arg: &DxgkArgSubmitCommand,
-    sub_len: u32,
+    engine_ord: u32,
+    fence: u32,
+    pushbuffer: Result<(u64, u32), crate::stage_f::StageFError>,
 ) -> NtStatusRaw {
-    let fence = arg.submission_fence_id;
-    let engine_ord = arg.engine_ordinal;
-    let packed = (u64::from(fence) << 32) | u64::from(ch);
-    let mut va = 0u64;
-    if sub_len != 0 {
-        match arg
-            .dma_buffer_virtual_address
-            .checked_add(u64::from(arg.dma_buffer_submission_start_offset))
-        {
-            Some(value) => va = value,
-            None => {
-                let error = crate::stage_f::StageFError::Submit(3);
-                klog::record(
-                    b"PreGspSub",
-                    0,
-                    (u64::from(error.code()) << 32) | u64::from(error.detail()),
-                    u64::from(fence),
-                    u64::from(ch),
-                );
-                match ctx
-                    .pre_gsp
-                    .submit_failed_command(fence, node_ord, engine_ord)
-                {
-                    Ok(()) => {
-                        pre_gsp_mark_submitted(ctx, node_ord, engine_ord, fence);
-                        return NtStatus::SUCCESS.raw();
-                    }
-                    Err(crate::stage_f::StageFError::Submit(6)) => {
-                        if ctx
-                            .pre_gsp
-                            .record_overflow_fault(fence, node_ord, engine_ord)
-                        {
-                            pre_gsp_mark_submitted(ctx, node_ord, engine_ord, fence);
-                        }
-                        return NtStatus::SUCCESS.raw();
-                    }
-                    Err(error) => {
-                        klog::record(
-                            b"PreGspSub",
-                            0,
-                            (u64::from(error.code()) << 32) | u64::from(error.detail()),
-                            u64::from(fence),
-                            va,
-                        );
-                        return NtStatus::SUCCESS.raw();
-                    }
-                }
-            }
+    use crate::stage_f::{StageFError, SubmissionOutcome};
+    if ctx.removed() {
+        // Nothing is issued and nothing will complete. The fence counts as
+        // submitted, so that an adapter reset ends it with the others.
+        if let Some(node) = scheduler_node(node_ord, engine_ord) {
+            crate::stage_f::advance_fence(&ctx.lanes[node * 8].submitted, fence);
         }
+        return NtStatus::SUCCESS.raw();
     }
-    match ctx.pre_gsp.submit_command_atomic(
-        &mut ctx.bar0_map,
-        ch,
-        va,
-        sub_len,
-        fence,
-        node_ord,
-        engine_ord,
-    ) {
-        Ok(crate::stage_f::SubmissionOutcome::Submitted(submission)) => {
-            pre_gsp_mark_submitted(ctx, node_ord, engine_ord, fence);
+    let packed = (u64::from(fence) << 32) | u64::from(ch);
+    let va = pushbuffer.map_or(0, |(va, _)| va);
+    let recorded = match pushbuffer {
+        Ok((va, len)) => ctx.pre_gsp.submit_command_atomic(
+            &mut ctx.bar0_map,
+            ch,
+            va,
+            len,
+            fence,
+            node_ord,
+            engine_ord,
+        ),
+        Err(refused) => ctx
+            .pre_gsp
+            .submit_failed_command(fence, node_ord, engine_ord)
+            .map(|()| SubmissionOutcome::Faulted(refused)),
+    };
+    let code = |error: StageFError| (u64::from(error.code()) << 32) | u64::from(error.detail());
+    match recorded {
+        Ok(SubmissionOutcome::Submitted(submission)) => {
             klog::record(b"PreGspSub", 1, packed, u64::from(submission.put), va);
         }
-        Ok(crate::stage_f::SubmissionOutcome::CompleteImmediately) => {
-            pre_gsp_mark_submitted(ctx, node_ord, engine_ord, fence);
+        Ok(SubmissionOutcome::CompleteImmediately) => {
             klog::record(b"PreGspSub", 2, packed, 0, 0);
         }
-        Ok(crate::stage_f::SubmissionOutcome::Faulted(error)) => {
-            pre_gsp_mark_submitted(ctx, node_ord, engine_ord, fence);
-            klog::record(
-                b"PreGspSub",
-                0,
-                (u64::from(error.code()) << 32) | u64::from(error.detail()),
-                u64::from(fence),
-                va,
-            );
-        }
-        Err(crate::stage_f::StageFError::Submit(6)) => {
-            if ctx
-                .pre_gsp
-                .record_overflow_fault(fence, node_ord, engine_ord)
-            {
-                pre_gsp_mark_submitted(ctx, node_ord, engine_ord, fence);
-            }
-            klog::record(b"PreGspSub", 0, (8u64 << 32) | 6, u64::from(fence), va);
+        Ok(SubmissionOutcome::Faulted(error)) => {
+            klog::record(b"PreGspSub", 0, code(error), u64::from(fence), va);
         }
         Err(error) => {
-            klog::record(
-                b"PreGspSub",
-                0,
-                (u64::from(error.code()) << 32) | u64::from(error.detail()),
-                u64::from(fence),
-                va,
-            );
+            klog::record(b"PreGspSub", 3, code(error), u64::from(fence), va);
+            return NtStatus::UNSUCCESSFUL.raw();
         }
+    }
+    if let Some(node) = scheduler_node(node_ord, engine_ord) {
+        crate::stage_f::advance_fence(&ctx.lanes[node * 8].submitted, fence);
     }
     NtStatus::SUCCESS.raw()
 }
@@ -8721,15 +9027,26 @@ unsafe extern "system" fn dxgk_ddi_submit_command(
             cw.device,
         )
     };
+    if ctx.pre_gsp.published {
+        let start = arg.dma_buffer_submission_start_offset;
+        let pushbuffer = arg
+            .dma_buffer_submission_end_offset
+            .checked_sub(start)
+            .and_then(|len| {
+                let va = arg.dma_buffer_virtual_address;
+                Some((va.checked_add(u64::from(start))?, len))
+            })
+            .ok_or(crate::stage_f::StageFError::Submit(3));
+        return unsafe {
+            pre_gsp_submit(ctx, ch, node_ord, arg.engine_ordinal, fence_id, pushbuffer)
+        };
+    }
     let eng_ord = arg.engine_ordinal;
     let start = arg.dma_buffer_submission_start_offset;
     let end = arg.dma_buffer_submission_end_offset;
     let Some(sub_len) = end.checked_sub(start) else {
         return NtStatus::SUCCESS.raw();
     };
-    if ctx.pre_gsp.published {
-        return unsafe { pre_gsp_submit_command(ctx, ch, node_ord, arg, sub_len) };
-    }
     let (Some(lane), Some(i)) = (gp_lane(node_ord, physical), gp_lane(node_ord, eng_ord)) else {
         return NtStatus::SUCCESS.raw();
     };
@@ -8895,6 +9212,41 @@ unsafe extern "system" fn dxgk_ddi_submit_command(
     NtStatus::SUCCESS.raw()
 }
 
+/// The pushbuffer of a pre-GSP virtual submission: the DMA buffer, run as on
+/// the `DxgkDdiSubmitCommand` path. A null-rendering or empty submission has
+/// nothing to run. Refused: a paging buffer with commands, since pre-GSP has no
+/// paging engine, and a stock user-mode driver's GPFIFO list in private data,
+/// which pre-GSP does not read.
+///
+/// # Safety
+/// `arg`'s private data pointer covers its advertised size.
+unsafe fn pre_gsp_virtual_pushbuffer(
+    arg: &DxgkArgSubmitCommandVirtual,
+) -> Result<(u64, u32), crate::stage_f::StageFError> {
+    use crate::stage_f::StageFError;
+    const PAGING: u32 = 1;
+    const NULL_RENDERING: u32 = 1 << 3;
+    let va = arg.dma_buffer_virtual_address;
+    if arg.flags & NULL_RENDERING != 0 {
+        return Ok((va, 0));
+    }
+    if arg.flags & PAGING != 0 {
+        return match arg.dma_buffer_size {
+            0 => Ok((va, 0)),
+            _ => Err(StageFError::Submit(7)),
+        };
+    }
+    let umd = arg
+        .dma_buffer_umd_private_data_size
+        .min(arg.dma_buffer_private_data_size);
+    if unsafe { private_kind(arg.dma_buffer_private_data, umd) }
+        == nv_win_abi::wddm::NVL_ESC_SIGNATURE
+    {
+        return Err(StageFError::Submit(8));
+    }
+    Ok((va, arg.dma_buffer_size))
+}
+
 unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
     miniport_device_context: Pvoid,
     args: *const DxgkArgSubmitCommandVirtual,
@@ -8935,6 +9287,11 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
     let Some(lane) = gp_lane(node_ord, physical) else {
         return NtStatus::INVALID_PARAMETER.raw();
     };
+    if ctx.pre_gsp.published {
+        let pushbuffer = unsafe { pre_gsp_virtual_pushbuffer(arg) };
+        let (engine, fence) = (arg.engine_ordinal, arg.submission_fence_id);
+        return unsafe { pre_gsp_submit(ctx, ch, node_ord, engine, fence, pushbuffer) };
+    }
     let submitter = ch;
     let fence_id = arg.submission_fence_id;
     let mut indexed = false;
@@ -11006,7 +11363,7 @@ unsafe extern "system" fn dxgk_ddi_interrupt_routine(
         return 1;
     }
     let pre = unsafe { &(*adapter).pregsp_intr };
-    if !pre.live() {
+    if !pre.live() || unsafe { adapter_removed(adapter) } {
         return 0;
     }
     let bar = unsafe { crate::pci::RawBar0::of(&raw const (*adapter).bar0_map) };
@@ -11427,7 +11784,26 @@ unsafe fn reset_from_timeout(miniport_device_context: Pvoid) -> NtStatusRaw {
         // verified CCSR/GR state and stopping every bound channel. Software
         // only notifications (zero-length/faulted) do not by themselves block
         // recovery; unverifiable hardware work keeps the conservative refusal.
-        if !ctx.pre_gsp.quiesce_for_reset(&mut ctx.bar0_map) {
+        let (epoch, lanes) = (ctx.pre_gsp.reset_epoch().as_ptr(), &ctx.lanes);
+        let iface = &ctx.dxgk_interface;
+        let commit = |newest: &crate::stage_f::NewestFences| {
+            let epoch = unsafe { AtomicU32::from_ptr(epoch) };
+            unsafe { commit_pre_gsp_reset(iface, epoch, lanes, newest, None) }.is_some()
+        };
+        let settled = ctx.pre_gsp.quiesce_for_reset(&mut ctx.bar0_map, commit);
+        if !settled && ctx.surprise_removed.load(Ordering::Acquire) {
+            // An absent device reads and writes no memory. The synchronized
+            // commit must still succeed; on failure the pending fences stay
+            // for a retry and the reset is refused rather than falsely reported.
+            let removed_commit = |newest: &crate::stage_f::NewestFences| {
+                let epoch = unsafe { AtomicU32::from_ptr(epoch) };
+                unsafe { commit_pre_gsp_reset(iface, epoch, lanes, newest, None) }.is_some()
+            };
+            if !ctx.pre_gsp.end_removed(removed_commit) {
+                klog::record(b"RstTmoWhy", 5, 0, 0, 0);
+                return NtStatus::UNSUCCESSFUL.raw();
+            }
+        } else if !settled {
             klog::record(b"RstTmoWhy", 5, 0, 0, 0);
             return NtStatus::UNSUCCESSFUL.raw();
         }
@@ -11492,7 +11868,9 @@ unsafe fn reset_from_timeout(miniport_device_context: Pvoid) -> NtStatusRaw {
         records.discard();
         lane.queued.store(0, Ordering::Release);
         lane.tracked.store(false, Ordering::Release);
-        // Pre-GSP fences are not in `tracking`, and none is pending here.
+        // Pre-GSP fences are not in `tracking`; `commit_pre_gsp_reset` has
+        // already ended them at the last submitted one. Never write the
+        // tracking cursor over that state.
         let issued = if ctx.pre_gsp.published {
             lane.completed.load(Ordering::Acquire)
         } else {
@@ -11674,18 +12052,117 @@ unsafe extern "system" fn dxgk_ddi_set_power_p_state(
     NtStatus::SUCCESS.raw()
 }
 
+/// Explicit readiness gate for the POST-display handoff. It must stay `false`
+/// until a hardware-verified current-connectivity and scanout source exists
+/// (this driver has no hot-plug or DDC read). The cached `ctx.display` head
+/// state and the acquired mode are not such a source.
+fn post_display_handoff_ready() -> bool {
+    false
+}
+
+/// Read-only evidence that the acquired POST target and framebuffer could be
+/// handed back: tracked child state, readable display fuse, BAR1 physical
+/// mode and published binding, POSTed state, current VRAM/BAR1 geometry and
+/// published exclusion coverage. The tracked child state is cached software
+/// state, so this evidence is necessary but not sufficient for a handoff until
+/// [`post_display_handoff_ready`] can be true with a real connectivity source.
+fn post_display_current(ctx: &WddmAdapterContext) -> bool {
+    use nv_win_core::gpu::MmioAccess;
+    if !ctx.display.heads[0].connected {
+        return false;
+    }
+    let fuse = MmioAccess::read32(
+        &ctx.bar0_map,
+        nv_win_core::gpu::display::profile::REG_FUSE_STATUS_OPT_DISPLAY,
+    );
+    if nv_win_core::gpu::pre_gsp::display_plan::vga_register_unreadable(fuse)
+        || !nv_win_core::gpu::display::DisplayProfile::is_fused_enabled(fuse)
+    {
+        return false;
+    }
+    let block = MmioAccess::read32(&ctx.bar0_map, nv_win_core::mmu::bar1_setup::BAR1_BLOCK);
+    if nv_win_core::gpu::pre_gsp::display_plan::vga_register_unreadable(block) {
+        return false;
+    }
+    let translated = block & nv_win_core::mmu::bar1_setup::BAR1_BLOCK_ENABLE != 0;
+    if ctx.pre_gsp.published {
+        if !ctx.pre_gsp.bar1_bound() || !translated {
+            return false;
+        }
+    } else if translated {
+        return false;
+    }
+    let probe = nv_win_core::gpu::pre_gsp::state_probe::PreGspStateProbe::read(&ctx.bar0_map);
+    if probe.posted() != Some(true) {
+        return false;
+    }
+    let Some(fb_bytes) = probe.vram_bytes() else {
+        return false;
+    };
+    let Ok(Some(range)) =
+        ctx.post_display
+            .geometry()
+            .vram_range(ctx.bar1_pa, ctx.bar1_size, fb_bytes)
+    else {
+        return false;
+    };
+    if ctx.pre_gsp.published
+        && !ctx
+            .pre_gsp
+            .plan
+            .memory
+            .excluded
+            .ranges()
+            .iter()
+            .any(|excluded| excluded.start <= range.start && range.end <= excluded.end)
+    {
+        return false;
+    }
+    true
+}
+
+/// PASSIVE_LEVEL. `STATUS_SUCCESS` would hand Dxgkrnl a display that stays
+/// visible on a connected target. The DDI requires checking that connection
+/// first, and this driver cannot: it has no hot-plug or DDC read, and cached
+/// child state is not proof of current connectivity. The readiness gate keeps
+/// the release conservative: it refuses before any device access or stop and
+/// leaves `display_info` untouched, so Dxgkrnl calls StopDevice.
 unsafe extern "system" fn dxgk_ddi_stop_device_and_release_post_display_ownership(
     miniport_device_context: Pvoid,
-    _target_id: u32,
-    display_info: Pvoid,
+    target_id: u32,
+    display_info: *mut DxgkDisplayInformation,
 ) -> NtStatusRaw {
-    if !display_info.is_null() {
-        let out = unsafe { core::slice::from_raw_parts_mut(display_info.cast::<u8>(), 0x28) };
-        for b in out.iter_mut() {
-            *b = core::hint::black_box(0);
+    if miniport_device_context.is_null() || display_info.is_null() {
+        return NtStatus::INVALID_PARAMETER.raw();
+    }
+    let ctx = miniport_device_context.cast::<WddmAdapterContext>();
+    let acquired = unsafe { (*ctx).post_display };
+    let recognised = acquired.released(target_id);
+    let detail = if recognised.is_some() { 2 } else { 0 };
+    klog::record(b"PostRelNo", u64::from(target_id), detail, 0, 0);
+    if !post_display_handoff_ready() {
+        return NtStatus::NOT_SUPPORTED.raw();
+    }
+    // Kept compiled for the future handoff work, but unreachable while the
+    // readiness gate above is false. Requires a real connectivity source.
+    if unsafe { adapter_removed(ctx) } {
+        return NtStatus::NOT_SUPPORTED.raw();
+    }
+    let Some(released) = recognised else {
+        return NtStatus::NOT_SUPPORTED.raw();
+    };
+    if !post_display_current(unsafe { &*ctx }) {
+        klog::record(b"PostRelNo", u64::from(target_id), 1, 0, 0);
+        return NtStatus::NOT_SUPPORTED.raw();
+    }
+    let status = unsafe { dxgk_ddi_stop_device(miniport_device_context) };
+    if status == NtStatus::SUCCESS.raw() {
+        unsafe {
+            display_info.write(released);
+            (*ctx).display.heads[0].connected = false;
         }
     }
-    unsafe { dxgk_ddi_stop_device(miniport_device_context) }
+    status
 }
 
 unsafe extern "system" fn dxgk_ddi_system_display_enable(
@@ -11715,6 +12192,11 @@ unsafe extern "system" fn dxgk_ddi_notify_surprise_removal(
     _removal_type: u32,
 ) -> NtStatusRaw {
     if !miniport_device_context.is_null() {
+        // PASSIVE_LEVEL, level zero: other DDIs, the completion worker and the
+        // interrupt routine run at the same time. The flag comes first: from
+        // here on every register and BAR1 access stops at `pci::Presence`.
+        let ctx = miniport_device_context.cast::<WddmAdapterContext>();
+        unsafe { (*ctx).surprise_removed.store(true, Ordering::Release) };
         // No request is sent to a GPU that is gone, and a wait in progress
         // ends on its next pass instead of at its deadline. The session
         // lock is not taken: the waiter holds it.
@@ -11724,9 +12206,14 @@ unsafe extern "system" fn dxgk_ddi_notify_surprise_removal(
             unsafe { GspRuntimeSession::mark_gone(session) };
             klog::record(b"GspGone", u64::from(_removal_type), 0, 0, 0);
         }
-        let ctx = miniport_device_context.cast::<WddmAdapterContext>();
-        unsafe { (*ctx).surprise_removed.store(true, Ordering::Release) };
         unsafe { clear_active_adapter_ctx(ctx) };
+        // Serialized with the interrupt routine and the worker's switches and
+        // notifications: each has ended before this returns or finds the
+        // device gone. No mutex is waited for, since its owner may be waiting
+        // for the hardware; owners notice the flag by themselves.
+        if unsafe { (&raw const (*ctx).pre_gsp.published).read() } {
+            unsafe { pre_gsp_intr_switch(ctx, PreGspIntrSwitch::Withdraw) };
+        }
     }
     NtStatus::SUCCESS.raw()
 }

@@ -15,6 +15,8 @@ use crate::gpu::legacy_hal::fifo::{
     encode_ramfc_userd_ptr, USERD_GP_PUT_OFFSET,
 };
 use crate::mmu::Aperture;
+use crate::uvm::kepler_host::{semaphore_release, A06F_MEM_OP_A, A16F_WFI};
+use crate::uvm::pushbuffer::{method_inc, SUBCH_HOST};
 
 pub const RAMFC_BYTES: u64 = 0x200;
 pub const INSTANCE_BYTES: u64 = 0x1000;
@@ -28,6 +30,78 @@ pub const GPFIFO_BYTES: u64 = GPFIFO_ENTRIES as u64 * GPFIFO_ENTRY_BYTES as u64;
 const ADDRESS_LIMIT: u64 = 1u64 << 40;
 const USERD_SHIFT: u8 = 9;
 const USERD_TARGET_VIDEO: u32 = 0;
+
+/// Completion page of one channel, in video memory: [`RELEASE_SLOTS`] release
+/// segments of [`RELEASE_BYTES`] each, then the semaphore word they write.
+pub const COMPLETION_PAGE_BYTES: u64 = 4096;
+/// Releases that may be issued and not yet executed on one channel. A power of
+/// two, so that `payload % RELEASE_SLOTS` stays consistent across the u32 wrap.
+pub const RELEASE_SLOTS: u32 = 64;
+pub const RELEASE_BYTES: u32 = 48;
+pub const RELEASE_WORDS: usize = RELEASE_BYTES as usize / 4;
+/// Byte offset of the semaphore word in the completion page.
+pub const COMPLETION_SEMAPHORE_OFFSET: u64 = RELEASE_SLOTS as u64 * RELEASE_BYTES as u64;
+const _: () = assert!(COMPLETION_SEMAPHORE_OFFSET + 4 <= COMPLETION_PAGE_BYTES);
+/// `NVC06F_WFI_SCOPE_ALL` (`clc06f.h`).
+const WFI_SCOPE_ALL: u32 = 1;
+/// `NVC06F_MEM_OP_C_MEMBAR_TYPE_SYS_MEMBAR` (`clc06f.h`).
+const MEM_OP_C_SYS_MEMBAR: u32 = 0;
+/// `NVC06F_MEM_OP_D_OPERATION_MEMBAR` in bits 31:27 (`clc06f.h`).
+const MEM_OP_D_MEMBAR: u32 = 5 << 27;
+
+/// Host methods that write `payload` to the semaphore once everything the
+/// channel did before them has finished: wait for idle, system memory barrier,
+/// 4-byte semaphore release. This is the sequence NVIDIA's UVM driver pushes
+/// for a Pascal semaphore release (535.183.01
+/// `uvm_hal_maxwell_host_semaphore_release`, which waits for idle and issues
+/// `uvm_hal_pascal_host_membar_sys` first). UVM runs it on copy channels with
+/// WFI scope 0; a DMA buffer here may issue graphics and compute work, so the
+/// wait covers every SCG type. `None` if the address does not fit the method.
+pub fn release_segment(semaphore_va: u64, payload: u32) -> Option<[u32; RELEASE_WORDS]> {
+    let mut words = [0u32; RELEASE_WORDS];
+    words[..7].copy_from_slice(&[
+        method_inc(SUBCH_HOST, A16F_WFI, 1),
+        WFI_SCOPE_ALL,
+        method_inc(SUBCH_HOST, A06F_MEM_OP_A, 4),
+        0,
+        0,
+        MEM_OP_C_SYS_MEMBAR,
+        MEM_OP_D_MEMBAR,
+    ]);
+    semaphore_release(&mut words[7..], semaphore_va, payload).ok()?;
+    Some(words)
+}
+
+/// The payload of the release after `issued`. `0xffff_ffff` is never issued:
+/// a lost device reads as all ones, which must not look like progress.
+pub const fn next_payload(issued: u32) -> u32 {
+    match issued.wrapping_add(1) {
+        u32::MAX => 0,
+        next => next,
+    }
+}
+
+/// The semaphore word of a channel whose newest release is `issued`, or
+/// `None` if the word cannot be that channel's progress: it is all ones, or
+/// more than [`RELEASE_SLOTS`] releases behind or ahead of `issued`.
+pub const fn observed_payload(word: u32, issued: u32) -> Option<u32> {
+    if word == u32::MAX || issued.wrapping_sub(word) > RELEASE_SLOTS {
+        None
+    } else {
+        Some(word)
+    }
+}
+
+/// Whether the release of `payload` has executed, given the observed word.
+pub const fn released(observed: u32, payload: u32) -> bool {
+    observed.wrapping_sub(payload) as i32 >= 0
+}
+
+/// Whether one more release may be issued: its segment slot is free only once
+/// the release [`RELEASE_SLOTS`] before it has executed.
+pub const fn release_slot_free(observed: u32, issued: u32) -> bool {
+    next_payload(issued).wrapping_sub(observed) <= RELEASE_SLOTS
+}
 
 /// RAMFC byte offsets in the Pascal instance block.
 pub const RAMFC_USERD_LO: u32 = 0x08;
@@ -309,6 +383,44 @@ mod tests {
         assert_eq!(at(RAMFC_PBDMA_TIMESLICE as usize), 0x1000_0010);
         assert_eq!(at(0x40), 0, "USERD offsets inside the instance stay zero");
         assert_eq!(at(0x1fc), 0);
+    }
+
+    #[test]
+    fn release_segment_waits_for_idle_and_membar_before_the_release() {
+        assert_eq!(
+            release_segment(0x0000_00ff_e001_0c00, 7).unwrap(),
+            [
+                0x2001_001e, // WFI
+                1,           // SCOPE_ALL
+                0x2004_000a, // MEM_OP_A..D
+                0,
+                0,
+                0,           // MEM_OP_C: SYS_MEMBAR
+                5 << 27,     // MEM_OP_D: MEMBAR
+                0x2004_0004, // SEMAPHOREA..D
+                0x0000_00ff,
+                0xe001_0c00,
+                7,
+                0x0110_0002, // RELEASE, 4 bytes, no further WFI
+            ]
+        );
+        assert_eq!(release_segment(1 << 40, 7), None);
+        assert_eq!(release_segment(0x1002, 7), None);
+    }
+
+    #[test]
+    fn release_payloads_skip_all_ones_and_compare_across_the_wrap() {
+        assert_eq!(next_payload(0), 1);
+        assert_eq!(next_payload(u32::MAX - 1), 0);
+        assert_eq!(observed_payload(u32::MAX, u32::MAX - 1), None);
+        assert_eq!(observed_payload(0xffff_ffc0, 0), Some(0xffff_ffc0));
+        assert_eq!(observed_payload(0xffff_ffbf, 0), None);
+        assert_eq!(observed_payload(2, 1), None);
+        assert!(released(0, u32::MAX - 1));
+        assert!(!released(u32::MAX - 1, 0));
+        assert!(release_slot_free(0, 63));
+        assert!(!release_slot_free(0, 64));
+        assert!(release_slot_free(0xffff_ffc0, u32::MAX - 1));
     }
 
     #[test]

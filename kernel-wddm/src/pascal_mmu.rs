@@ -158,6 +158,9 @@ impl RootPage {
         if root_pa == 0 || root_pa & 0xfff != 0 {
             return Err(StageFError::Root(1));
         }
+        if crate::stage_f::injected_failure(crate::stage_f::ROOT_FAIL_ROOT_MAP) {
+            return Err(StageFError::Root(5));
+        }
         let ptr = unsafe { crate::nt::MmMapIoSpaceEx(root_pa, 0x1000, crate::nt::PAGE_READWRITE) };
         if ptr.is_null() {
             return Err(StageFError::Root(5));
@@ -170,6 +173,9 @@ impl RootPage {
     /// clears the entry).
     pub(crate) fn write_channel_entry(&mut self, pde: u64) -> Result<(), StageFError> {
         if self.ptr.is_null() {
+            return Err(StageFError::Root(5));
+        }
+        if crate::stage_f::injected_failure(crate::stage_f::ROOT_FAIL_PDE_WRITE) {
             return Err(StageFError::Root(5));
         }
         let index = pascal_wddm::CHANNEL_PD2_INDEX as usize;
@@ -314,7 +320,7 @@ pub(crate) fn submit_runlist(
     Err(StageFError::Runlist(3))
 }
 
-/// Zeroes channel `channel`'s two PTEs in the per-root PTE page before the
+/// Zeroes channel `channel`'s three PTEs in the per-root PTE page before the
 /// slot is detached from a shared root.
 pub(crate) fn clear_slot_mappings(
     bar0: &mut MappedBar0,
@@ -325,8 +331,34 @@ pub(crate) fn clear_slot_mappings(
     if tables_fb & 0xfff != 0 {
         return Err(StageFError::Root(1));
     }
-    let address = tables_fb + pascal_wddm::CHANNEL_PTE_PAGE_OFFSET + offset;
-    zero_page(bar0, address, 16).map_err(|_| StageFError::Root(4))
+    let completion =
+        pascal_wddm::channel_completion_pte_offset(channel).ok_or(StageFError::Root(1))?;
+    let pte_page = tables_fb + pascal_wddm::CHANNEL_PTE_PAGE_OFFSET;
+    zero_page(bar0, pte_page + offset, 16).map_err(|_| StageFError::Root(4))?;
+    zero_page(bar0, pte_page + completion, 8).map_err(|_| StageFError::Root(4))
+}
+
+/// Writes the release segment of `payload` into its slot of the completion
+/// page at `completion_fb` and returns the segment's GPU VA for channel
+/// `channel`. The caller has checked that the slot is free.
+pub(crate) fn write_release_segment(
+    bar0: &mut MappedBar0,
+    completion_fb: u64,
+    channel: u16,
+    payload: u32,
+) -> Result<u64, StageFError> {
+    let va = pascal_wddm::channel_completion_va(channel).ok_or(StageFError::Submit(1))?;
+    let offset = u64::from(payload % pascal_channel::RELEASE_SLOTS)
+        * u64::from(pascal_channel::RELEASE_BYTES);
+    let words =
+        pascal_channel::release_segment(va + pascal_channel::COMPLETION_SEMAPHORE_OFFSET, payload)
+            .ok_or(StageFError::Submit(3))?;
+    let mut bytes = [0u8; pascal_channel::RELEASE_BYTES as usize];
+    for (chunk, word) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(words) {
+        *chunk = word.to_le_bytes();
+    }
+    write_bytes(bar0, completion_fb + offset, &bytes).map_err(|_| StageFError::Submit(4))?;
+    Ok(va + offset)
 }
 
 fn valid_fb_span(address: u64, bytes: u64) -> bool {
@@ -643,6 +675,8 @@ pub(crate) struct ChannelPages {
     pub instance_fb: u64,
     pub gpfifo_fb: u64,
     pub userd_fb: u64,
+    /// The channel's release segments and completion semaphore.
+    pub completion_fb: u64,
     pub tables_fb: u64,
     pub channel_id: u16,
     pub gpfifo_entries: u32,
@@ -659,10 +693,11 @@ fn write_pdb(bar0: &mut MappedBar0, instance_fb: u64, shim_fb: u64) -> Result<()
 }
 
 /// Programs one Pascal channel's VRAM state: clears the instance, GPFIFO and
-/// USERD slot pages; writes the RAMFC words and Pascal PDB into the instance
-/// page; writes the channel's two PTEs (GPFIFO and USERD pages) into the
-/// per-root PTE page. The RAMFC GPFIFO base is the channel's 40-bit GPU VA in
-/// the private KMD window, and the USERD pointer is the VRAM slot address.
+/// USERD slot pages and the completion semaphore; writes the RAMFC words and
+/// Pascal PDB into the instance page; writes the channel's three PTEs (GPFIFO,
+/// USERD and completion pages) into the per-root PTE page. The RAMFC GPFIFO
+/// base is the channel's 40-bit GPU VA in the private KMD window, and the
+/// USERD pointer is the VRAM slot address.
 #[inline(never)]
 pub(crate) fn write_channel(
     bar0: &mut MappedBar0,
@@ -672,6 +707,7 @@ pub(crate) fn write_channel(
         || pages.instance_fb & 0xfff != 0
         || pages.gpfifo_fb & 0xfff != 0
         || pages.userd_fb & (pascal_channel::USERD_BYTES - 1) != 0
+        || pages.completion_fb & 0xfff != 0
         || pages.tables_fb & 0xfff != 0
     {
         return Err(StageFError::Root(1));
@@ -694,12 +730,21 @@ pub(crate) fn write_channel(
         .map_err(|_| StageFError::Root(4))?;
     zero_page(bar0, pages.userd_fb, pascal_channel::USERD_BYTES)
         .map_err(|_| StageFError::Root(4))?;
+    // A release segment is written before the GP entry that points at it, so
+    // only the semaphore needs a starting value.
+    write_u32(
+        bar0,
+        pages.completion_fb + pascal_channel::COMPLETION_SEMAPHORE_OFFSET,
+        0,
+    )
+    .map_err(|_| StageFError::Root(4))?;
     write_slot_mappings(bar0, pages)
 }
 
-/// Writes the channel's two PTEs (GPFIFO and USERD pages) into the per-root
-/// PTE page. The ring, USERD and RAMFC contents are not touched, so a channel
-/// that moves to another root keeps its GP_GET/GP_PUT position.
+/// Writes the channel's three PTEs (GPFIFO, USERD and completion pages) into
+/// the per-root PTE page. The ring, USERD, completion and RAMFC contents are
+/// not touched, so a channel that moves to another root keeps its
+/// GP_GET/GP_PUT position and its release sequence.
 pub(crate) fn write_slot_mappings(
     bar0: &mut MappedBar0,
     pages: &ChannelPages,
@@ -709,10 +754,12 @@ pub(crate) fn write_slot_mappings(
         pages.channel_id,
         pages.gpfifo_fb,
         pages.userd_fb & !0xfff,
+        pages.completion_fb,
     )
     .map_err(|_| StageFError::Root(3))?;
     write_u64(bar0, ptes.gpfifo_address, ptes.gpfifo_word).map_err(|_| StageFError::Root(4))?;
-    write_u64(bar0, ptes.userd_address, ptes.userd_word).map_err(|_| StageFError::Root(4))
+    write_u64(bar0, ptes.userd_address, ptes.userd_word).map_err(|_| StageFError::Root(4))?;
+    write_u64(bar0, ptes.completion_address, ptes.completion_word).map_err(|_| StageFError::Root(4))
 }
 
 /// Binds a Pascal channel's instance block in CCSR (`_nv027684rm`,
@@ -978,12 +1025,14 @@ pub(crate) fn flush_all(bar0: &mut impl MmioAccess) -> Result<(), NvStatus> {
 pub(crate) struct Bar1Window {
     base: *mut u8,
     size: usize,
+    presence: crate::pci::Presence,
 }
 
 impl Bar1Window {
     pub(crate) const EMPTY: Self = Self {
         base: core::ptr::null_mut(),
         size: 0,
+        presence: crate::pci::Presence::UNBOUND,
     };
 
     /// Maps the BAR1 physical window `bar1_pa + offset` for `bytes` bytes.
@@ -991,7 +1040,12 @@ impl Bar1Window {
     /// # Safety
     /// The caller owns the PCI BAR1 resource range and unmaps the returned
     /// window before the device resources are released.
-    pub(crate) unsafe fn map(bar1_pa: u64, offset: u64, bytes: u64) -> Option<Self> {
+    pub(crate) unsafe fn map(
+        bar1_pa: u64,
+        offset: u64,
+        bytes: u64,
+        presence: crate::pci::Presence,
+    ) -> Option<Self> {
         let size = usize::try_from(bytes).ok()?;
         if bar1_pa == 0 || size == 0 {
             return None;
@@ -1005,6 +1059,7 @@ impl Bar1Window {
         Some(Self {
             base: base.cast(),
             size,
+            presence,
         })
     }
 
@@ -1012,23 +1067,35 @@ impl Bar1Window {
         !self.base.is_null() && self.size != 0
     }
 
-    /// One posted 32-bit USERD write inside the mapped window.
+    /// One posted 32-bit USERD write inside the mapped window of a device
+    /// that is present.
     pub(crate) fn write32(&mut self, offset: u32, value: u32) -> bool {
         let off = offset as usize;
-        if self.base.is_null() || off.checked_add(4).is_none_or(|end| end > self.size) {
+        if self.base.is_null()
+            || self.presence.gone()
+            || off.checked_add(4).is_none_or(|end| end > self.size)
+        {
             return false;
         }
+        #[cfg(test)]
+        crate::host::device_access();
         unsafe { self.base.add(off).cast::<u32>().write_volatile(value) };
         true
     }
 
-    /// Reads back one USERD word from the mapped BAR1 window (diagnostics/tests).
+    /// Reads back one USERD word from the mapped BAR1 window of a device that
+    /// is present (diagnostics/tests).
     #[allow(dead_code)]
     pub(crate) fn read32(&self, offset: u32) -> Option<u32> {
         let off = offset as usize;
-        if self.base.is_null() || off.checked_add(4).is_none_or(|end| end > self.size) {
+        if self.base.is_null()
+            || self.presence.gone()
+            || off.checked_add(4).is_none_or(|end| end > self.size)
+        {
             return None;
         }
+        #[cfg(test)]
+        crate::host::device_access();
         Some(unsafe { self.base.add(off).cast::<u32>().read_volatile() })
     }
 
@@ -1463,13 +1530,14 @@ pub(crate) fn bind_bar1(
         let _ = restore_userd_bar1(bar0, previous_block, previous_userd);
         return Err(error);
     }
-    let mut window = match unsafe { Bar1Window::map(bar1_pa, plan.userd_va, pool_bytes) } {
-        Some(window) => window,
-        None => {
-            let _ = restore_userd_bar1(bar0, previous_block, previous_userd);
-            return Err(StageFError::Bar1(6));
-        }
-    };
+    let mut window =
+        match unsafe { Bar1Window::map(bar1_pa, plan.userd_va, pool_bytes, bar0.presence()) } {
+            Some(window) => window,
+            None => {
+                let _ = restore_userd_bar1(bar0, previous_block, previous_userd);
+                return Err(StageFError::Bar1(6));
+            }
+        };
     bar0.write32(BAR1_USERD_BASE, userd_word);
     if bar0.read32(BAR1_USERD_BASE) != userd_word {
         unsafe { window.unmap() };

@@ -251,6 +251,21 @@ pub(super) unsafe fn apply(
     // fill_page_table_level_desc currently publishes 4096 bytes for every
     // level. The 44-bit OS root spans multiple hardware pages on stock.
     let result = if pre_gsp {
+        // Nothing may reach a range reported to Windows as invalid memory.
+        // Checked for the whole request before the first entry is written.
+        nv_win_core::mmu::pascal_wddm::check_local(request, &tables, |address, bytes| {
+            tables.ctx.pre_gsp.plan.segments.admits(address, bytes)
+        })
+        .map_err(|_| {
+            klog::record(
+                b"PreGspPteBad",
+                u64::from(u.page_table_level),
+                u64::from(request.start),
+                u64::from(request.count),
+                u.first_pte_virtual_address,
+            );
+            NtStatus::INVALID_PARAMETER
+        })?;
         nv_win_core::mmu::pascal_wddm::write(
             request,
             &mut tables,
@@ -319,7 +334,8 @@ pub(super) unsafe fn flush(
             request.root_segment_offset,
             request.start_virtual_address,
             request.end_virtual_address,
-        ) {
+        ) && !ctx.removed()
+        {
             klog::record(
                 b"PreGspTlb",
                 u64::from(status.0 as u32),

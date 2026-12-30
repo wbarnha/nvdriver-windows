@@ -263,10 +263,15 @@ pub fn reserved_region(
     if usable == 0 {
         return Err(p::Error::Regions);
     }
-    let hidden_bytes = hidden_aperture_bytes(
-        |_| Ok::<u32, p::Error>(fault_entries),
-        HiddenConfig::PHYSICAL,
-    )?;
+    // Same rounding as `_nv039315rm` (`hidden_aperture_bytes`), but checked:
+    // a large readable entry count must fail closed rather than wrap into a
+    // small hidden window and under-reserve the page tables.
+    let hidden = u64::from(fault_entries)
+        .checked_mul(0x20)
+        .and_then(|bytes| bytes.checked_add(0xfff))
+        .ok_or(p::Error::Regions)?;
+    let hidden = hidden & !0xfff;
+    let hidden_bytes = u32::try_from(hidden).map_err(|_| p::Error::Regions)?;
     let ranges = p::hidden_range(
         p::Bar2Ranges {
             visible_limit: p::DEFAULT_VISIBLE_LIMIT,
@@ -291,7 +296,7 @@ pub fn reserved_region(
         ..p::Region::default()
     })?;
     let mut usable_after = usable;
-    let megabytes = (usable + 0xfffff) >> 20;
+    let megabytes = usable.div_ceil(0x10_0000);
     let base = p::init_reserved(
         &mut table,
         &mut usable_after,

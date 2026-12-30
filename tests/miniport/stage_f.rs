@@ -45,16 +45,13 @@ fn plan_from_probe_builds_gp107_publication_and_rejects_bad_inputs() {
         plan.memory.windows_local_upper_bound,
         (3840 << 20) - wddm_plan::VGA_DISPLAY_BYTES
     );
-    assert_eq!(
-        plan.segments.local_bytes,
-        (3840 << 20) - wddm_plan::VGA_DISPLAY_BYTES
-    );
+    assert_eq!(plan.segments.local_bytes, 3840 << 20);
     assert_eq!(plan.segments.aperture_bytes, 8 << 30);
     assert_eq!(plan.segments.host_aperture, host);
     assert_eq!(plan.system_memory_bytes, 16 << 30);
 
-    // Discovered WPR/VPR and display ranges are subtracted from the local
-    // budget; overlapping ranges are merged.
+    // Discovered WPR/VPR and display ranges become invalid ranges of the local
+    // segment; overlapping ranges are merged.
     use nv_win_core::mmu::vram::Range;
     let excluded = [
         Range {
@@ -79,9 +76,13 @@ fn plan_from_probe_builds_gp107_publication_and_rejects_bad_inputs() {
         with_wpr.memory.excluded_bytes,
         wddm_plan::VGA_DISPLAY_BYTES + 0x6_0000
     );
+    assert_eq!(with_wpr.segments.local_bytes, 3840 << 20);
     assert_eq!(
-        with_wpr.segments.local_bytes,
-        (3840 << 20) - wddm_plan::VGA_DISPLAY_BYTES - 0x6_0000
+        with_wpr.segments.invalid.ranges()[1],
+        Range {
+            start: 0x10_0000,
+            end: 0x16_0000,
+        }
     );
 
     assert_eq!(
@@ -113,7 +114,7 @@ fn plan_from_probe_builds_gp107_publication_and_rejects_bad_inputs() {
         Err(StageFError::NotPublished)
     ));
     assert_eq!(
-        runtime.activate(plan, FbOwner::empty()),
+        runtime.activate(&plan, FbOwner::empty()),
         Err(StageFError::NotPublished)
     );
     assert!(runtime.is_empty());
@@ -145,9 +146,9 @@ fn activate_retains_owner_and_reserves_only_the_driver_vram_window() {
     )
     .expect("posted 4 GiB card owns a VRAM heap");
     let local = plan.segments.local_bytes;
-    assert_eq!(local, (3840 << 20) - wddm_plan::VGA_DISPLAY_BYTES);
+    assert_eq!(local, 3840 << 20);
     let mut runtime = PreGspRuntime::default();
-    runtime.activate(plan, owner).unwrap();
+    runtime.activate(&plan, owner).unwrap();
     assert!(runtime.published);
     assert_eq!(runtime.owner_bytes(), 4 << 30);
     let system = runtime.roots()[0];
@@ -240,8 +241,8 @@ fn activate_retains_owner_and_reserves_only_the_driver_vram_window() {
     runtime.release_root(&mut mapped, 8).unwrap();
     assert_eq!(runtime.owner_free_ranges(), &after_pages[..]);
 
-    // A lease larger than the driver window (256 MiB reserve plus the
-    // 256 KiB VGA/display exclusion) would start below local_bytes; it must be
+    // A lease larger than the 256 MiB driver window would start below
+    // local_bytes; it must be
     // refused and returned to the heap.
     let before_fail = runtime.owner_free_ranges().to_vec();
     assert!(matches!(
@@ -255,19 +256,15 @@ fn activate_retains_owner_and_reserves_only_the_driver_vram_window() {
     assert!(runtime.root_shim(true, 0).is_none());
     assert_eq!(runtime.owner_bytes(), 0);
 
-    // Without a caller reserve only the VGA-excluded bytes remain as the driver
-    // window; a 2 GiB BAR1 table block no longer fits, so activation fails
+    // Without a caller reserve there is no driver window, so activation fails
     // closed and leaves the runtime empty.
     let (no_reserve, owner) =
         PreGspRuntime::prepare_owned(&mut mapped, 2 << 30, 16 << 30, None, 0).unwrap();
-    assert_eq!(
-        no_reserve.segments.local_bytes,
-        (4 << 30) - wddm_plan::VGA_DISPLAY_BYTES
-    );
+    assert_eq!(no_reserve.segments.local_bytes, 4 << 30);
     assert_eq!(no_reserve.segments.host_aperture, None);
     let mut rejected = PreGspRuntime::default();
     assert_eq!(
-        rejected.activate(no_reserve, owner),
+        rejected.activate(&no_reserve, owner),
         Err(StageFError::Reserve)
     );
     assert!(rejected.is_empty());
@@ -372,7 +369,7 @@ fn channel_root_tables_share_per_root_and_bar1_userd_drives_submission() {
     .unwrap();
     let local = plan.segments.local_bytes;
     let mut runtime = PreGspRuntime::default();
-    runtime.activate(plan, owner).unwrap();
+    runtime.activate(&plan, owner).unwrap();
     mapped.write32(0x0010_0c80, 0x0020_8001).unwrap();
     assert_ne!(runtime.runlist_fb(), 0);
     let pr = |address: u64| 0x0070_0000u32 + (address & 0xffff) as u32;
@@ -407,6 +404,7 @@ fn channel_root_tables_share_per_root_and_bar1_userd_drives_submission() {
     crate::pascal_mmu::write_root_shim(&mut mapped, system.shim_fb, 0x1234_5000).unwrap();
     crate::pascal_mmu::write_channel(&mut mapped, &pages0).unwrap();
     runtime.record_root(true, 0, 0x1234_5000, 512).unwrap();
+    runtime.open_submissions(0).unwrap();
 
     // The bound channel joins runlist 0 as a single-channel TSG.
     runtime.publish_runlist(&mut mapped).unwrap();
@@ -469,9 +467,38 @@ fn channel_root_tables_share_per_root_and_bar1_userd_drives_submission() {
     let first = runtime
         .submit_gpfifo(&mut mapped, 0, 0x1000, 16, false)
         .unwrap();
+    // The DMA buffer's entry, then the entry of its release.
     assert_eq!(first.gpfifo_offset, 0);
-    assert_eq!(first.put, 1);
+    assert_eq!(first.put, 2);
     assert_eq!(first.entry, [0x1000, 0x1100]);
+    // Payload 1 uses release segment 1 of the channel's completion page.
+    let release_va = pascal_wddm::channel_completion_va(0).unwrap() + 48;
+    assert_eq!(
+        nv_win_core::gpu::MmioAccess::read32(
+            &mapped,
+            0x0070_0000 + (system.gpfifo_fb & 0xffff) as u32 + 8
+        ),
+        release_va as u32
+    );
+    assert_eq!(
+        nv_win_core::gpu::MmioAccess::read32(
+            &mapped,
+            0x0070_0000 + (system.gpfifo_fb & 0xffff) as u32 + 12
+        ),
+        (release_va >> 32) as u32 | (12 << 10)
+    );
+    let segment =
+        pascal_channel::release_segment(pascal_wddm::channel_completion_va(0).unwrap() + 0xc00, 1)
+            .unwrap();
+    for (word, &expected) in segment.iter().enumerate() {
+        assert_eq!(
+            nv_win_core::gpu::MmioAccess::read32(
+                &mapped,
+                pr(system.completion_fb + 48 + 4 * word as u64)
+            ),
+            expected
+        );
+    }
     let gpfifo_pramin = 0x0070_0000 + (system.gpfifo_fb & 0xffff) as u32;
     assert_eq!(
         nv_win_core::gpu::MmioAccess::read32(&mapped, gpfifo_pramin),
@@ -483,18 +510,18 @@ fn channel_root_tables_share_per_root_and_bar1_userd_drives_submission() {
     );
     assert_eq!(
         runtime.bar1_window_word(pascal_channel::userd_put_offset(0).unwrap()),
-        Some(1)
+        Some(2)
     );
-    // Second entry at offset 8; GP_PUT doorbell advances to 2.
+    // Second DMA buffer at entry 2; GP_PUT doorbell advances to 4.
     let second = runtime
         .submit_gpfifo(&mut mapped, 0, 0x2000, 8, true)
         .unwrap();
-    assert_eq!(second.gpfifo_offset, 8);
-    assert_eq!(second.put, 2);
+    assert_eq!(second.gpfifo_offset, 16);
+    assert_eq!(second.put, 4);
     assert_eq!(second.entry, [0x2000, 0x8000_0900]);
     assert_eq!(
         runtime.bar1_window_word(pascal_channel::userd_put_offset(0).unwrap()),
-        Some(2)
+        Some(4)
     );
     assert_eq!(
         runtime.submit_gpfifo(&mut mapped, 0x77, 0x3000, 4, false),
@@ -505,15 +532,19 @@ fn channel_root_tables_share_per_root_and_bar1_userd_drives_submission() {
         Err(StageFError::Submit(3))
     );
 
-    // Fence tracking: consume the two raw entries (GP_GET = 2), then a tracked
-    // submission at slot 2 stays pending until GP_GET advances past it.
-    nv_win_core::gpu::MmioAccess::write32(&mut mapped, pr(system.userd_fb + 0x88), 2);
-    let tracked = runtime
-        .submit_command(&mut mapped, 0, 0x4000, 16, 21, 1, 0)
+    // Fence tracking: finish the two raw submissions, then a tracked one at
+    // entry 4 stays pending until its release has executed.
+    let semaphore = pr(system.completion_fb + pascal_channel::COMPLETION_SEMAPHORE_OFFSET);
+    nv_win_core::gpu::MmioAccess::write32(&mut mapped, pr(system.userd_fb + 0x88), 4);
+    nv_win_core::gpu::MmioAccess::write32(&mut mapped, semaphore, 2);
+    let SubmissionOutcome::Submitted(tracked) = runtime
+        .submit_command_atomic(&mut mapped, 0, 0x4000, 16, 21, 1, 0)
         .unwrap()
-        .unwrap();
-    assert_eq!(tracked.gpfifo_offset, 16);
-    assert_eq!(tracked.put, 3);
+    else {
+        panic!("not issued");
+    };
+    assert_eq!(tracked.gpfifo_offset, 32);
+    assert_eq!(tracked.put, 6);
     assert_eq!(tracked.entry, [0x4000, 0x1100]);
     assert_eq!(runtime.pending_count(), 1);
     let mut batch = [CompletedFence::EMPTY; 4];
@@ -521,7 +552,13 @@ fn channel_root_tables_share_per_root_and_bar1_userd_drives_submission() {
         runtime.poll_completions(&mut mapped, &mut batch).unwrap(),
         0
     );
-    nv_win_core::gpu::MmioAccess::write32(&mut mapped, pr(system.userd_fb + 0x88), 3);
+    // Fetched is not executed.
+    nv_win_core::gpu::MmioAccess::write32(&mut mapped, pr(system.userd_fb + 0x88), 6);
+    assert_eq!(
+        runtime.poll_completions(&mut mapped, &mut batch).unwrap(),
+        0
+    );
+    nv_win_core::gpu::MmioAccess::write32(&mut mapped, semaphore, 3);
     assert_eq!(
         runtime.poll_completions(&mut mapped, &mut batch).unwrap(),
         1
@@ -538,12 +575,10 @@ fn channel_root_tables_share_per_root_and_bar1_userd_drives_submission() {
     );
 
     // Zero-length submission completes immediately without a GPFIFO entry.
-    assert_eq!(
-        runtime
-            .submit_command(&mut mapped, 0, 0, 0, 22, 2, 0)
-            .unwrap(),
-        None
-    );
+    assert!(matches!(
+        runtime.submit_command_atomic(&mut mapped, 0, 0, 0, 22, 2, 0),
+        Ok(SubmissionOutcome::CompleteImmediately)
+    ));
     assert_eq!(runtime.pending_count(), 1);
     assert_eq!(
         runtime.poll_completions(&mut mapped, &mut batch).unwrap(),
@@ -557,7 +592,7 @@ fn channel_root_tables_share_per_root_and_bar1_userd_drives_submission() {
     assert_eq!(runtime.pending_count(), 0);
 
     // Failed submissions complete as faulted fences.
-    assert!(runtime.queue_failed_submission(23, 3, 0));
+    runtime.submit_failed_command(23, 3, 0).unwrap();
     assert_eq!(
         runtime.poll_completions(&mut mapped, &mut batch).unwrap(),
         1
@@ -566,10 +601,16 @@ fn channel_root_tables_share_per_root_and_bar1_userd_drives_submission() {
     assert!(batch[0].faulted);
     let seq = [batch[0].seq];
     runtime.ack_completions(&seq);
+    assert!(matches!(
+        runtime.submit_command_atomic(&mut mapped, 0x99, 0x5000, 16, 24, 0, 0),
+        Ok(SubmissionOutcome::Faulted(StageFError::Submit(1)))
+    ));
     assert_eq!(
-        runtime.submit_command(&mut mapped, 0x99, 0x5000, 16, 24, 0, 0),
-        Err(StageFError::Submit(1))
+        runtime.poll_completions(&mut mapped, &mut batch).unwrap(),
+        1
     );
+    assert!(batch[0].faulted && batch[0].fence == 24);
+    runtime.ack_completions(&[batch[0].seq]);
 
     // A second context on the same WDDM root shares the table set; a third
     // context on another root gets its own table set.
@@ -585,6 +626,7 @@ fn channel_root_tables_share_per_root_and_bar1_userd_drives_submission() {
     crate::pascal_mmu::write_root_shim(&mut mapped, slot1.shim_fb, 0x2222_2000).unwrap();
     crate::pascal_mmu::write_channel(&mut mapped, &pages1).unwrap();
     runtime.record_root(false, 0x55, 0x2222_2000, 512).unwrap();
+    runtime.open_submissions(0x55).unwrap();
     runtime.publish_runlist(&mut mapped).unwrap();
     assert_eq!(runtime.runlist_entries(), 4);
     let slot2 = runtime.ensure_channel(false, 0x66).unwrap();
@@ -713,7 +755,7 @@ fn bar1_host_aperture_owner_maps_unmaps_and_invalidates_big_pages() {
     let local = plan.segments.local_bytes;
     assert_eq!(plan.segments.host_aperture, Some(host));
     let mut runtime = PreGspRuntime::default();
-    runtime.activate(plan, owner).unwrap();
+    runtime.activate(&plan, owner).unwrap();
     let bar1 = runtime.bar1_plan();
     assert_eq!(bar1.span, BAR1_SIZE);
     assert_eq!(bar1.aperture_bytes, 224 << 20);
@@ -857,7 +899,7 @@ fn bar1_host_aperture_owner_maps_unmaps_and_invalidates_big_pages() {
 }
 
 #[test]
-fn pre_gsp_interrupt_wake_completes_tracked_fence_after_gp_get_advances() {
+fn pre_gsp_interrupt_wake_completes_tracked_fence_after_its_release() {
     use nv_win_abi::wddm::PciResourceBar;
     use nv_win_core::gpu::gp102_nonstall::{IrqResult, Routing, MAX_LCE};
     use nv_win_core::gpu::pre_gsp::intr_plan::Rearm;
@@ -883,7 +925,7 @@ fn pre_gsp_interrupt_wake_completes_tracked_fence_after_gp_get_advances() {
     )
     .unwrap();
     let mut runtime = PreGspRuntime::default();
-    runtime.activate(plan, owner).unwrap();
+    runtime.activate(&plan, owner).unwrap();
     nv_win_core::gpu::MmioAccess::write32(&mut mapped, 0x0010_0c80, 0x0020_8001);
     let tables = runtime
         .attach_root(&mut mapped, 0, 0x1234_5000, 512)
@@ -893,16 +935,19 @@ fn pre_gsp_interrupt_wake_completes_tracked_fence_after_gp_get_advances() {
     crate::pascal_mmu::write_root_shim(&mut mapped, system.shim_fb, 0x1234_5000).unwrap();
     crate::pascal_mmu::write_channel(&mut mapped, &pages).unwrap();
     runtime.record_root(true, 0, 0x1234_5000, 512).unwrap();
+    runtime.open_submissions(0).unwrap();
     runtime
         .bind_bar1(&mut mapped, 0x5000_0000, 256 << 20)
         .unwrap();
 
-    // Submit one tracked fence; GP_GET still equals its slot, so it is pending.
-    let tracked = runtime
-        .submit_command(&mut mapped, 0, 0x4000, 16, 21, 1, 0)
+    // Submit one tracked fence; its release has not executed, so it is pending.
+    let SubmissionOutcome::Submitted(tracked) = runtime
+        .submit_command_atomic(&mut mapped, 0, 0x4000, 16, 21, 1, 0)
         .unwrap()
-        .unwrap();
-    assert_eq!((tracked.gpfifo_offset, tracked.put), (0, 1));
+    else {
+        panic!("not issued");
+    };
+    assert_eq!((tracked.gpfifo_offset, tracked.put), (0, 2));
     assert_eq!(runtime.pending_count(), 1);
     let mut batch = [CompletedFence::EMPTY; 4];
     assert_eq!(
@@ -942,13 +987,17 @@ fn pre_gsp_interrupt_wake_completes_tracked_fence_after_gp_get_advances() {
         "DPC wake event must be signaled"
     );
 
-    // Woken worker reads GP_GET through PRAMIN; hardware advanced past slot 0.
+    // Woken worker reads the semaphore through PRAMIN; the release executed.
     let pr = |address: u64| 0x0070_0000u32 + (address & 0xffff) as u32;
-    nv_win_core::gpu::MmioAccess::write32(&mut mapped, pr(system.userd_fb + 0x88), 1);
+    nv_win_core::gpu::MmioAccess::write32(
+        &mut mapped,
+        pr(system.completion_fb + nv_win_core::fifo::pascal_channel::COMPLETION_SEMAPHORE_OFFSET),
+        1,
+    );
     assert_eq!(
         runtime.poll_completions(&mut mapped, &mut batch).unwrap(),
         1,
-        "fence completes after the interrupt wake and GP_GET advance"
+        "fence completes after the interrupt wake and the release"
     );
     assert_eq!(batch[0].fence, 21);
     assert_eq!((batch[0].node, batch[0].engine), (1, 0));
@@ -1019,7 +1068,7 @@ fn gr_owner_retain_and_unpublish_restore_mmu_state_and_release_lease() {
     )
     .unwrap();
     let mut runtime = PreGspRuntime::default();
-    runtime.activate(plan, owner).unwrap();
+    runtime.activate(&plan, owner).unwrap();
     let gr_plan = GrPlan {
         instance_bytes: 0x1000,
         bundle_offset: 0x1000,
@@ -1114,7 +1163,7 @@ fn gr_owner_retain_rejects_bad_lease_without_changing_ownership() {
     )
     .unwrap();
     let mut runtime = PreGspRuntime::default();
-    runtime.activate(plan, owner).unwrap();
+    runtime.activate(&plan, owner).unwrap();
     let free_before = runtime.owner_free_ranges().to_vec();
     let vram = runtime.allocate_vram(0x1000, 0x1000).unwrap();
     let gr_plan = GrPlan {
@@ -1179,7 +1228,7 @@ fn gr_owned_channel_clones_maps_and_releases_its_main_context() {
     )
     .unwrap();
     let mut runtime = PreGspRuntime::default();
-    runtime.activate(plan, owner).unwrap();
+    runtime.activate(&plan, owner).unwrap();
     let gr_plan = GrPlan {
         instance_bytes: 0x1000,
         bundle_offset: 0x1000,
@@ -1373,7 +1422,7 @@ fn flush_tlb_root_prefers_attached_channel_pdbs_and_falls_back_globally() {
     )
     .unwrap();
     let mut runtime = PreGspRuntime::default();
-    runtime.activate(plan, owner).unwrap();
+    runtime.activate(&plan, owner).unwrap();
 
     let a = runtime.ensure_channel(false, 0x42).unwrap();
     let b = runtime.ensure_channel(false, 0x43).unwrap();
@@ -1477,7 +1526,7 @@ fn published_runtime(bar_size: u64) -> (PreGspRuntime, MappedBar0) {
     )
     .expect("posted 4 GiB card plans publication");
     let mut runtime = PreGspRuntime::default();
-    runtime.activate(plan, owner).unwrap();
+    runtime.activate(&plan, owner).unwrap();
     mapped.write32(0x0010_0c80, 0x0020_8001).unwrap();
     (runtime, mapped)
 }
@@ -1494,6 +1543,49 @@ fn runtime_with_bound_system_channel(root_pa: u64) -> (PreGspRuntime, MappedBar0
         .bind_bar1(&mut mapped, 0x5000_0000, 256 << 20)
         .unwrap();
     (runtime, mapped)
+}
+
+#[test]
+fn release_payloads_wrap_through_zero_without_using_all_ones() {
+    use nv_win_core::fifo::pascal_channel::{self, COMPLETION_SEMAPHORE_OFFSET};
+    let (mut runtime, mut mapped) = runtime_with_bound_system_channel(0x1234_5000);
+    runtime.open_submissions(0).unwrap();
+    let pr = |address: u64| 0x0070_0000u32 + (address & 0xffff) as u32;
+    let page = runtime.root_for_handle(0).unwrap().completion_fb;
+    let semaphore = pr(page + COMPLETION_SEMAPHORE_OFFSET);
+    // The channel is two releases before the payload wraps.
+    runtime.roots[0].issued = u32::MAX - 2;
+    nv_win_core::gpu::MmioAccess::write32(&mut mapped, semaphore, u32::MAX - 2);
+    let payloads = [u32::MAX - 1, 0, 1];
+    for (fence, payload) in (31..).zip(payloads) {
+        assert!(matches!(
+            runtime.submit_command_atomic(&mut mapped, 0, 0x4000, 16, fence, 1, 0),
+            Ok(SubmissionOutcome::Submitted(_))
+        ));
+        // Word 10 of the release segment is its payload.
+        let segment = page + u64::from(payload % pascal_channel::RELEASE_SLOTS) * 48;
+        assert_eq!(
+            nv_win_core::gpu::MmioAccess::read32(&mapped, pr(segment + 40)),
+            payload
+        );
+    }
+    let mut batch = [CompletedFence::EMPTY; 4];
+    assert_eq!(
+        runtime.poll_completions(&mut mapped, &mut batch).unwrap(),
+        0
+    );
+    for (fence, payload) in (31..).zip(payloads) {
+        nv_win_core::gpu::MmioAccess::write32(&mut mapped, semaphore, payload);
+        assert_eq!(
+            runtime.poll_completions(&mut mapped, &mut batch).unwrap(),
+            1
+        );
+        assert_eq!(batch[0].fence, fence);
+        runtime.ack_completions(&[batch[0].seq]);
+    }
+    assert_eq!(runtime.pending_count(), 0);
+    runtime.unpublish(&mut mapped).unwrap();
+    unsafe { mapped.unmap() };
 }
 
 #[test]
@@ -1543,7 +1635,7 @@ fn unpublish_refuses_a_busy_ccsr_channel_and_surprise_removal_abandons() {
     assert_eq!(runtime.owner_free_ranges(), &owner_ranges[..]);
     assert!(runtime.bar1_bound());
     let slot = runtime.root_for_handle(0).unwrap();
-    assert!(slot.used && slot.bound && slot.enabled);
+    assert!(slot.used && slot.bound && !slot.enabled && !slot.accepting);
 
     // Surprise removal has no hardware to stop: abandon software state without
     // consulting the busy CCSR status.
@@ -1677,6 +1769,15 @@ fn root_attach_mapping_failure_leaves_the_existing_root_and_table_intact() {
     unsafe { mapped.unmap() };
 }
 
+/// The retained slot of a destroyed context; no handle lookup reaches it.
+fn quarantined(runtime: &PreGspRuntime, handle: u32) -> RootSlot {
+    *runtime
+        .roots()
+        .iter()
+        .find(|slot| slot.orphaned && slot.handle == handle)
+        .unwrap()
+}
+
 #[test]
 fn quarantined_channel_root_is_not_reused_for_a_reused_physical_address() {
     crate::host::keep_io_pages();
@@ -1691,8 +1792,9 @@ fn quarantined_channel_root_is_not_reused_for_a_reused_physical_address() {
     // DestroyContext could not stop the channel: keep the slot but retire its
     // root ownership so a new allocation at the same PA installs a new table.
     runtime.quarantine_channel(0x42);
-    let orphaned = runtime.root_for_handle(0x42).unwrap();
-    assert!(orphaned.used && orphaned.bound && orphaned.orphaned);
+    assert_eq!(runtime.root_for_handle(0x42), None);
+    let orphaned = quarantined(&runtime, 0x42);
+    assert!(orphaned.used && orphaned.bound && !orphaned.enabled);
     assert_eq!(runtime.root_entry_for_pa(0x1111_1000), None);
     let table = runtime
         .root_tables()
@@ -1712,41 +1814,144 @@ fn quarantined_channel_root_is_not_reused_for_a_reused_physical_address() {
     assert_ne!(new_pde, old_pde);
     assert_eq!(runtime.root_entry_for_pa(0x1111_1000), Some(new_pde));
     // The orphaned slot's pages and table are still held.
-    assert_eq!(runtime.root_shim(false, 0x42), Some(orphaned.shim_fb));
+    assert_eq!(quarantined(&runtime, 0x42), orphaned);
+    // A context that is given the same handle value gets its own slot.
+    let reused = runtime.ensure_channel(false, 0x42).unwrap();
+    assert_ne!(reused.channel, orphaned.channel);
+    assert_ne!(reused.shim_fb, orphaned.shim_fb);
+    assert_eq!(quarantined(&runtime, 0x42), orphaned);
     runtime.unpublish(&mut mapped).unwrap();
     assert!(runtime.is_empty());
     unsafe { mapped.unmap() };
 }
 
 #[test]
-fn overflow_latch_is_reported_in_sequence_order_with_surrounding_records() {
-    let (mut runtime, mut mapped) = published_runtime(0x0100_0000);
-    runtime.submit_failed_command(10, 3, 0).unwrap();
-    runtime.submit_failed_command(11, 3, 0).unwrap();
-    assert!(runtime.record_overflow_fault(12, 3, 0));
-    runtime.submit_failed_command(13, 3, 0).unwrap();
-
-    let mut out = [CompletedFence::EMPTY; 8];
-    assert_eq!(runtime.poll_completions(&mut mapped, &mut out).unwrap(), 4);
+fn gpfifo_ring_wraparound_preserves_entries_and_rejects_full_ring() {
+    use nv_win_core::fifo::pascal_channel;
+    use nv_win_core::gpu::MmioAccess;
+    let (mut runtime, mut mapped) = runtime_with_bound_system_channel(0x1234_5000);
+    runtime.open_submissions(0).unwrap();
+    let pr = |address: u64| 0x0070_0000u32 + (address & 0xffff) as u32;
+    let system = runtime.root_for_handle(0).unwrap();
+    // Two GPFIFO entries per submission (DMA buffer and its release). With
+    // put=510 and GP_GET=1 exactly two slots are free, so one submission fits
+    // across the ring end and the next is refused as a full ring.
+    runtime.roots[0].put = 510;
+    MmioAccess::write32(&mut mapped, pr(system.userd_fb + 0x88), 1);
+    let wrapped = runtime
+        .submit_gpfifo(&mut mapped, 0, 0x1000, 16, false)
+        .unwrap();
     assert_eq!(
-        [out[0].fence, out[1].fence, out[2].fence, out[3].fence],
-        [10, 11, 12, 13]
+        wrapped.gpfifo_offset,
+        510 * pascal_channel::GPFIFO_ENTRY_BYTES
     );
-    assert!(out[2].faulted);
-    let seqs = [out[0].seq, out[1].seq, out[2].seq, out[3].seq];
-    runtime.ack_completions(&seqs);
-    assert_eq!(runtime.pending_count(), 0);
-    assert!(!runtime.overflow_pending());
-    assert_eq!(runtime.poll_completions(&mut mapped, &mut out).unwrap(), 0);
+    assert_eq!(wrapped.put, 0);
+    assert_eq!(
+        runtime.submit_gpfifo(&mut mapped, 0, 0x2000, 16, false),
+        Err(StageFError::Submit(2))
+    );
+    // After GP_GET wraps to 0, slots 0 and 1 are usable again.
+    MmioAccess::write32(&mut mapped, pr(system.userd_fb + 0x88), 0);
+    let next = runtime
+        .submit_gpfifo(&mut mapped, 0, 0x2000, 16, false)
+        .unwrap();
+    assert_eq!(next.gpfifo_offset, 0);
+    assert_eq!(next.put, 2);
+    let gpfifo_pramin = 0x0070_0000 + (system.gpfifo_fb & 0xffff) as u32;
+    assert_eq!(MmioAccess::read32(&mapped, gpfifo_pramin + 510 * 8), 0x1000);
+    assert_eq!(MmioAccess::read32(&mapped, gpfifo_pramin), 0x2000);
+    let completion_va =
+        nv_win_core::mmu::pascal_wddm::channel_completion_va(system.channel).unwrap();
+    assert_eq!(
+        MmioAccess::read32(&mapped, gpfifo_pramin + 511 * 8),
+        (completion_va + u64::from(pascal_channel::RELEASE_BYTES)) as u32
+    );
+    assert_eq!(
+        MmioAccess::read32(&mapped, gpfifo_pramin + 8),
+        (completion_va + 2 * u64::from(pascal_channel::RELEASE_BYTES)) as u32
+    );
+    runtime.unpublish(&mut mapped).unwrap();
+    unsafe { mapped.unmap() };
+}
 
-    // Repeated overflows on one node coalesce to the newest faulted fence.
-    assert!(runtime.record_overflow_fault(20, 3, 0));
-    assert!(runtime.record_overflow_fault(21, 3, 0));
-    assert_eq!(runtime.poll_completions(&mut mapped, &mut out).unwrap(), 1);
-    assert_eq!((out[0].fence, out[0].faulted), (21, true));
-    let seq = [out[0].seq];
-    runtime.ack_completions(&seq);
-    assert!(!runtime.overflow_pending());
+#[test]
+fn unpublish_retains_outstanding_hardware_fence_until_channel_stops() {
+    use nv_win_core::gpu::MmioAccess;
+    let (mut runtime, mut mapped) = runtime_with_bound_system_channel(0x1234_5000);
+    runtime.open_submissions(0).unwrap();
+    assert!(matches!(
+        runtime.submit_command_atomic(&mut mapped, 0, 0x4000, 16, 11, 3, 0),
+        Ok(SubmissionOutcome::Submitted(_))
+    ));
+    let free = runtime.owner_free_ranges().to_vec();
+    // The channel is busy, so teardown cannot prove hardware references are
+    // gone: memory, binding and the pending hardware fence are retained.
+    MmioAccess::write32(&mut mapped, 0x0080_0004, 0x1100_0001);
+    assert_eq!(runtime.unpublish(&mut mapped), Err(StageFError::Root(6)));
+    assert!(runtime.published);
+    assert_eq!(runtime.pending_count(), 1);
+    assert_eq!(runtime.owner_free_ranges(), &free[..]);
+    assert!(runtime.root_for_handle(0).unwrap().bound);
+    // Once the channel stops, teardown completes and drops the record.
+    MmioAccess::write32(&mut mapped, 0x0080_0004, 0);
+    runtime.unpublish(&mut mapped).unwrap();
+    assert!(runtime.is_empty());
+    assert_eq!(runtime.pending_count(), 0);
+    unsafe { mapped.unmap() };
+}
+
+#[test]
+fn completion_records_are_ordered_unique_and_never_overwritten() {
+    let (mut runtime, mut mapped) = published_runtime(0x0100_0000);
+    // Sequence numbers wrap inside this run.
+    runtime.next_seq = u32::MAX - 100;
+    let node_of = |fence: u32| if fence.is_multiple_of(3) { 1 } else { 3 };
+    for fence in 0..PRE_GSP_RECORDS as u32 {
+        runtime
+            .submit_failed_command(fence, node_of(fence), 0)
+            .unwrap();
+    }
+    // Full: refused with no trace, and no existing record is replaced.
+    assert_eq!(
+        runtime.submit_failed_command(9999, 3, 0),
+        Err(StageFError::Submit(6))
+    );
+    assert!(matches!(
+        runtime.submit_command_atomic(&mut mapped, 0, 0, 0, 9999, 3, 0),
+        Err(StageFError::Submit(6))
+    ));
+    // A node or engine that does not exist has no fence order to join.
+    assert_eq!(
+        runtime.submit_failed_command(1, SCHEDULER_NODES, 0),
+        Err(StageFError::Submit(3))
+    );
+
+    let mut out = [CompletedFence::EMPTY; 7];
+    let mut fences = std::vec::Vec::new();
+    loop {
+        let found = runtime.poll_completions(&mut mapped, &mut out).unwrap();
+        if found == 0 {
+            break;
+        }
+        // Unacknowledged records are reported again, unchanged.
+        let mut again = [CompletedFence::EMPTY; 7];
+        assert_eq!(
+            runtime.poll_completions(&mut mapped, &mut again).unwrap(),
+            found
+        );
+        assert_eq!(out[..found], again[..found]);
+        let seqs: std::vec::Vec<u32> = out[..found].iter().map(|done| done.seq).collect();
+        for done in &out[..found] {
+            assert!(done.faulted && done.node == node_of(done.fence));
+            fences.push(done.fence);
+        }
+        runtime.ack_completions(&seqs);
+    }
+    assert_eq!(
+        fences,
+        (0..PRE_GSP_RECORDS as u32).collect::<std::vec::Vec<_>>()
+    );
+    assert_eq!(runtime.pending_count(), 0);
     runtime.unpublish(&mut mapped).unwrap();
     unsafe { mapped.unmap() };
 }

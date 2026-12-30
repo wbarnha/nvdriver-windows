@@ -243,8 +243,10 @@ fn write_root_tables_and_channel_program_ramfc_ptes_gpfifo_and_userd_slot() {
     const GPFIFO: u64 = 0xE000_3000;
     const USERD: u64 = 0xE000_4200; // channel 1 slot in the 0xE000_4000 pool page
     const TABLES: u64 = 0xE000_5000;
+    const COMPLETION: u64 = 0xE000_A000;
 
     // Sentinel words inside GPFIFO/USERD slot and in the next USERD slot.
+    MmioAccess::write32(&mut mapped, pramin(COMPLETION + 0xc00), 0x5a5a_5a5a);
     MmioAccess::write32(&mut mapped, pramin(GPFIFO), 0xdead_beef);
     MmioAccess::write32(&mut mapped, pramin(GPFIFO) + 0x1fc, 0xdead_beef);
     MmioAccess::write32(&mut mapped, pramin(USERD), 0xfeed_face);
@@ -265,6 +267,7 @@ fn write_root_tables_and_channel_program_ramfc_ptes_gpfifo_and_userd_slot() {
         instance_fb: INSTANCE,
         gpfifo_fb: GPFIFO,
         userd_fb: USERD,
+        completion_fb: COMPLETION,
         tables_fb: TABLES,
         channel_id: 1,
         gpfifo_entries: 512,
@@ -299,9 +302,13 @@ fn write_root_tables_and_channel_program_ramfc_ptes_gpfifo_and_userd_slot() {
         MmioAccess::read32(&mapped, pramin(USERD + 0x200)),
         0x1234_5678
     );
-    // Channel 1 PTEs live at PTE-page offset 16 (GPFIFO) and 24 (USERD page).
+    // The completion semaphore starts at 0.
+    assert_eq!(MmioAccess::read32(&mapped, pramin(COMPLETION + 0xc00)), 0);
+    // Channel 1 PTEs live at PTE-page offset 16 (GPFIFO), 24 (USERD page) and
+    // 136 (the uncached completion page).
     assert_eq!(read_u64(&mapped, TABLES + 0x2010), 0x0e00_0381);
     assert_eq!(read_u64(&mapped, TABLES + 0x2018), 0x0e00_0481);
+    assert_eq!(read_u64(&mapped, TABLES + 0x2088), 0x0e00_0a89);
     assert_eq!(MmioAccess::read32(&mapped, 0x0000_1700), 0);
 
     let privileged = crate::pascal_mmu::ChannelPages {
@@ -340,6 +347,16 @@ fn write_root_tables_and_channel_program_ramfc_ptes_gpfifo_and_userd_slot() {
         ),
         Err(StageFError::Root(1))
     );
+    assert_eq!(
+        crate::pascal_mmu::write_channel(
+            &mut mapped,
+            &crate::pascal_mmu::ChannelPages {
+                completion_fb: COMPLETION + 0x200,
+                ..pages
+            }
+        ),
+        Err(StageFError::Root(1))
+    );
     let mut unmapped = MappedBar0::unmapped();
     assert_eq!(
         crate::pascal_mmu::write_channel(&mut unmapped, &pages),
@@ -357,6 +374,7 @@ fn write_root_tables_and_channel_program_ramfc_ptes_gpfifo_and_userd_slot() {
         MmioAccess::read32(&mapped, pramin(TABLES + 0x2020)),
         0xaaaa_5555
     );
+    assert_eq!(read_u64(&mapped, TABLES + 0x2088), 0);
     assert_eq!(
         crate::pascal_mmu::clear_slot_mappings(&mut mapped, TABLES, 8),
         Err(StageFError::Root(1))

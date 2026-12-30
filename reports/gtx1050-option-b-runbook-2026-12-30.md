@@ -1,7 +1,9 @@
 # GTX 1050 dock — Option B dry-run and runbook
 
-30 December 2026. Branch `feat/gp107-pregsp`, after merging the GP107 pre-GSP
-review fixes (`c22d1b3`). Scope: read-only host dry-run for Option B on this
+30 December 2026. Originally prepared on `feat/gp107-pregsp` after merging the
+GP107 pre-GSP review fixes (`c22d1b3`); the authoritative consolidated round-3
+branch is `fix/gp107-pregsp-review-round-3` (see the review report's "Round 3
+consolidation" section). Scope: read-only host dry-run for Option B on this
 laptop plus the offline tooling gaps it exposed. **No boot/security setting,
 driver, certificate, or GPU state was changed.**
 
@@ -45,18 +47,26 @@ driver, certificate, or GPU state was changed.**
   display is fused on (EVO display prefix `0x8000`; the derived reserved
   region conservatively includes the `_nv044084rm` maximum `0x40000` console
   top extra: baseline `0x2a0000`; `0x2e0000` with a 256 KiB VGA workspace;
-  fallback `0x390000` for an unreadable VGA register; unreadable `0x2a78`
-  falls back to `0x290000`; readable inputs that reach the 1 MiB
-  reserved-region limit fail closed with Display 6); if the dock GPU is not the
+  `0x330000` with a `0x90000` VGA extra where the reserved region is
+  `0xf0000`, the largest accepted). An unreadable `0x619f04` or `0x2a78`
+  fails publication with the distinct diagnostic Display 9 (`PreGspResv` tag 0
+  `[raw_2a78, vga_unreadable, 9]`), while readable inputs that reach the 1 MiB
+  reserved-region limit (for example a `0xa0000` or `0xf0000` VGA extra) fail
+  with Display 6; checked arithmetic rejects overflow/wrapped hidden-BAR2
+  counts. There is no fallback reservation. If the dock
+  GPU is not the
   POST device, `DxgkCbAcquirePostDisplayOwnership` may return an empty
   framebuffer and no console range is subtracted. It also logs `PreGspUuid` tag
   1 `[uuid_lo, uuid_hi, 0]` after completing GPU init with the hardware fuse
   SHA-1 UUID (tag 0 means a fuse/PMC read was unreadable and the zero
-  placeholder was kept; publication still succeeds). Validated build:
-  `.sys` 878,080 bytes SHA-256
-  `04aeae89e7a887c6f84c668ed962b08fd3a14b8eb900dffaaed16154285195ee` (see
-  `target\validate-after-pascal-console-max.log`); re-run
-  `tools\validate_all.ps1` at start and record the current hash in `HANDOFF.md`.
+  placeholder was kept; publication still succeeds).
+  Validated build after round-3 consolidation: `.sys` 915,968 bytes SHA-256
+  `032bea0d8d4b0bad3471cd153794b49ae7195ee30dc248261de353bdc251c9c8` (see
+  `target\validate-after-consolidation.log`, ALL 6/6 gates, workspace lib 6155
+  passed / 164 ignored, release miniport 581 passed, Python stage-Pascal 31
+  tests, install-driver 37 cases, largest stack 904 B, 0 SIMD, only LNK4216);
+  Re-run `tools\validate_all.ps1` at start and record the current hash in
+  `HANDOFF.md`.
 - No `NvdriverBootGuard` scheduled task or state directory exists.
 - Free space on C: ~59 GiB (enough for the ~80 MiB host-UMD package).
 
@@ -82,8 +92,15 @@ driver, certificate, or GPU state was changed.**
    the installed package is the one bound, it leaves the package staged/bound,
    skips UMD registry wiring, prints the expected-Code-43 device detail, and
    exits 0. Without the switch, Code 43 still throws; Code 52, degraded devices,
-   Code 14 pending-reboot, no-bound-device and mismatched-package handling are
-   unchanged. Tests: `tools/test_install_driver.ps1` 25 cases passed.
+   no-bound-device and mismatched-package handling are unchanged. A pending
+   restart (exit 3010 or Code 14) is reported beside Code 43 and never leads to
+   UMD wiring; wiring also needs a GPU known to be on the installed package.
+   Each verified adapter's exact display class key comes from its
+   `DEVPKEY_Device_Driver` or `Enum\<InstanceId>\Driver` mapping; all intended
+   destinations are validated before any write, and stale, foreign, ambiguous
+   or missing mappings block the intended writes.
+   Tests: `tools/test_install_driver.ps1` 37 cases passed under Windows
+   PowerShell 5.1.
 4. This runbook records the Option B host-specific steps, the expected Code 43
    install behavior, the real Trial registry path, and rollback details.
 
@@ -127,7 +144,8 @@ driver, certificate, or GPU state was changed.**
    - imports `nvdriver_wddm_test.cer` into LocalMachine Root + TrustedPublisher,
      `pnputil /add-driver ... /install`, waits for bind, verifies the bound device
      is on the package just installed, leaves the package bound, skips UMD
-     registry wiring, and exits 0 on the expected Code 43 result.
+     registry wiring, and exits 0 on the expected Code 43 result. It says so if a
+     restart is also pending; restart manually before reading the final state.
    - Without `-AllowExpectedCode43`, ProblemCode 43 still throws
      `"bound ... did not start cleanly"` (exit 1) while leaving the package bound
      and UMD registry unwired; use the switch for the clean Phase 1 flow.

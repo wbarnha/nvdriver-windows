@@ -4,11 +4,16 @@
 //! memory accounting the WDDM adapter publication path will need (`fb_bytes`,
 //! local span, driver-own division, system aperture). The pre-GSP Pascal
 //! division of video memory is not final yet (the existing `segments::division`
-//! formula is the GSP-era one), so those fields are exposed as references and
-//! the plan reports an upper bound for Windows' local segment after reserving
-//! the bytes the pre-GSP boot owns and excluding the VGA/display aperture and
-//! any discovered WPR/VPR or display protected ranges. No hardware access,
-//! allocation or WDDM publication happens here.
+//! formula is the GSP-era one), so those fields are exposed as references.
+//!
+//! The local segment starts at VRAM address 0 and ends below the driver's
+//! reserve at the top, so a segment offset is a physical VRAM address. Shrinking
+//! the segment by the size of a range in its middle would leave that range
+//! addressable, so the VGA aperture, POST framebuffer, WPR/VPR and display
+//! ranges keep their physical position: they are published as invalid memory
+//! ranges of the segment, and [`SegmentPlan::admits`] refuses any page-table or
+//! host-aperture mapping that touches one. No hardware access, allocation or
+//! WDDM publication happens here.
 
 #![forbid(unsafe_code)]
 
@@ -18,6 +23,9 @@ use crate::mmu::vram::Range;
 use crate::segments;
 use nv_win_abi::NvStatus;
 
+/// Page size of the local segment. Segment sizes and invalid memory ranges are
+/// published in whole pages.
+pub const LOCAL_PAGE_BYTES: u64 = 0x1_0000;
 /// Minimum remaining local-segment budget accepted by the scaffold check.
 pub const MIN_WINDOWS_LOCAL_BYTES: u64 = 256 << 20;
 /// GP107 pre-GSP VRAM reserve kept out of the Windows local segment: 256 MiB
@@ -38,9 +46,9 @@ pub const VGA_DISPLAY_RANGE: Range = Range {
 /// one more display range). More disjoint ranges fail closed.
 pub const MAX_EXCLUDED_RANGES: usize = 6;
 
-/// Sorted, disjoint physical VRAM ranges kept out of the Windows local segment
-/// budget. Adding overlapping/adjacent ranges merges them, so a protected range
-/// inside the VGA aperture is never counted twice.
+/// Sorted, disjoint physical VRAM ranges Windows must never use. Adding
+/// overlapping/adjacent ranges merges them, so a protected range inside the
+/// VGA aperture is never counted twice.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExcludedRanges {
     ranges: [Range; MAX_EXCLUDED_RANGES],
@@ -143,6 +151,31 @@ impl ExcludedRanges {
         total
     }
 
+    /// The part of every range inside `[0, limit)`, widened to whole
+    /// [`LOCAL_PAGE_BYTES`] pages. `limit` is page aligned.
+    pub fn pages_within(&self, limit: u64) -> Self {
+        let mut pages = Self::new();
+        for &range in self.ranges() {
+            if range.start >= limit {
+                break;
+            }
+            let end = range.end.min(limit);
+            // Widening can only merge neighbours, so the count never grows.
+            let _ = pages.add(Range {
+                start: range.start & !(LOCAL_PAGE_BYTES - 1),
+                end: end.next_multiple_of(LOCAL_PAGE_BYTES),
+            });
+        }
+        pages
+    }
+
+    /// Whether `[start, end)` shares a byte with an excluded range.
+    pub fn overlaps(&self, start: u64, end: u64) -> bool {
+        self.ranges()
+            .iter()
+            .any(|range| start < range.end && range.start < end)
+    }
+
     pub fn ranges(&self) -> &[Range] {
         &self.ranges[..self.count]
     }
@@ -186,22 +219,34 @@ impl SegmentFormat {
 
 /// Provisional Pascal segment budgets for the future publication path.
 ///
-/// The local size is the reserved-aware upper bound aligned down to 64 KiB;
-/// the coherent aperture uses the existing default (8 GiB) until the stock
-/// Pascal value is measured. Flags follow the 621 discrete descriptor layout.
+/// The local size is the address extent below the driver reserve, in whole
+/// pages, and includes the excluded ranges reported as invalid; the coherent
+/// aperture uses the existing default (8 GiB) until the stock Pascal value is
+/// measured. Flags follow the 621 discrete descriptor layout.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SegmentPlan {
     pub aperture_bytes: u64,
     pub aperture_flags: u32,
     pub local_bytes: u64,
     pub local_flags: u32,
+    /// Local-segment ranges (`DXGK_MEMORYRANGE`) Windows must not use.
+    pub invalid: ExcludedRanges,
     pub host_aperture: Option<segments::HostAperture>,
 }
 
 impl SegmentPlan {
+    /// Whether Windows may map the local-segment range `[start, start +
+    /// bytes)`: it lies inside the segment and touches no invalid range.
+    pub fn admits(&self, start: u64, bytes: u64) -> bool {
+        start
+            .checked_add(bytes)
+            .is_some_and(|end| end <= self.local_bytes && !self.invalid.overlaps(start, end))
+    }
+
     /// Writes one zero-based segment descriptor in the requested format,
-    /// preserving reserved/stride fields as the 621 writers do. Legacy
-    /// formats never export the CPU host aperture.
+    /// preserving reserved/stride fields as the 621 writers do. The legacy
+    /// formats have no invalid-range count, so a local segment that has
+    /// invalid ranges cannot be described with them.
     pub fn write_segment(
         &self,
         index: u32,
@@ -220,6 +265,9 @@ impl SegmentPlan {
                 None,
             ),
             segments::LOCAL => {
+                if format != SegmentFormat::Modern && !self.invalid.ranges().is_empty() {
+                    return Err(NvStatus::NOT_SUPPORTED);
+                }
                 let host = match format {
                     SegmentFormat::Modern => self.host_aperture,
                     _ => None,
@@ -270,7 +318,13 @@ impl SegmentPlan {
                 if let Some(pages) = pages {
                     out[0x30..0x34].copy_from_slice(&pages.to_le_bytes());
                 }
-                out[0x38..0x3c].fill(0);
+                // NumInvalidMemoryRanges
+                let invalid = if index + 1 == segments::LOCAL {
+                    self.invalid.ranges().len() as u32
+                } else {
+                    0
+                };
+                out[0x38..0x3c].copy_from_slice(&invalid.to_le_bytes());
             }
         }
         Ok(())
@@ -299,8 +353,13 @@ pub struct WddmMemoryPlan {
     /// Bytes excluded by the VGA/display aperture and the discovered WPR/VPR
     /// and display protected ranges, clipped to `fb_bytes` and merged.
     pub excluded_bytes: u64,
-    /// Upper bound for Windows' local segment:
-    /// `fb_bytes - reserved_bytes - excluded_bytes`.
+    /// The excluded physical ranges themselves.
+    pub excluded: ExcludedRanges,
+    /// Address extent of Windows' local segment: `fb_bytes - reserved_bytes`
+    /// in whole pages. The driver allocates above it.
+    pub windows_local_extent: u64,
+    /// Bytes Windows can use: the extent without its excluded pages. A range
+    /// inside the driver reserve is not subtracted a second time.
     pub windows_local_upper_bound: u64,
     pub bar1_bytes: u64,
     /// GSP-era reference values; the pre-GSP division still needs REA.
@@ -313,13 +372,13 @@ pub struct WddmMemoryPlan {
 
 impl WddmMemoryPlan {
     /// Derives the provisional Pascal segment budgets from this memory plan.
-    pub const fn segments(&self, host_aperture: Option<segments::HostAperture>) -> SegmentPlan {
-        let local_bytes = self.windows_local_upper_bound & !0xffff;
+    pub fn segments(&self, host_aperture: Option<segments::HostAperture>) -> SegmentPlan {
         SegmentPlan {
             aperture_bytes: self.default_system_aperture,
             aperture_flags: SEGMENT_APERTURE_FLAGS,
-            local_bytes,
+            local_bytes: self.windows_local_extent,
             local_flags: SEGMENT_LOCAL_FLAGS,
+            invalid: self.excluded.pages_within(self.windows_local_extent),
             host_aperture,
         }
     }
@@ -339,6 +398,8 @@ impl PublicationPlan {
             fb_bytes: 0,
             reserved_bytes: 0,
             excluded_bytes: 0,
+            excluded: ExcludedRanges::new(),
+            windows_local_extent: 0,
             windows_local_upper_bound: 0,
             bar1_bytes: 0,
             reference_local_span: 0,
@@ -351,6 +412,7 @@ impl PublicationPlan {
             aperture_flags: 0,
             local_bytes: 0,
             local_flags: 0,
+            invalid: ExcludedRanges::new(),
             host_aperture: None,
         },
         system_memory_bytes: 0,
@@ -359,8 +421,9 @@ impl PublicationPlan {
 
 /// Builds the complete pre-GSP publication plan from a read-only probe,
 /// BAR1 size, system memory, optional BAR1 host aperture, the driver's VRAM
-/// reserve and any discovered WPR/VPR or display ranges to exclude from the
-/// Windows local segment budget. No hardware is touched.
+/// reserve and any discovered WPR/VPR or display ranges Windows must not use.
+/// No hardware is touched.
+#[inline(never)]
 pub fn publication(
     probe: &PreGspStateProbe,
     bar1_bytes: u64,
@@ -396,10 +459,14 @@ pub fn plan(
         return Err(Error::TooManyExclusions);
     }
     let excluded_bytes = exclusions.bytes_within(fb_bytes);
-    let windows_local_upper_bound = fb_bytes
+    let windows_local_extent = fb_bytes
         .checked_sub(reserved_bytes)
-        .and_then(|bytes| bytes.checked_sub(excluded_bytes))
-        .ok_or(Error::VramTooSmall)?;
+        .ok_or(Error::VramTooSmall)?
+        & !(LOCAL_PAGE_BYTES - 1);
+    let windows_local_upper_bound = windows_local_extent
+        - exclusions
+            .pages_within(windows_local_extent)
+            .bytes_within(windows_local_extent);
     if windows_local_upper_bound < MIN_WINDOWS_LOCAL_BYTES {
         return Err(Error::VramTooSmall);
     }
@@ -408,6 +475,8 @@ pub fn plan(
         fb_bytes,
         reserved_bytes,
         excluded_bytes,
+        excluded: exclusions,
+        windows_local_extent,
         windows_local_upper_bound,
         bar1_bytes,
         reference_local_span: segments::local_span(bar1_bytes, fb_bytes),
@@ -464,15 +533,16 @@ mod tests {
     #[test]
     fn gp107m_segments_preview_uses_pascal_budgets_and_host_aperture() {
         let p = probe(0x2b);
-        // 4 GiB board with the 256 MiB GP107 reserve and the reserved
-        // VGA/display aperture: Windows sees 3840 MiB - 256 KiB.
+        // 4 GiB board with the 256 MiB GP107 reserve: the segment spans
+        // 3840 MiB and reports the 256 KiB VGA aperture at 0 as invalid.
         let memory = plan(&p, 256 << 20, 256 << 20, &[]).unwrap();
         let host = Some(segments::HostAperture {
             physical: 0x2000_0000,
             pages: 0x0200,
         });
         let seg = memory.segments(host);
-        assert_eq!(seg.local_bytes, (3840 << 20) - VGA_DISPLAY_BYTES);
+        assert_eq!(seg.local_bytes, 3840 << 20);
+        assert_eq!(seg.invalid.ranges(), &[VGA_DISPLAY_RANGE]);
         assert_eq!(seg.aperture_bytes, 8 << 30);
         assert_eq!(seg.aperture_flags, SEGMENT_APERTURE_FLAGS);
         assert_eq!(seg.host_aperture, host);
@@ -496,8 +566,10 @@ mod tests {
         assert_eq!(flags & 0x001f_3fff, 0x0008_2800);
         assert_eq!(
             u64::from_le_bytes(local[0x10..0x18].try_into().unwrap()),
-            (3840 << 20) - VGA_DISPLAY_BYTES
+            3840 << 20
         );
+        assert_eq!(aperture[0x38..0x3c], 0u32.to_le_bytes());
+        assert_eq!(local[0x38..0x3c], 1u32.to_le_bytes());
         assert_eq!(
             u64::from_le_bytes(local[0x28..0x30].try_into().unwrap()),
             0x2000_0000
@@ -507,18 +579,29 @@ mod tests {
             0x0200
         );
 
-        // Type 2 and type 5 legacy descriptors never export the host aperture.
+        // Legacy descriptors cannot report invalid ranges: refused. Without
+        // any, type 2 and type 5 never export the host aperture.
+        for format in [SegmentFormat::LegacyV2, SegmentFormat::LegacyV3] {
+            assert_eq!(
+                seg.write_segment(1, format, &mut [0; 0x48]),
+                Err(NvStatus::NOT_SUPPORTED)
+            );
+        }
+        let whole = SegmentPlan {
+            invalid: ExcludedRanges::new(),
+            ..seg
+        };
         for (format, stride, flag_offset, base) in [
             (SegmentFormat::LegacyV2, 0x38, 0x30, 0),
             (SegmentFormat::LegacyV3, 0x48, 0, 8),
         ] {
             let mut out = [0x5au8; 0x48];
-            seg.write_segment(1, format, &mut out[..stride]).unwrap();
+            whole.write_segment(1, format, &mut out[..stride]).unwrap();
             let flags = u32::from_le_bytes(out[flag_offset..flag_offset + 4].try_into().unwrap());
             assert_eq!(flags & 0x2000, 0, "legacy must not set host aperture");
             assert_eq!(
                 u64::from_le_bytes(out[base + 16..base + 24].try_into().unwrap()),
-                (3840 << 20) - VGA_DISPLAY_BYTES
+                3840 << 20
             );
             assert_eq!(
                 u64::from_le_bytes(out[base + 8..base + 16].try_into().unwrap()),
@@ -536,15 +619,11 @@ mod tests {
             seg.write_segment(2, SegmentFormat::Modern, &mut out),
             Err(NvStatus::INVALID_ARGUMENT)
         );
-        assert_eq!(
-            memory.segments(None).local_bytes,
-            (3840 << 20) - VGA_DISPLAY_BYTES
-        );
-        // Non-64 KiB-aligned upper bounds round down.
+        // Non-64 KiB-aligned extents round down.
         let odd = plan(&p, 256 << 20, 4096 + 123, &[]).unwrap();
         assert_eq!(
             odd.segments(None).local_bytes,
-            ((4u64 << 30) - 4219 - VGA_DISPLAY_BYTES) & !0xffff
+            ((4u64 << 30) - 4219) & !0xffff
         );
     }
 
@@ -563,17 +642,14 @@ mod tests {
             plan.memory.windows_local_upper_bound,
             (3840 << 20) - VGA_DISPLAY_BYTES
         );
-        assert_eq!(plan.segments.local_bytes, (3840 << 20) - VGA_DISPLAY_BYTES);
+        assert_eq!(plan.segments.local_bytes, 3840 << 20);
         assert_eq!(plan.segments.aperture_bytes, 8 << 30);
         assert_eq!(plan.segments.host_aperture, host);
         assert_eq!(plan.system_memory_bytes, 16 << 30);
         assert_eq!(PublicationPlan::EMPTY.segments, SegmentPlan::default());
         assert_eq!(PublicationPlan::EMPTY.memory.excluded_bytes, 0);
         let no_reserve = publication(&p, 256 << 20, 0, None, 0, &[]).unwrap();
-        assert_eq!(
-            no_reserve.segments.local_bytes,
-            (4 << 30) - VGA_DISPLAY_BYTES
-        );
+        assert_eq!(no_reserve.segments.local_bytes, 4 << 30);
         assert_eq!(no_reserve.segments.host_aperture, None);
         assert_eq!(no_reserve.system_memory_bytes, 0);
         assert_eq!(
@@ -674,7 +750,10 @@ mod tests {
 
         let memory = plan(&p, 256 << 20, GP107_RESERVED_BYTES, &ranges).unwrap();
         assert_eq!(memory.excluded_bytes, 0xD_0000);
-        assert_eq!(memory.windows_local_upper_bound, (3840 << 20) - 0xD_0000);
+        // The display range lies in the driver reserve, which is already kept
+        // from Windows: it is not subtracted a second time.
+        assert_eq!(memory.windows_local_extent, 3840 << 20);
+        assert_eq!(memory.windows_local_upper_bound, (3840 << 20) - 0xB_0000);
 
         // A seventh disjoint interval (including the fixed VGA range) fails
         // closed instead of being ignored.
@@ -708,5 +787,87 @@ mod tests {
             plan(&p, 256 << 20, 0, &too_many),
             Err(Error::TooManyExclusions)
         );
+    }
+
+    const fn range(start: u64, end: u64) -> Range {
+        Range { start, end }
+    }
+
+    #[test]
+    fn segment_keeps_exclusions_at_their_physical_position() {
+        const EXTENT: u64 = 3840 << 20;
+        let excluded = [
+            // Middle: a 1920x1080 POST framebuffer 16 MiB into VRAM.
+            range(0x100_0000, 0x17f_0000),
+            // Sub-page range: its whole 64 KiB page goes.
+            range(0x200_1000, 0x200_2000),
+            // End: crosses from the segment into the driver reserve.
+            range(EXTENT - 0x1_8000, EXTENT + 0x1_0000),
+            // Entirely inside the driver reserve.
+            range((4 << 30) - 0x25_0000, 4 << 30),
+        ];
+        let memory = plan(&probe(0x2b), 256 << 20, GP107_RESERVED_BYTES, &excluded).unwrap();
+        let seg = memory.segments(None);
+        assert_eq!(seg.local_bytes, EXTENT);
+        assert_eq!(
+            seg.invalid.ranges(),
+            &[
+                VGA_DISPLAY_RANGE,
+                range(0x100_0000, 0x17f_0000),
+                range(0x200_0000, 0x201_0000),
+                range(EXTENT - 0x2_0000, EXTENT),
+            ]
+        );
+        assert_eq!(
+            memory.windows_local_upper_bound,
+            EXTENT - 0x4_0000 - 0x7f_0000 - 0x1_0000 - 0x2_0000
+        );
+        for (start, bytes, admitted) in [
+            (0, 0x1000, false),
+            (0x3_f000, 0x1000, false),
+            (0x3_f000, 0x2000, false),
+            (0x4_0000, 0x1000, true),
+            (0xff_0000, 0x1_0000, true),
+            // Segment page 0x100, first and last page of the framebuffer.
+            (0x100_0000, 0x1_0000, false),
+            (0x17e_0000, 0x1_0000, false),
+            (0x17f_0000, 0x1_0000, true),
+            // One request that crosses the front edge, the back edge, both.
+            (0xff_0000, 0x2_0000, false),
+            (0x17e_f000, 0x2000, false),
+            (0xf0_0000, 0x100_0000, false),
+            (0x200_0000, 0x1000, false),
+            (EXTENT - 0x3_0000, 0x1_0000, true),
+            (EXTENT - 0x1_0000, 0x1_0000, false),
+            // Beyond the segment, and arithmetic that would wrap.
+            (EXTENT, 0x1000, false),
+            (u64::MAX - 0xfff, 0x1000, false),
+            (u64::MAX - 0xfff, 0x2000, false),
+        ] {
+            assert_eq!(seg.admits(start, bytes), admitted, "{start:#x}+{bytes:#x}");
+        }
+        // The descriptor counts the ranges and keeps the extent.
+        let mut local = [0u8; 0x58];
+        seg.write_segment(1, SegmentFormat::Modern, &mut local)
+            .unwrap();
+        assert_eq!(local[0x10..0x18], EXTENT.to_le_bytes());
+        assert_eq!(local[0x38..0x3c], 4u32.to_le_bytes());
+    }
+
+    #[test]
+    fn overlapping_and_adjacent_exclusions_are_one_invalid_range() {
+        let excluded = [
+            range(0x4_0000, 0x5_0000),
+            range(0x4_8000, 0x6_0000),
+            // Separate ranges whose pages touch once widened.
+            range(0x6_8000, 0x6_9000),
+        ];
+        let memory = plan(&probe(0x2b), 256 << 20, GP107_RESERVED_BYTES, &excluded).unwrap();
+        assert_eq!(memory.excluded.ranges().len(), 2);
+        assert_eq!(
+            memory.segments(None).invalid.ranges(),
+            &[range(0, 0x7_0000)]
+        );
+        assert_eq!(memory.windows_local_upper_bound, (3840 << 20) - 0x7_0000);
     }
 }

@@ -423,6 +423,12 @@ fn channel_va_window_stays_below_the_40_bit_gpfifo_segment() {
     assert_eq!(channel_pte_offset(0), Some(0));
     assert_eq!(channel_pte_offset(7), Some(112));
     assert!(channel_pte_offset(8).is_none());
+    assert_eq!(channel_completion_va(0), Some(0x0000_00ff_e001_0000));
+    assert_eq!(channel_completion_va(7), Some(0x0000_00ff_e001_7000));
+    assert!(channel_completion_va(8).is_none());
+    assert_eq!(channel_completion_pte_offset(0), Some(128));
+    assert_eq!(channel_completion_pte_offset(7), Some(184));
+    assert!(channel_completion_pte_offset(8).is_none());
     // Every slot resolves through PDE2 index 3, PDE1 index 511, PDE0 index 0.
     for channel in 0..8u16 {
         let va = channel_gpfifo_va(channel).unwrap();
@@ -459,25 +465,30 @@ fn channel_root_tables_and_slot_ptes_use_pascal_v2_encodings() {
         Err(Error::Bounds)
     );
 
-    let ptes = channel_slot_ptes(0xE000_5000, 1, 0xE000_8000, 0xE000_9000).unwrap();
+    let ptes = channel_slot_ptes(0xE000_5000, 1, 0xE000_8000, 0xE000_9000, 0xE000_A000).unwrap();
     // PTE page at 0xE000_7000, slot 1 at entries 2/3: 0xE000_7010/0xE000_7018.
     assert_eq!(ptes.gpfifo_address, 0xE000_7010);
     assert_eq!(ptes.userd_address, 0xE000_7018);
     // Local video RW cached PTE: valid | atomic-disable | (page >> 12) << 8.
     assert_eq!(ptes.gpfifo_word, 0x0e00_0881);
     assert_eq!(ptes.userd_word, 0x0e00_0981);
+    // Completion page at entry 16 + 1, with VOL set (bit 3): uncached.
+    assert_eq!(ptes.completion_address, 0xE000_7088);
+    assert_eq!(ptes.completion_word, 0x0e00_0a89);
     assert_eq!(
-        channel_slot_ptes(0xE000_5000, 8, 0xE000_8000, 0xE000_9000),
+        channel_slot_ptes(0xE000_5000, 8, 0xE000_8000, 0xE000_9000, 0xE000_A000),
         Err(Error::Bounds)
     );
-    assert_eq!(
-        channel_slot_ptes(0xE000_5000, 0, 0xE000_8001, 0xE000_9000),
-        Err(Error::Bounds)
-    );
-    assert_eq!(
-        channel_slot_ptes(0xE000_5000, 0, 1u64 << 37, 0xE000_9000),
-        Err(Error::Bounds)
-    );
+    for pages in [
+        [0xE000_8001, 0xE000_9000, 0xE000_A000],
+        [1u64 << 37, 0xE000_9000, 0xE000_A000],
+        [0xE000_8000, 0xE000_9000, 0xE000_A001],
+    ] {
+        assert_eq!(
+            channel_slot_ptes(0xE000_5000, 0, pages[0], pages[1], pages[2]),
+            Err(Error::Bounds)
+        );
+    }
 }
 
 #[test]

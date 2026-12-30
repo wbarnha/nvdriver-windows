@@ -3,10 +3,36 @@
 pub(crate) mod bus;
 pub(crate) mod resources;
 use crate::nt::{MmMapIoSpace, MmUnmapIoSpace, Pvoid};
+use core::sync::atomic::{AtomicBool, Ordering};
 use nv_win_abi::wddm::PciResourceBar;
 use nv_win_abi::NvStatus;
 use nv_win_core::gpu::registers::RegisterIo;
 use nv_win_core::gpu::MmioAccess;
+
+/// The adapter's surprise removal flag, consulted before every access of a
+/// mapping. Once it is set a read returns all ones, as from an absent PCIe
+/// function, and a write is dropped, both without touching the bus. A path
+/// that is already running when the device goes therefore stops at its next
+/// access, at any IRQL and with no lock. The single access that has passed
+/// the check at that moment is not recalled.
+#[derive(Clone, Copy)]
+pub(crate) struct Presence(*const AtomicBool);
+
+impl Presence {
+    /// A mapping that no adapter owns yet.
+    pub(crate) const UNBOUND: Self = Self(core::ptr::null());
+
+    /// # Safety
+    /// `removed` outlives every mapping and copy that holds this value.
+    pub(crate) unsafe fn of(removed: *const AtomicBool) -> Self {
+        Self(removed)
+    }
+
+    pub(crate) fn gone(self) -> bool {
+        // SAFETY: null, or live by the contract of `of`.
+        unsafe { self.0.as_ref() }.is_some_and(|removed| removed.load(Ordering::Acquire))
+    }
+}
 
 /// Uncached BAR0 MMIO mapping owned by `WddmAdapterContext`.
 pub struct MappedBar0 {
@@ -14,11 +40,23 @@ pub struct MappedBar0 {
     size: usize,
     secondary: Pvoid,
     secondary_size: usize,
+    presence: Presence,
 }
 
 impl MappedBar0 {
+    /// Binds the mapping to the removal flag of its adapter.
+    pub(crate) fn bind_presence(&mut self, presence: Presence) {
+        self.presence = presence;
+    }
+
+    pub(crate) fn presence(&self) -> Presence {
+        self.presence
+    }
+
+    /// Whether the word is mapped and the device is present.
     pub(crate) fn contains32(&self, offset: u32) -> bool {
         !self.base.is_null()
+            && !self.presence.gone()
             && (offset as usize)
                 .checked_add(4)
                 .is_some_and(|end| end <= self.size)
@@ -29,6 +67,7 @@ impl MappedBar0 {
             size: 0,
             secondary: core::ptr::null_mut(),
             secondary_size: 0,
+            presence: Presence::UNBOUND,
         }
     }
 
@@ -49,6 +88,7 @@ impl MappedBar0 {
             Self {
                 base: (&raw const (*map).base).read(),
                 size: (&raw const (*map).size).read(),
+                presence: (&raw const (*map).presence).read(),
                 ..Self::unmapped()
             }
         }
@@ -135,6 +175,7 @@ fn valid_length(base: u64, len: u64) -> Option<usize> {
 pub(crate) struct RawBar0 {
     base: *mut u8,
     size: usize,
+    presence: Presence,
 }
 
 impl RawBar0 {
@@ -147,6 +188,7 @@ impl RawBar0 {
             Self {
                 base: (&raw const (*map).base).read(),
                 size: (&raw const (*map).size).read(),
+                presence: (&raw const (*map).presence).read(),
             }
         }
     }
@@ -165,7 +207,10 @@ impl RawBar0 {
 
     fn at(&self, offset: u32) -> Option<*mut u32> {
         let off = offset as usize;
-        if self.base.is_null() || off.checked_add(4).is_none_or(|end| end > self.size) {
+        if self.base.is_null()
+            || self.presence.gone()
+            || off.checked_add(4).is_none_or(|end| end > self.size)
+        {
             return None;
         }
         // SAFETY: inside the mapping.
@@ -178,6 +223,8 @@ impl RawBar0 {
 /// performed bytewise so the volatile pointer precondition is never violated.
 #[inline]
 fn read_word(base: *mut u8, off: usize) -> u32 {
+    #[cfg(test)]
+    crate::host::device_access();
     if off & 3 == 0 {
         // SAFETY: caller checked `[off, off + 4)` inside the mapping.
         unsafe { core::ptr::read_volatile(base.add(off).cast::<u32>()) }
@@ -193,6 +240,8 @@ fn read_word(base: *mut u8, off: usize) -> u32 {
 
 #[inline]
 fn write_word(base: *mut u8, off: usize, value: u32) {
+    #[cfg(test)]
+    crate::host::device_access();
     if off & 3 == 0 {
         // SAFETY: caller checked `[off, off + 4)` inside the mapping.
         unsafe { core::ptr::write_volatile(base.add(off).cast::<u32>(), value) }
@@ -221,11 +270,10 @@ impl MmioAccess for RawBar0 {
 
 impl MmioAccess for MappedBar0 {
     fn read32(&self, offset: u32) -> u32 {
-        let off = offset as usize;
-        if self.base.is_null() || off.checked_add(4).is_none_or(|end| end > self.size) {
+        if !self.contains32(offset) {
             return u32::MAX;
         }
-        let value = read_word(self.base, off);
+        let value = read_word(self.base, offset as usize);
         // Host mock: the GPU bus-flush register is self-clearing on hardware;
         // the read following the store completes the posted flush.
         #[cfg(test)]
@@ -236,11 +284,9 @@ impl MmioAccess for MappedBar0 {
     }
 
     fn write32(&mut self, offset: u32, value: u32) {
-        let off = offset as usize;
-        if self.base.is_null() || off.checked_add(4).is_none_or(|end| end > self.size) {
-            return;
+        if self.contains32(offset) {
+            write_word(self.base, offset as usize, value);
         }
-        write_word(self.base, off, value);
     }
 }
 

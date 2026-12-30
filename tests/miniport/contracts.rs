@@ -869,7 +869,7 @@ fn pre_gsp_published_segments_use_segment_plan_without_gsp_identity() {
         );
         assert_eq!(
             u64::from_le_bytes(local[0x10..0x18].try_into().unwrap()),
-            (3840 << 20) - wddm_plan::VGA_DISPLAY_BYTES
+            3840 << 20
         );
         assert_eq!(
             u64::from_le_bytes(local[0x28..0x30].try_into().unwrap()),
@@ -877,32 +877,321 @@ fn pre_gsp_published_segments_use_segment_plan_without_gsp_identity() {
         );
         assert_eq!(&local[0x30..0x34], &0x0200u32.to_le_bytes());
 
-        // Legacy exports also route through the plan and never carry the host
-        // aperture even though the modern descriptor above does.
-        for (kind, stride, flag_offset) in [(2u32, 0x38usize, 0x30usize), (5, 0x48, 0)] {
+        // The VGA aperture is reported as an invalid range, which the legacy
+        // descriptors cannot express: Windows gets no descriptor from them.
+        assert_eq!(&local[0x38..0x3c], &1u32.to_le_bytes());
+        for (kind, stride) in [(2u32, 0x38usize), (5, 0x48)] {
             let mut h = [0u8; 0x20];
             let mut legacy = std::vec![0x55u8; stride * 2];
             assert_eq!(segment_query(ctx, kind, &mut h), 0);
             h[8..16].copy_from_slice(&(legacy.as_mut_ptr() as usize).to_le_bytes());
-            assert_eq!(segment_query(ctx, kind, &mut h), 0);
-            let base = if kind == 5 { 8 } else { 0 };
-            let aperture = &legacy[..stride];
             assert_eq!(
-                u64::from_le_bytes(aperture[base + 16..base + 24].try_into().unwrap()),
-                8 << 30
+                segment_query(ctx, kind, &mut h),
+                NtStatus::NOT_SUPPORTED.raw(),
+                "type {kind}"
             );
-            let local = &legacy[stride..stride * 2];
-            let flags = u32::from_le_bytes(local[flag_offset..flag_offset + 4].try_into().unwrap());
+            assert!(legacy[stride..].iter().all(|&byte| byte == 0x55));
+        }
+    });
+}
+
+/// Publishes the reviewed example: a 4 GiB card whose firmware scans out of
+/// BAR1 + 16 MiB, which is segment page 0x100.
+fn publish_with_post_framebuffer(ctx: &mut WddmAdapterContext) {
+    use nv_win_core::gpu::pre_gsp::{display_plan::PostDisplayInfo, wddm_plan};
+    const BAR1_PA: u64 = 0x5000_0000;
+    const BAR1_SIZE: u64 = 256 << 20;
+    let bar = nv_win_abi::wddm::PciResourceBar {
+        bar_index: 0,
+        flags: 0,
+        physical_address: 0x2000_0000,
+        size: 0x0080_0000,
+    };
+    ctx.bar0_map = unsafe { MappedBar0::map(bar) }.expect("mock BAR0");
+    for (offset, value) in [
+        (0x0002_240c, 2),
+        (0x0010_0ce0, 0x2b),
+        (0x0012_006c, 2),
+        (0x0010_0cd0, 7),
+        (0x0010_0cd4, 5),
+        (0x0010_0c80, 0x0020_8001),
+    ] {
+        nv_win_core::gpu::MmioAccess::write32(&mut ctx.bar0_map, offset, value);
+    }
+    let info = PostDisplayInfo {
+        width: 1920,
+        height: 1080,
+        pitch: 7680,
+        color_format: 22,
+        physical_address: BAR1_PA + 0x0100_0000,
+    };
+    let host = nv_win_core::mmu::pascal_wddm::bar1_host_aperture(BAR1_PA, BAR1_SIZE);
+    let mut plan = wddm_plan::PublicationPlan::EMPTY;
+    let owner = crate::stage_f::PreGspRuntime::prepare_owned_with_display(
+        &mut ctx.bar0_map,
+        BAR1_SIZE,
+        16 << 30,
+        host,
+        wddm_plan::GP107_RESERVED_BYTES,
+        BAR1_PA,
+        Some(&info),
+        true,
+        &mut plan,
+    )
+    .unwrap();
+    ctx.pre_gsp.activate(&plan, owner).unwrap();
+    ctx.pre_gsp
+        .bind_bar1(&mut ctx.bar0_map, BAR1_PA, BAR1_SIZE)
+        .unwrap();
+    ctx.access.bind();
+}
+
+#[test]
+fn pre_gsp_segment_memory_state_reports_the_published_invalid_ranges() {
+    with_adapter(|ctx| {
+        publish_with_post_framebuffer(ctx);
+        let untouched = MemoryRange {
+            segment_offset: 0x5555,
+            size_in_bytes: 0x5555,
+        };
+        let mut ranges = [untouched; 3];
+        let mut query = |segment: u16, count: u32, ranges: *mut MemoryRange| {
+            let mut state = QuerySegmentMemoryState {
+                driver_segment_id: segment,
+                physical_adapter_index: 0,
+                count,
+                ranges,
+            };
+            let mut arg: DxgkArgQueryAdapterInfo = unsafe { core::mem::zeroed() };
+            arg.r#type = 12;
+            arg.output_data = (&raw mut state).cast();
+            arg.output_data_size = 0x10;
+            unsafe { dxgk_ddi_query_adapter_info(from_mut(ctx).cast(), &mut arg) }
+        };
+        let p = ranges.as_mut_ptr();
+        // Wrong segment, wrong count or no output: an incomplete list would let
+        // Windows use the framebuffer.
+        for (segment, count, out) in [
+            (1, 2, p),
+            (2, 1, p),
+            (2, 3, p),
+            (2, 0, p),
+            (2, 2, null_mut()),
+        ] {
             assert_eq!(
-                flags & 0x2000,
-                0,
-                "type {kind} must not export host aperture"
-            );
-            assert_eq!(
-                u64::from_le_bytes(local[base + 16..base + 24].try_into().unwrap()),
-                (3840 << 20) - wddm_plan::VGA_DISPLAY_BYTES
+                query(segment, count, out),
+                NtStatus::INVALID_PARAMETER.raw()
             );
         }
+        assert_eq!(ranges, [untouched; 3]);
+        assert_eq!(query(2, 2, p), 0);
+        assert_eq!(
+            ranges,
+            [
+                MemoryRange {
+                    segment_offset: 0,
+                    size_in_bytes: 0x4_0000,
+                },
+                MemoryRange {
+                    segment_offset: 0x100_0000,
+                    size_in_bytes: 0x7f_0000,
+                },
+                untouched,
+            ]
+        );
+        ctx.pre_gsp.unpublish(&mut ctx.bar0_map).unwrap();
+        unsafe { ctx.bar0_map.unmap() };
+    });
+}
+
+#[test]
+fn pre_gsp_host_aperture_never_maps_an_excluded_page() {
+    use nv_win_core::mmu::pascal_wddm;
+    with_adapter(|ctx| {
+        publish_with_post_framebuffer(ctx);
+        let bar1 = ctx.pre_gsp.bar1_plan();
+        let pte = |ctx: &WddmAdapterContext, page: u32| {
+            let address = pascal_wddm::bar1_pte64k_address(
+                ctx.pre_gsp.bar1_fb(),
+                bar1.chunks,
+                u64::from(page) << 16,
+            )
+            .unwrap();
+            let offset = 0x0070_0000u32 + (address & 0xffff) as u32;
+            u64::from(nv_win_core::gpu::MmioAccess::read32(&ctx.bar0_map, offset))
+        };
+        for (pages, admitted) in [
+            // VGA aperture, then the first page after it.
+            ([3u64, 4], false),
+            ([4, 5], true),
+            // Up to, into and across the framebuffer 0x100..0x17f.
+            ([0xfe, 0xff], true),
+            ([0xff, 0x100], false),
+            ([0x100, 0x101], false),
+            ([0x17e, 0x17f], false),
+            ([0x17f, 0x180], true),
+            // End of the segment and an offset that wraps.
+            ([0xefff, 0xf000], false),
+            ([u64::MAX - 1, u64::MAX], false),
+        ] {
+            let aperture = [2u32, 3];
+            let mut map: DxgkArgMapCpuHostAperture = unsafe { core::mem::zeroed() };
+            map.segment_id = segments::LOCAL as u16;
+            map.number_of_pages = 2;
+            map.p_cpu_host_aperture_pages = aperture.as_ptr();
+            map.p_memory_segment_pages = pages.as_ptr();
+            let status = unsafe { dxgk_ddi_map_cpu_host_aperture(from_mut(ctx).cast(), &map) };
+            assert_eq!(status == 0, admitted, "{pages:#x?}");
+            // The entries themselves: the physical page, or still nothing.
+            for (slot, page) in aperture.into_iter().zip(pages) {
+                let expected = if admitted {
+                    pascal_wddm::bar1_pte_64k(page << 16).unwrap() & 0xffff_ffff
+                } else {
+                    0
+                };
+                assert_eq!(pte(ctx, slot), expected, "{pages:#x?}");
+            }
+            if admitted {
+                let mut unmap: DxgkArgUnmapCpuHostAperture = unsafe { core::mem::zeroed() };
+                unmap.segment_id = segments::LOCAL as u16;
+                unmap.number_of_pages = 2;
+                unmap.p_cpu_host_aperture_pages = aperture.as_ptr();
+                assert_eq!(
+                    unsafe { dxgk_ddi_unmap_cpu_host_aperture(from_mut(ctx).cast(), &unmap) },
+                    0
+                );
+            }
+        }
+        ctx.pre_gsp.unpublish(&mut ctx.bar0_map).unwrap();
+        unsafe { ctx.bar0_map.unmap() };
+    });
+}
+
+#[test]
+fn pre_gsp_page_tables_never_map_an_excluded_page() {
+    const UNTOUCHED: u64 = 0xaaaa_aaaa_aaaa_aaaa;
+    const LOCAL: u64 = 1 | (2 << 5);
+    const SYSTEM: u64 = 1 | (1 << 5);
+    const LARGE: u64 = 0x400;
+    with_adapter(|ctx| {
+        publish_with_post_framebuffer(ctx);
+        let mut update = |level: u32, flags: u32, entries: [DxgkPte; 2], big: [DxgkPte; 2]| {
+            let mut out = [UNTOUCHED; 4];
+            let mut system = context(ctx);
+            system.node_ordinal = nv_win_core::wddm_state::PAGING_NODE;
+            let mut arg: DxgkArgBuildPagingBuffer = unsafe { core::mem::zeroed() };
+            arg.operation = 11;
+            arg.h_system_context = (&raw mut system).cast();
+            let u = unsafe {
+                &mut *arg
+                    .payload
+                    .as_mut_ptr()
+                    .cast::<DxgkBuildPagingUpdatePageTable>()
+            };
+            u.page_table_level = level;
+            u.page_table_address_lo = out.as_mut_ptr() as u64;
+            u.num_page_table_entries = 2;
+            u.flags = flags;
+            u.p_page_table_entries = entries.as_ptr();
+            u.p_page_table_entries_64kb = big.as_ptr();
+            // Not registered: an ordinary placement.
+            let mut allocation = 0u64;
+            u.h_allocation = (&raw mut allocation).cast();
+            let status = unsafe {
+                dxgk_ddi_build_paging_buffer(from_mut(ctx).cast(), (&raw mut arg).cast())
+            };
+            (status, out)
+        };
+        let pte = |flags: u64, page_address: u64| DxgkPte {
+            flags,
+            page_address,
+        };
+        let none = [pte(0, 0); 2];
+        let refused = (NtStatus::INVALID_PARAMETER.raw(), [UNTOUCHED; 4]);
+        // Leaf, 4 KiB pages: the second entry reaches the framebuffer. The
+        // first is not written either.
+        assert_eq!(
+            update(0, 0, [pte(LOCAL, 0xfff), pte(LOCAL, 0x1000)], none),
+            refused
+        );
+        // The last framebuffer page, a VGA page and the end of the segment.
+        for page in [0x17ef, 0x3f, 0xf_0000, u64::MAX] {
+            assert_eq!(
+                update(0, 0, [pte(LOCAL, 0x820), pte(LOCAL, page)], none),
+                refused,
+                "{page:#x}"
+            );
+        }
+        let (status, out) = update(0, 0, [pte(LOCAL, 0xfff), pte(LOCAL, 0x17f0)], none);
+        assert_eq!(status, 0);
+        assert_eq!(out[0] >> 8 << 12, 0xfff << 12);
+        assert_eq!(out[1] >> 8 << 12, 0x17f0 << 12);
+        // The same page number in the aperture segment is system memory.
+        assert_eq!(
+            update(0, 0, [pte(SYSTEM, 0xfff), pte(SYSTEM, 0x1000)], none).0,
+            0
+        );
+        // Leaf, 64 KiB pages.
+        assert_eq!(
+            update(0, 8, [pte(LOCAL, 0xff0), pte(LOCAL, 0x1000)], none),
+            refused
+        );
+        // A 2 MiB page that ends inside the framebuffer, and one that is clear.
+        assert_eq!(
+            update(
+                1,
+                0,
+                [pte(LOCAL | LARGE, 0x1800), pte(LOCAL | LARGE, 0x1600)],
+                none
+            ),
+            refused
+        );
+        assert_eq!(
+            update(
+                1,
+                0,
+                [pte(LOCAL | LARGE, 0x1800), pte(LOCAL | LARGE, 0x1a00)],
+                none
+            )
+            .0,
+            0
+        );
+        // Child tables, of either page size and at every directory level.
+        assert_eq!(
+            update(1, 0, [pte(LOCAL, 0x820), pte(LOCAL, 0x1200)], none),
+            refused
+        );
+        assert_eq!(update(1, 0, none, [pte(LOCAL, 0x1200); 2]), refused);
+        for level in [2, 3] {
+            assert_eq!(
+                update(level, 0, [pte(LOCAL, 0x820), pte(LOCAL, 0x1200)], none),
+                refused
+            );
+        }
+        ctx.pre_gsp.unpublish(&mut ctx.bar0_map).unwrap();
+        unsafe { ctx.bar0_map.unmap() };
+    });
+}
+
+#[test]
+fn pre_gsp_driver_vram_never_overlaps_windows_or_an_excluded_range() {
+    with_adapter(|ctx| {
+        publish_with_post_framebuffer(ctx);
+        let seg = ctx.pre_gsp.plan.segments;
+        let excluded = ctx.pre_gsp.plan.memory.excluded;
+        let mut leases = std::vec::Vec::new();
+        while let Ok(lease) = ctx.pre_gsp.allocate_vram(16 << 20, 0x1000) {
+            let (start, end) = (lease.address(), lease.address() + lease.bytes());
+            assert!(start >= seg.local_bytes && end <= 4 << 30);
+            assert!(!excluded.overlaps(start, end));
+            leases.push(lease);
+        }
+        assert!(!leases.is_empty());
+        for mut lease in leases {
+            ctx.pre_gsp.release_vram(&mut lease).unwrap();
+        }
+        ctx.pre_gsp.unpublish(&mut ctx.bar0_map).unwrap();
+        unsafe { ctx.bar0_map.unmap() };
     });
 }
 
@@ -932,7 +1221,7 @@ fn publish_pre_gsp_for_test(
     )
     .expect("posted 4 GiB card plans publication");
     unsafe { regs.unmap() };
-    ctx.pre_gsp.activate(plan, owner).unwrap();
+    ctx.pre_gsp.activate(&plan, owner).unwrap();
 }
 
 #[test]
@@ -1322,6 +1611,9 @@ fn pre_gsp_level3_updates_preserve_the_private_channel_pde2_entry() {
             size: 0x0100_0000,
         };
         ctx.bar0_map = unsafe { MappedBar0::map(bar) }.expect("mock BAR0");
+        // PRI FIFO space/empty bits for the per-PDB TLB invalidate and CCSR
+        // status already enabled for the host mock.
+        MmioAccess::write32(&mut ctx.bar0_map, 0x0010_0c80, 0x0020_8001);
         MmioAccess::write32(&mut ctx.bar0_map, 0x0080_0004, 0x0000_0001);
         let mut root: DxgkArgSetRootPageTable = unsafe { core::mem::zeroed() };
         // The host MmGetPhysicalAddress mock reports 0x1000 for stack/CPU
@@ -1477,17 +1769,22 @@ fn pre_gsp_submit_command_rings_doorbell_publishes_runlist_and_completes_fences(
             MmioAccess::read32(&ctx.bar0_map, pr(process_slot.gpfifo_fb) + 4),
             0x1000
         );
+        // The DMA buffer's entry and its release.
         assert_eq!(
             ctx.pre_gsp
                 .bar1_window_word(pascal_channel::userd_put_offset(process_slot.channel).unwrap()),
-            Some(1)
+            Some(2)
         );
         assert_eq!(ctx.pre_gsp.pending_count(), 1);
-        // GP_GET is still 0: the fence is not complete yet.
+        // Nothing fetched: the fence is not complete yet.
         assert!(unsafe { service_pre_gsp_completions(ctx) });
         assert!(trace.packets.is_empty());
-        // GPU consumes entry 0; GP_GET advances to 1.
-        MmioAccess::write32(&mut ctx.bar0_map, pr(process_slot.userd_fb + 0x88), 1);
+        // Both entries fetched, the work still executing: not complete either.
+        pre_gsp_fetch(ctx, 0x55, 2);
+        assert!(unsafe { service_pre_gsp_completions(ctx) });
+        assert!(trace.packets.is_empty());
+        // The release executes once the work has.
+        pre_gsp_release(ctx, 0x55, 1);
         assert!(!unsafe { service_pre_gsp_completions(ctx) });
         assert_eq!(trace.packets, [[1, 11, 3, 0, 0, 0]]);
         assert_eq!(trace.dpcs, 1);
@@ -1534,7 +1831,7 @@ fn pre_gsp_submit_command_rings_doorbell_publishes_runlist_and_completes_fences(
         assert_eq!(
             ctx.pre_gsp
                 .bar1_window_word(pascal_channel::userd_put_offset(process_slot.channel).unwrap()),
-            Some(1)
+            Some(2)
         );
         assert_eq!(ctx.pre_gsp.pending_count(), 0);
 
@@ -1559,10 +1856,7 @@ fn pre_gsp_map_and_unmap_cpu_host_aperture_program_pascal_bar1_ptes() {
         assert_eq!(host.pages, 0xE00);
         publish_pre_gsp_for_test(ctx, Some(host), 16 << 30);
         assert_eq!(ctx.pre_gsp.plan.segments.host_aperture, Some(host));
-        assert_eq!(
-            ctx.pre_gsp.plan.segments.local_bytes,
-            (3840 << 20) - nv_win_core::gpu::pre_gsp::wddm_plan::VGA_DISPLAY_BYTES
-        );
+        assert_eq!(ctx.pre_gsp.plan.segments.local_bytes, 3840 << 20);
         ctx.access.bind();
         let bar = nv_win_abi::wddm::PciResourceBar {
             bar_index: 0,
@@ -1729,6 +2023,38 @@ fn pre_gsp_flush_tlb_uses_pascal_mmio_invalidate() {
         assert_eq!(MmioAccess::read32(&ctx.bar0_map, 0x0010_0cb8), 0);
         assert_eq!(MmioAccess::read32(&ctx.bar0_map, 0x0010_0cec), 0);
         assert_eq!(MmioAccess::read32(&ctx.bar0_map, 0x0010_0cbc), 0x8000_0003);
+        unsafe { ctx.bar0_map.unmap() };
+    });
+}
+
+#[test]
+fn pre_gsp_aperture_paging_invalidates_with_the_pascal_registers() {
+    use nv_win_core::gpu::MmioAccess;
+    with_adapter(|ctx| {
+        publish_pre_gsp_for_test(ctx, None, 16 << 30);
+        ctx.access.bind();
+        let bar = nv_win_abi::wddm::PciResourceBar {
+            bar_index: 0,
+            flags: 0,
+            physical_address: 0x4000_0000,
+            size: 0x0100_0000,
+        };
+        ctx.bar0_map = unsafe { MappedBar0::map(bar) }.expect("mock BAR0");
+        MmioAccess::write32(&mut ctx.bar0_map, 0x0010_0c80, 0x0020_8001);
+        // Map and unmap aperture segment, update context allocation.
+        for operation in [5, 6, 13] {
+            MmioAccess::write32(&mut ctx.bar0_map, 0x0010_0cbc, 0);
+            let mut page = PagingBytes([0; 1024]);
+            let mut data = [0u8; paging::PRIVATE_SIZE];
+            let mut system = context(ctx);
+            system.policy.class = 0;
+            system.node_ordinal = nv_win_core::wddm_state::PAGING_NODE;
+            let mut q = build_args(&mut page, &mut data, &mut system, operation);
+            assert_eq!(build_paging_callback(ctx, &mut q), 0);
+            assert_eq!(MmioAccess::read32(&ctx.bar0_map, 0x0010_0cbc), 0x8000_0003);
+            // The GB202 invalidate register does not exist on Pascal.
+            assert_eq!(MmioAccess::read32(&ctx.bar0_map, 0x00b8_30b0), 0);
+        }
         unsafe { ctx.bar0_map.unmap() };
     });
 }
@@ -2749,6 +3075,8 @@ struct InterruptTrace {
     tails: std::vec::Vec<[u64; 6]>,
     dpcs: usize,
     fail_sync: bool,
+    /// Synchronization reports success without running the routine.
+    skip_routine: bool,
 }
 
 unsafe extern "system" fn run_at_interrupt(
@@ -2758,10 +3086,13 @@ unsafe extern "system" fn run_at_interrupt(
     _message: u32,
     returned: *mut u8,
 ) -> NtStatusRaw {
-    if unsafe { (*handle.cast::<InterruptTrace>()).fail_sync } {
+    let trace = handle.cast::<InterruptTrace>();
+    if unsafe { (*trace).fail_sync } {
         return NtStatus::UNSUCCESSFUL.raw();
     }
-    unsafe { *returned = callback(data) };
+    if unsafe { !(*trace).skip_routine } {
+        unsafe { *returned = callback(data) };
+    }
     NtStatus::SUCCESS.raw()
 }
 
@@ -4971,8 +5302,8 @@ unsafe extern "system" fn acquire_post_probe(
             pitch: 7680,
             color_format: 22,
             physical_address: 0x5000_0000 + 0x0100_0000,
-            target_id: 0,
-            acpi_id: 0,
+            target_id: 0x1100,
+            acpi_id: 0x8001_0400,
         };
     }
     0
@@ -5023,6 +5354,7 @@ fn post_display_interface_tail_needs_version_and_extent_and_fuse_gates_discovery
             (1920, 1080, 7680, 22)
         );
         assert_eq!(info.physical_address, 0x5000_0000 + 0x0100_0000);
+        assert_eq!((info.target_id, info.acpi_id), (0x1100, 0x8001_0400));
 
         // Display fused off: callback is not called and no console range exists.
         nv_win_core::gpu::MmioAccess::write32(
@@ -5032,7 +5364,7 @@ fn post_display_interface_tail_needs_version_and_extent_and_fuse_gates_discovery
         );
         ctx.acquire_post_display = Some(acquire_post_fail_probe);
         assert_eq!(unsafe { pre_gsp_post_display(ctx) }, Ok(false));
-        assert!(ctx.post_display.absent());
+        assert_eq!(ctx.post_display, DxgkDisplayInformation::default());
 
         // Unreadable fuse fails closed.
         nv_win_core::gpu::MmioAccess::write32(
@@ -5045,14 +5377,304 @@ fn post_display_interface_tail_needs_version_and_extent_and_fuse_gates_discovery
             Err(crate::stage_f::StageFError::Display(5))
         );
 
-        // Display present but acquisition fails: no POST framebuffer range.
+        // Display present but no answer about the POST framebuffer: it may be
+        // anywhere in VRAM, so publication is refused.
         nv_win_core::gpu::MmioAccess::write32(
             &mut ctx.bar0_map,
             nv_win_core::gpu::display::profile::REG_FUSE_STATUS_OPT_DISPLAY,
             0,
         );
-        assert_eq!(unsafe { pre_gsp_post_display(ctx) }, Ok(true));
-        assert!(ctx.post_display.absent());
+        for callback in [Some(acquire_post_fail_probe as AcquirePostDisplayFn), None] {
+            ctx.acquire_post_display = callback;
+            assert_eq!(
+                unsafe { pre_gsp_post_display(ctx) },
+                Err(crate::stage_f::StageFError::Display(8))
+            );
+            assert_eq!(ctx.post_display, DxgkDisplayInformation::default());
+        }
+        unsafe { ctx.bar0_map.unmap() };
+    });
+}
+
+/// The release output between guard bytes, as Dxgkrnl's stack allocation would
+/// have neighbours. The old handler cleared `0x28` bytes of a `0x20` structure.
+#[repr(C)]
+struct GuardedDisplay {
+    before: [u8; 0x20],
+    info: DxgkDisplayInformation,
+    after: [u8; 0x20],
+}
+
+const DISPLAY_SENTINEL: DxgkDisplayInformation = DxgkDisplayInformation {
+    width: 0xa5a5_a5a5,
+    height: 0xa5a5_a5a5,
+    pitch: 0xa5a5_a5a5,
+    color_format: 0xa5a5_a5a5,
+    physical_address: 0xa5a5_a5a5_a5a5_a5a5,
+    target_id: 0xa5a5_a5a5,
+    acpi_id: 0xa5a5_a5a5,
+};
+
+fn release_post_display(
+    ctx: &mut WddmAdapterContext,
+    target_id: u32,
+) -> (NtStatusRaw, DxgkDisplayInformation) {
+    let mut out = GuardedDisplay {
+        before: [0xa5; 0x20],
+        info: DISPLAY_SENTINEL,
+        after: [0xa5; 0x20],
+    };
+    let status = unsafe {
+        dxgk_ddi_stop_device_and_release_post_display_ownership(
+            from_mut(ctx).cast(),
+            target_id,
+            &raw mut out.info,
+        )
+    };
+    assert_eq!((out.before, out.after), ([0xa5; 0x20], [0xa5; 0x20]));
+    (status, out.info)
+}
+
+const POST_MODE: DxgkDisplayInformation = DxgkDisplayInformation {
+    width: 1920,
+    height: 1080,
+    pitch: 7680,
+    color_format: 22,
+    physical_address: 0x5100_0000,
+    target_id: 0x1100,
+    acpi_id: 0x8001_0400,
+};
+
+/// Maps a mock BAR0 in the current POSTed/display-enabled/BAR1-physical state
+/// and installs `info` as the acquired POST display plus its tracked child.
+fn arm_post_display(ctx: &mut WddmAdapterContext, info: DxgkDisplayInformation) {
+    use nv_win_core::gpu::MmioAccess;
+    let bar = nv_win_abi::wddm::PciResourceBar {
+        bar_index: 0,
+        flags: 0,
+        physical_address: 0x2000_0000,
+        size: 0x0080_0000,
+    };
+    ctx.bar0_map = unsafe { MappedBar0::map(bar) }.expect("mock BAR0");
+    ctx.bar1_pa = 0x5000_0000;
+    ctx.bar1_size = 256 << 20;
+    ctx.fb_bytes = 4 << 30;
+    for (offset, value) in [
+        (0x0002_240c, 2),    // devinit completed / POSTed
+        (0x0010_0ce0, 0x2b), // 4 GiB usable VRAM
+        (0x0002_1c04, 0),    // display fuse enabled
+        (0x0000_1704, 0),    // BAR1 in physical mode
+    ] {
+        MmioAccess::write32(&mut ctx.bar0_map, offset, value);
+    }
+    ctx.display.heads[0].connected = info.establishes_display();
+    ctx.post_display = info;
+}
+
+/// No connectivity source exists (no hot-plug or DDC read), so the release
+/// refuses whatever the acquired mode, the requested target or the software
+/// display state say, and leaves the output and the adapter alone.
+#[test]
+fn post_display_release_refuses_without_a_connectivity_source() {
+    let acquired = [
+        POST_MODE,
+        // After a boot the system has no target or ACPI identifier yet.
+        DxgkDisplayInformation {
+            target_id: u32::MAX,
+            acpi_id: 0,
+            ..POST_MODE
+        },
+        DxgkDisplayInformation::default(),
+        // Pitch below the width of a 32-bit mode.
+        DxgkDisplayInformation {
+            pitch: 1920,
+            ..POST_MODE
+        },
+        // D3DDDIFMT_R8G8B8.
+        DxgkDisplayInformation {
+            color_format: 20,
+            ..POST_MODE
+        },
+    ];
+    for info in acquired {
+        for requested in [0x100, 0x1100, 0x2200, u32::MAX] {
+            // Head 0 starts "connected"; neither value is evidence.
+            for connected in [true, false] {
+                with_adapter(|ctx| {
+                    ctx.post_display = info;
+                    ctx.fb_bytes = 0x1234_0000;
+                    ctx.display.heads[0].connected = connected;
+                    let accesses = device_accesses();
+                    for _ in 0..2 {
+                        assert_eq!(
+                            release_post_display(ctx, requested),
+                            (NtStatus::NOT_SUPPORTED.raw(), DISPLAY_SENTINEL)
+                        );
+                    }
+                    // Dxgkrnl calls StopDevice next: nothing was stopped.
+                    assert_eq!((ctx.post_display, ctx.fb_bytes), (info, 0x1234_0000));
+                    assert_eq!(device_accesses(), accesses);
+                });
+            }
+        }
+    }
+}
+
+#[test]
+fn post_display_release_refuses_removed_adapters_and_null_output() {
+    with_adapter(|ctx| {
+        ctx.post_display = POST_MODE;
+        ctx.surprise_removed.store(true, Ordering::Release);
+        assert_eq!(
+            release_post_display(ctx, 0x100),
+            (NtStatus::NOT_SUPPORTED.raw(), DISPLAY_SENTINEL)
+        );
+        let null = unsafe {
+            dxgk_ddi_stop_device_and_release_post_display_ownership(
+                from_mut(ctx).cast(),
+                0x100,
+                null_mut(),
+            )
+        };
+        assert_eq!(null, NtStatus::INVALID_PARAMETER.raw());
+    });
+}
+
+/// A device that cannot stop: the release still writes nothing and touches no
+/// hardware, and the StopDevice that follows reports the failure itself.
+#[test]
+fn post_display_release_leaves_a_failing_stop_to_stop_device() {
+    use nv_win_core::gpu::MmioAccess;
+    with_adapter(|ctx| {
+        pre_gsp_running_context(ctx);
+        ctx.post_display = POST_MODE;
+        // The runlist update never leaves the pending state.
+        MmioAccess::write32(&mut ctx.bar0_map, 0x2284, 0x0010_0000);
+        let accesses = device_accesses();
+        assert_eq!(
+            release_post_display(ctx, 0x100),
+            (NtStatus::NOT_SUPPORTED.raw(), DISPLAY_SENTINEL)
+        );
+        assert_eq!(device_accesses(), accesses);
+        assert_eq!(
+            unsafe { dxgk_ddi_stop_device(from_mut(ctx).cast()) },
+            NtStatus::UNSUCCESSFUL.raw()
+        );
+        unsafe { ctx.bar0_map.unmap() };
+    });
+}
+
+#[test]
+fn post_display_release_validation_requires_target_and_current_evidence() {
+    use nv_win_core::gpu::MmioAccess;
+    // Target and acquired-mode handling is pure and does not by itself
+    // authorize a handoff.
+    let after_boot = DxgkDisplayInformation {
+        target_id: u32::MAX,
+        acpi_id: 0,
+        ..POST_MODE
+    };
+    assert_eq!(POST_MODE.released(0x1100), Some(POST_MODE));
+    assert_eq!(POST_MODE.released(0x2200), None);
+    let filled = after_boot.released(0x2200).unwrap();
+    assert_eq!((filled.target_id, filled.acpi_id), (0x2200, 0));
+    assert_eq!(after_boot.released(u32::MAX), None);
+    assert_eq!(DxgkDisplayInformation::default().released(0x1100), None);
+    assert_eq!(
+        DxgkDisplayInformation {
+            pitch: 1000,
+            ..POST_MODE
+        }
+        .released(0x1100),
+        None
+    );
+    assert_eq!(
+        DxgkDisplayInformation {
+            color_format: 20,
+            ..POST_MODE
+        }
+        .released(0x1100),
+        None
+    );
+
+    // Valid current evidence passes the future-handoff preflight.
+    with_adapter(|ctx| {
+        arm_post_display(ctx, POST_MODE);
+        assert!(post_display_current(ctx));
+        assert!(DxgkDisplayInformation {
+            target_id: u32::MAX,
+            ..POST_MODE
+        }
+        .establishes_display());
+        unsafe { ctx.bar0_map.unmap() };
+    });
+
+    // Each single broken piece of current evidence must refuse the preflight
+    // and the production release gate still refuses without touching it.
+    let cases: [(&str, fn(&mut WddmAdapterContext)); 9] = [
+        ("disconnected child", |ctx| {
+            ctx.display.heads[0].connected = false;
+        }),
+        ("display fused off", |ctx| {
+            MmioAccess::write32(&mut ctx.bar0_map, 0x0002_1c04, 1);
+        }),
+        ("unreadable display fuse", |ctx| {
+            MmioAccess::write32(&mut ctx.bar0_map, 0x0002_1c04, 0xbadf_1100);
+        }),
+        ("BAR1 block unreadable", |ctx| {
+            MmioAccess::write32(&mut ctx.bar0_map, 0x0000_1704, u32::MAX);
+        }),
+        ("BAR1 translated without published binding", |ctx| {
+            MmioAccess::write32(&mut ctx.bar0_map, 0x0000_1704, 1 << 31);
+        }),
+        ("stale VRAM size", |ctx| {
+            MmioAccess::write32(&mut ctx.bar0_map, 0x0010_0ce0, 0x120);
+        }),
+        ("stale framebuffer address", |ctx| {
+            ctx.post_display.physical_address = 0x4f00_0000;
+        }),
+        ("unreadable VRAM size", |ctx| {
+            MmioAccess::write32(&mut ctx.bar0_map, 0x0010_0ce0, u32::MAX);
+        }),
+        ("device no longer POSTed", |ctx| {
+            MmioAccess::write32(&mut ctx.bar0_map, 0x0002_240c, 0);
+        }),
+    ];
+    for (name, break_state) in cases {
+        with_adapter(|ctx| {
+            arm_post_display(ctx, POST_MODE);
+            break_state(ctx);
+            assert!(!post_display_current(ctx), "{name}");
+            let before = ctx.post_display;
+            assert_eq!(
+                release_post_display(ctx, 0x1100),
+                (NtStatus::NOT_SUPPORTED.raw(), DISPLAY_SENTINEL),
+                "{name}"
+            );
+            assert_eq!(ctx.post_display, before, "{name}: cached info kept");
+            unsafe { ctx.bar0_map.unmap() };
+        });
+    }
+
+    // A cached framebuffer that is valid on the hardware but is not the range
+    // the published plan excluded is stale and must not pass the preflight.
+    with_adapter(|ctx| {
+        publish_with_post_framebuffer(ctx);
+        ctx.bar1_pa = 0x5000_0000;
+        ctx.bar1_size = 256 << 20;
+        ctx.fb_bytes = 4 << 30;
+        ctx.display.heads[0].connected = true;
+        ctx.post_display = DxgkDisplayInformation {
+            physical_address: 0x5200_0000,
+            ..POST_MODE
+        };
+        let before = ctx.post_display;
+        assert!(!post_display_current(ctx));
+        assert_eq!(
+            release_post_display(ctx, 0x1100),
+            (NtStatus::NOT_SUPPORTED.raw(), DISPLAY_SENTINEL)
+        );
+        assert_eq!(ctx.post_display, before);
         unsafe { ctx.bar0_map.unmap() };
     });
 }
@@ -5128,6 +5750,308 @@ fn pre_gsp_uuid_uses_fuse_sha1_and_falls_back_on_unreadable_reads() {
 }
 
 #[test]
+fn pre_gsp_driver_allocations_never_intersect_a_reservation() {
+    use nv_win_core::gpu::pre_gsp::display_plan::PostDisplayInfo;
+    use nv_win_core::gpu::pre_gsp::wddm_plan;
+    use nv_win_core::gpu::MmioAccess;
+
+    const BAR1_PA: u64 = 0x10_0000_0000;
+    // 2 GiB and 4 GiB GTX 1050.
+    for (memory_range, fb) in [(0x1bu32, 2u64 << 30), (0x2b, 4 << 30)] {
+        with_adapter(|ctx| {
+            let bar = nv_win_abi::wddm::PciResourceBar {
+                bar_index: 0,
+                flags: 0,
+                physical_address: 0x2000_0000,
+                size: 0x0080_0000,
+            };
+            let mut mapped = unsafe { MappedBar0::map(bar) }.expect("mock BAR0");
+            MmioAccess::write32(&mut mapped, 0x0002_240c, 2);
+            MmioAccess::write32(&mut mapped, 0x0010_0ce0, memory_range);
+            MmioAccess::write32(&mut mapped, 0x0012_006c, 2);
+            MmioAccess::write32(&mut mapped, 0x0010_0cd0, 7);
+            MmioAccess::write32(&mut mapped, 0x0010_0cd4, 5);
+            // A VGA workspace 576 KiB below the top, with the 256 KiB console
+            // maximum, gives the largest reserved region stock accepts: a
+            // 0x330000 display reservation.
+            let vga = (((fb - 0x9_0000) >> 16) as u32) << 8 | 0x8;
+            MmioAccess::write32(&mut mapped, 0x0061_9f04, vga);
+            let display = (fb - 0x33_0000, fb);
+            // A POST framebuffer overlapping that reservation from below.
+            let post = (fb - 0x90_0000, fb - 0x90_0000 + 0x7f_0000);
+            let info = PostDisplayInfo {
+                width: 1920,
+                height: 1080,
+                pitch: 7680,
+                color_format: 22,
+                physical_address: BAR1_PA + post.0,
+            };
+            let mut plan = wddm_plan::PublicationPlan::EMPTY;
+            let owner = PreGspRuntime::prepare_owned_with_display(
+                &mut mapped,
+                fb,
+                16 << 30,
+                None,
+                wddm_plan::GP107_RESERVED_BYTES,
+                BAR1_PA,
+                Some(&info),
+                true,
+                &mut plan,
+            )
+            .unwrap();
+            ctx.pre_gsp.activate(&plan, owner).unwrap();
+            ctx.pre_gsp.ensure_channel(false, 0x55).unwrap();
+            ctx.pre_gsp.ensure_channel(false, 0x66).unwrap();
+
+            let mut leases = std::vec![
+                (
+                    ctx.pre_gsp.userd_pool_fb(),
+                    crate::pascal_mmu::USERD_POOL_BYTES,
+                ),
+                (
+                    ctx.pre_gsp.bar1_fb(),
+                    ctx.pre_gsp.bar1_plan().allocation_bytes(),
+                ),
+                // The runlist page.
+                (ctx.pre_gsp.runlist_fb(), 0x1000),
+            ];
+            for slot in ctx.pre_gsp.roots() {
+                leases.extend([
+                    (slot.shim_fb, nv_win_core::mmu::pascal_wddm::ROOT_SHIM_BYTES),
+                    (
+                        slot.instance_fb,
+                        nv_win_core::fifo::pascal_channel::INSTANCE_BYTES,
+                    ),
+                    (
+                        slot.gpfifo_fb,
+                        nv_win_core::fifo::pascal_channel::GPFIFO_BYTES,
+                    ),
+                    (
+                        slot.completion_fb,
+                        nv_win_core::fifo::pascal_channel::COMPLETION_PAGE_BYTES,
+                    ),
+                ]);
+            }
+            // Then every byte the owner still hands out.
+            let mut bytes = fb;
+            while bytes >= 0x1000 {
+                match ctx.pre_gsp.allocate_vram(bytes, 0x1000) {
+                    Ok(lease) => leases.push((lease.address(), lease.bytes())),
+                    Err(_) => bytes /= 2,
+                }
+            }
+            for (index, &(start, bytes)) in leases.iter().enumerate() {
+                let end = start + bytes;
+                assert!(start >= plan.segments.local_bytes && end <= fb);
+                for reserved in [display, post] {
+                    assert!(
+                        end <= reserved.0 || start >= reserved.1,
+                        "lease {start:#x}..{end:#x} overlaps {reserved:x?}"
+                    );
+                }
+                for &(other, other_bytes) in &leases[index + 1..] {
+                    assert!(end <= other || start >= other + other_bytes);
+                }
+            }
+            // The exhaustion reaches the reservation boundary.
+            assert!(leases.iter().any(|&(start, bytes)| start + bytes == post.0));
+            unsafe { mapped.unmap() };
+        });
+    }
+}
+
+#[test]
+fn pre_gsp_display_reservation_allocations_never_overlap_display_memory() {
+    use nv_win_core::gpu::pre_gsp::display_plan::PostDisplayInfo;
+    use nv_win_core::gpu::pre_gsp::wddm_plan;
+    use nv_win_core::gpu::MmioAccess;
+
+    for (vram_raw, fb_bytes) in [(0x88u32, 2u64 << 30), (0x2b, 4u64 << 30)] {
+        let bar = nv_win_abi::wddm::PciResourceBar {
+            bar_index: 0,
+            flags: 0,
+            physical_address: 0x2000_0000,
+            size: 0x0080_0000,
+        };
+        let mut mapped = unsafe { MappedBar0::map(bar) }.expect("mock BAR0");
+        for (offset, value) in [
+            (0x0002_240c, 2),
+            (0x0010_0ce0, vram_raw),
+            (0x0012_006c, 2),
+            (0x0017_e3f4, 0x401c_0002),
+            // Protected WPR/VPR selectors: the mock returns their own writes,
+            // so discovery sees a protected range inside the VGA aperture.
+            (0x0010_0cd0, 7),
+            (0x0010_0cd4, 5),
+        ] {
+            MmioAccess::write32(&mut mapped, offset, value);
+        }
+        const BAR1_PA: u64 = 0x5000_0000;
+        const BAR1_BYTES: u64 = 256 << 20;
+        // VGA workspace at top - 256 KiB: reserved 0xa0000 + ISO heap
+        // 0x240000 = 0x2e0000 top-of-VRAM display range.
+        let vga = (((fb_bytes - 0x4_0000) >> 16) as u32) << 8 | 0x8;
+        MmioAccess::write32(&mut mapped, 0x0061_9f04, vga);
+        let none = PostDisplayInfo::default();
+        let mut plan = wddm_plan::PublicationPlan::EMPTY;
+        let owner = PreGspRuntime::prepare_owned_with_display(
+            &mut mapped,
+            BAR1_BYTES,
+            16 << 30,
+            None,
+            wddm_plan::GP107_RESERVED_BYTES,
+            BAR1_PA,
+            Some(&none),
+            true,
+            &mut plan,
+        )
+        .unwrap();
+        let display = nv_win_core::mmu::vram::Range {
+            start: fb_bytes - 0x2e_0000,
+            end: fb_bytes,
+        };
+        // WPR/VPR ranges inside the VGA aperture merge without double count.
+        assert_eq!(
+            plan.memory.excluded_bytes,
+            wddm_plan::VGA_DISPLAY_BYTES + 0x2e_0000
+        );
+        assert!(owner
+            .free_ranges()
+            .iter()
+            .all(|&(start, end)| end <= display.start || start >= display.end));
+
+        let mut runtime = PreGspRuntime::default();
+        runtime.activate(&plan, owner).unwrap();
+        let system = runtime.roots()[0];
+        for address in [
+            runtime.userd_pool_fb(),
+            runtime.bar1_fb(),
+            runtime.runlist_fb(),
+            system.shim_fb,
+            system.instance_fb,
+            system.gpfifo_fb,
+            system.userd_fb,
+            system.completion_fb,
+        ] {
+            assert!(
+                address < display.start || address >= display.end,
+                "driver allocation {address:#x} inside display range"
+            );
+        }
+        for _ in 0..256 {
+            let Ok(lease) = runtime.allocate_vram(0x1_0000, 0x1_0000) else {
+                break;
+            };
+            let start = lease.address();
+            let end = start + lease.bytes();
+            assert!(
+                end <= display.start || start >= display.end,
+                "later allocation {start:#x}..{end:#x} inside display range"
+            );
+        }
+        assert!(runtime
+            .owner_free_ranges()
+            .iter()
+            .all(|&(start, end)| end <= display.start || start >= display.end));
+        runtime.unpublish(&mut mapped).unwrap();
+        unsafe { mapped.unmap() };
+    }
+}
+
+#[test]
+fn pre_gsp_display_reservations_merge_overlapping_and_adjacent_without_double_count() {
+    use nv_win_core::gpu::pre_gsp::display_plan::PostDisplayInfo;
+    use nv_win_core::gpu::pre_gsp::wddm_plan;
+    use nv_win_core::gpu::MmioAccess;
+
+    const BAR1_PA: u64 = 0x5000_0000;
+    const FB_BYTES: u64 = 768 << 20;
+    const BAR1_BYTES: u64 = 768 << 20;
+    let bar = nv_win_abi::wddm::PciResourceBar {
+        bar_index: 0,
+        flags: 0,
+        physical_address: 0x2000_0000,
+        size: 0x0080_0000,
+    };
+    let mut mapped = unsafe { MappedBar0::map(bar) }.expect("mock BAR0");
+    for (offset, value) in [
+        (0x0002_240c, 2),
+        (0x0010_0ce0, 0x38), // 3 << (8 + 20) = 768 MiB
+        (0x0012_006c, 2),
+        (0x0017_e3f4, 0x401c_0002),
+        (0x0010_0cd0, 7),
+        (0x0010_0cd4, 5),
+        (0x0061_9f04, 0),
+    ] {
+        MmioAccess::write32(&mut mapped, offset, value);
+    }
+    let display_start = FB_BYTES - 0x2a_0000;
+    // 1024x768 at pitch 1024 -> 0xc0000 bytes inside the top display range.
+    let overlapping = PostDisplayInfo {
+        width: 1024,
+        height: 768,
+        pitch: 1024,
+        color_format: 22,
+        physical_address: BAR1_PA + display_start + 0x10_0000,
+    };
+    assert!(overlapping.physical_address + 0xc_0000 <= BAR1_PA + FB_BYTES);
+    let mut plan = wddm_plan::PublicationPlan::EMPTY;
+    let owner = PreGspRuntime::prepare_owned_with_display(
+        &mut mapped,
+        BAR1_BYTES,
+        16 << 30,
+        None,
+        wddm_plan::GP107_RESERVED_BYTES,
+        BAR1_PA,
+        Some(&overlapping),
+        true,
+        &mut plan,
+    )
+    .unwrap();
+    assert_eq!(
+        plan.memory.excluded_bytes,
+        wddm_plan::VGA_DISPLAY_BYTES + 0x2a_0000
+    );
+    assert!(owner
+        .free_ranges()
+        .iter()
+        .all(|&(start, end)| end <= display_start || start >= FB_BYTES));
+
+    // 1024x1024 at pitch 1024 -> 0x100000 bytes ending exactly at the display
+    // range start: adjacent exclusions merge into one interval.
+    let adjacent = PostDisplayInfo {
+        width: 1024,
+        height: 1024,
+        pitch: 1024,
+        color_format: 22,
+        physical_address: BAR1_PA + display_start - 0x10_0000,
+    };
+    let mut plan = wddm_plan::PublicationPlan::EMPTY;
+    let owner = PreGspRuntime::prepare_owned_with_display(
+        &mut mapped,
+        BAR1_BYTES,
+        16 << 30,
+        None,
+        wddm_plan::GP107_RESERVED_BYTES,
+        BAR1_PA,
+        Some(&adjacent),
+        true,
+        &mut plan,
+    )
+    .unwrap();
+    assert_eq!(
+        plan.memory.excluded_bytes,
+        wddm_plan::VGA_DISPLAY_BYTES + 0x3a_0000
+    );
+    let merged_start = display_start - 0x10_0000;
+    assert!(owner
+        .free_ranges()
+        .iter()
+        .all(|&(start, end)| end <= merged_start || start >= FB_BYTES));
+    unsafe { mapped.unmap() };
+}
+
+#[test]
 fn pre_gsp_stage_f_excludes_post_display_console_range_and_fails_closed() {
     use nv_win_core::gpu::pre_gsp::display_plan::PostDisplayInfo;
     use nv_win_core::gpu::pre_gsp::wddm_plan;
@@ -5159,7 +6083,8 @@ fn pre_gsp_stage_f_excludes_post_display_console_range_and_fails_closed() {
     // conservative 0x40000 console top extra = 0x60000 reserved, plus the
     // 4-head ISO heap 0x240000 = 0x2a0000.
     let internal = 0x2a_0000u64;
-    let (plan, _owner) = PreGspRuntime::prepare_owned_with_display(
+    let mut plan = wddm_plan::PublicationPlan::EMPTY;
+    let _owner = PreGspRuntime::prepare_owned_with_display(
         &mut mapped,
         BAR1_BYTES,
         16 << 30,
@@ -5168,32 +6093,85 @@ fn pre_gsp_stage_f_excludes_post_display_console_range_and_fails_closed() {
         BAR1_PA,
         Some(&info),
         true,
+        &mut plan,
     )
     .unwrap();
     assert_eq!(
         plan.memory.excluded_bytes,
         wddm_plan::VGA_DISPLAY_BYTES + internal + 0x7f_0000
     );
+    // The framebuffer keeps its place in the segment. The display range at the
+    // top is inside the driver reserve and is not Windows' in the first place.
+    assert_eq!(plan.segments.local_bytes, 3840 << 20);
     assert_eq!(
-        plan.segments.local_bytes,
-        (3840 << 20) - wddm_plan::VGA_DISPLAY_BYTES - internal - 0x7f_0000
+        plan.segments.invalid.ranges(),
+        &[
+            wddm_plan::VGA_DISPLAY_RANGE,
+            nv_win_core::mmu::vram::Range {
+                start: 0x100_0000,
+                end: 0x17f_0000,
+            },
+        ]
+    );
+    assert_eq!(
+        plan.memory.windows_local_upper_bound,
+        (3840 << 20) - wddm_plan::VGA_DISPLAY_BYTES - 0x7f_0000
     );
 
-    // POST framebuffer in system memory (outside BAR1) adds no console range,
-    // but display-present still reserves the Pascal EVO internal display range.
+    // A framebuffer of this adapter that is not inside BAR1 has an unknown
+    // VRAM address and cannot be protected.
     let system = PostDisplayInfo {
         physical_address: 0x1_0000_0000,
         ..info
     };
-    let (plan, _owner) = PreGspRuntime::prepare_owned_with_display(
+    assert!(matches!(
+        PreGspRuntime::prepare_owned_with_display(
+            &mut mapped,
+            BAR1_BYTES,
+            16 << 30,
+            None,
+            wddm_plan::GP107_RESERVED_BYTES,
+            BAR1_PA,
+            Some(&system),
+            true,
+            &mut wddm_plan::PublicationPlan::default(),
+        ),
+        Err(crate::stage_f::StageFError::Display(3))
+    ));
+
+    // The BAR1 offset is a VRAM address only in physical mode.
+    for block in [0x8000_1234u32, u32::MAX, 0xbadf_1100] {
+        nv_win_core::gpu::MmioAccess::write32(&mut mapped, 0x1704, block);
+        assert!(matches!(
+            PreGspRuntime::prepare_owned_with_display(
+                &mut mapped,
+                BAR1_BYTES,
+                16 << 30,
+                None,
+                wddm_plan::GP107_RESERVED_BYTES,
+                BAR1_PA,
+                Some(&info),
+                true,
+                &mut wddm_plan::PublicationPlan::default(),
+            ),
+            Err(crate::stage_f::StageFError::Display(7))
+        ));
+    }
+    nv_win_core::gpu::MmioAccess::write32(&mut mapped, 0x1704, 0);
+
+    // No POST display: the Pascal EVO internal display range is still kept.
+    let none = PostDisplayInfo::default();
+    let mut plan = wddm_plan::PublicationPlan::EMPTY;
+    let _owner = PreGspRuntime::prepare_owned_with_display(
         &mut mapped,
         BAR1_BYTES,
         16 << 30,
         None,
         wddm_plan::GP107_RESERVED_BYTES,
         BAR1_PA,
-        Some(&system),
+        Some(&none),
         true,
+        &mut plan,
     )
     .unwrap();
     assert_eq!(
@@ -5205,15 +6183,17 @@ fn pre_gsp_stage_f_excludes_post_display_console_range_and_fails_closed() {
     // encodes base = ((reg >> 8) & 0xffffff) << 16 with valid bit 3.
     let vga_reg = (((0x1_0000_0000u64 - 0x4_0000) >> 16) as u32) << 8 | 0x8;
     nv_win_core::gpu::MmioAccess::write32(&mut mapped, 0x0061_9f04, vga_reg);
-    let (plan, _owner) = PreGspRuntime::prepare_owned_with_display(
+    let mut plan = wddm_plan::PublicationPlan::EMPTY;
+    let _owner = PreGspRuntime::prepare_owned_with_display(
         &mut mapped,
         BAR1_BYTES,
         16 << 30,
         None,
         wddm_plan::GP107_RESERVED_BYTES,
         BAR1_PA,
-        Some(&system),
+        Some(&none),
         true,
+        &mut plan,
     )
     .unwrap();
     assert_eq!(
@@ -5223,76 +6203,93 @@ fn pre_gsp_stage_f_excludes_post_display_console_range_and_fails_closed() {
 
     // Fused-off/headless display: no internal display reservation and the VGA
     // workspace register is ignored.
-    let (plan, _owner) = PreGspRuntime::prepare_owned_with_display(
+    let mut plan = wddm_plan::PublicationPlan::EMPTY;
+    let _owner = PreGspRuntime::prepare_owned_with_display(
         &mut mapped,
         BAR1_BYTES,
         16 << 30,
         None,
         wddm_plan::GP107_RESERVED_BYTES,
         BAR1_PA,
-        Some(&system),
+        Some(&none),
         false,
+        &mut plan,
     )
     .unwrap();
     assert_eq!(plan.memory.excluded_bytes, wddm_plan::VGA_DISPLAY_BYTES);
 
-    // An unreadable VGA base register reserves the 1 MiB worst case.
-    nv_win_core::gpu::MmioAccess::write32(&mut mapped, 0x0061_9f04, u32::MAX);
-    let (plan, _owner) = PreGspRuntime::prepare_owned_with_display(
-        &mut mapped,
-        BAR1_BYTES,
-        16 << 30,
-        None,
-        wddm_plan::GP107_RESERVED_BYTES,
-        BAR1_PA,
-        Some(&system),
-        true,
-    )
-    .unwrap();
-    assert_eq!(
-        plan.memory.excluded_bytes,
-        wddm_plan::VGA_DISPLAY_BYTES + 0x39_0000
-    );
-
-    // An unreadable fault-buffer entry register also falls back to the
-    // conservative 0x248000 display-instance + ISO-heap + 0x40000 console
-    // range, rounded to 64 KiB (0x290000).
-    nv_win_core::gpu::MmioAccess::write32(&mut mapped, 0x0061_9f04, 0);
-    nv_win_core::gpu::MmioAccess::write32(&mut mapped, 0x0000_2a78, u32::MAX);
-    let (plan, _owner) = PreGspRuntime::prepare_owned_with_display(
-        &mut mapped,
-        BAR1_BYTES,
-        16 << 30,
-        None,
-        wddm_plan::GP107_RESERVED_BYTES,
-        BAR1_PA,
-        Some(&system),
-        true,
-    )
-    .unwrap();
-    assert_eq!(
-        plan.memory.excluded_bytes,
-        wddm_plan::VGA_DISPLAY_BYTES + 0x29_0000
-    );
+    // The layout is derived from both discovery words: an unreadable one
+    // refuses publication instead of guessing a smaller range.
+    for (vga, fault) in [
+        (u32::MAX, 0),
+        (0xbadf_1238, 0),
+        (0, u32::MAX),
+        (0, 0xbad0_0000),
+        (u32::MAX, u32::MAX),
+    ] {
+        nv_win_core::gpu::MmioAccess::write32(&mut mapped, 0x0061_9f04, vga);
+        nv_win_core::gpu::MmioAccess::write32(&mut mapped, 0x0000_2a78, fault);
+        assert!(matches!(
+            PreGspRuntime::prepare_owned_with_display(
+                &mut mapped,
+                BAR1_BYTES,
+                16 << 30,
+                None,
+                wddm_plan::GP107_RESERVED_BYTES,
+                BAR1_PA,
+                Some(&none),
+                true,
+                &mut wddm_plan::PublicationPlan::default(),
+            ),
+            Err(crate::stage_f::StageFError::Display(9))
+        ));
+    }
     nv_win_core::gpu::MmioAccess::write32(&mut mapped, 0x0000_2a78, 0);
 
-    // A readable VGA workspace base at top - 0xF0000 yields extra 0xF0000;
-    // the derived reserved region reaches 1 MiB and fails closed (Display 6).
-    let vga_huge = (((0x1_0000_0000u64 - 0xF_0000) >> 16) as u32) << 8 | 0x8;
-    nv_win_core::gpu::MmioAccess::write32(&mut mapped, 0x0061_9f04, vga_huge);
-    assert!(matches!(
-        PreGspRuntime::prepare_owned_with_display(
-            &mut mapped,
-            BAR1_BYTES,
-            16 << 30,
-            None,
-            wddm_plan::GP107_RESERVED_BYTES,
-            BAR1_PA,
-            Some(&system),
-            true,
-        ),
-        Err(crate::stage_f::StageFError::Display(6))
-    ));
+    // A readable VGA workspace base at top - 0x90000 yields extra 0x90000;
+    // with console 0x40000 the reserved region is 0xf0000 (< 1 MiB) and the
+    // combined reservation is 0x330000.
+    let vga_max = (((0x1_0000_0000u64 - 0x9_0000) >> 16) as u32) << 8 | 0x8;
+    nv_win_core::gpu::MmioAccess::write32(&mut mapped, 0x0061_9f04, vga_max);
+    let mut plan = wddm_plan::PublicationPlan::EMPTY;
+    let _owner = PreGspRuntime::prepare_owned_with_display(
+        &mut mapped,
+        BAR1_BYTES,
+        16 << 30,
+        None,
+        wddm_plan::GP107_RESERVED_BYTES,
+        BAR1_PA,
+        Some(&none),
+        true,
+        &mut plan,
+    )
+    .unwrap();
+    assert_eq!(
+        plan.memory.excluded_bytes,
+        wddm_plan::VGA_DISPLAY_BYTES + 0x33_0000
+    );
+
+    // A readable VGA workspace base at top - 0xA0000 yields extra 0xA0000;
+    // with console 0x40000 the derived reserved region reaches 1 MiB and
+    // fails closed (Display 6). 0xF0000 is also refused.
+    for offset in [0xa_0000u64, 0xf_0000] {
+        let vga_huge = (((0x1_0000_0000u64 - offset) >> 16) as u32) << 8 | 0x8;
+        nv_win_core::gpu::MmioAccess::write32(&mut mapped, 0x0061_9f04, vga_huge);
+        assert!(matches!(
+            PreGspRuntime::prepare_owned_with_display(
+                &mut mapped,
+                BAR1_BYTES,
+                16 << 30,
+                None,
+                wddm_plan::GP107_RESERVED_BYTES,
+                BAR1_PA,
+                Some(&none),
+                true,
+                &mut wddm_plan::PublicationPlan::default(),
+            ),
+            Err(crate::stage_f::StageFError::Display(6))
+        ));
+    }
     nv_win_core::gpu::MmioAccess::write32(&mut mapped, 0x0061_9f04, 0);
 
     // Malformed POST-display geometry fails closed before any plan is built.
@@ -5307,6 +6304,7 @@ fn pre_gsp_stage_f_excludes_post_display_console_range_and_fails_closed() {
             BAR1_PA,
             Some(&bad),
             true,
+            &mut wddm_plan::PublicationPlan::default(),
         ),
         Err(crate::stage_f::StageFError::Display(1))
     ));
@@ -5323,6 +6321,7 @@ fn pre_gsp_stage_f_excludes_post_display_console_range_and_fails_closed() {
             BAR1_PA,
             Some(&info),
             true,
+            &mut wddm_plan::PublicationPlan::default(),
         ),
         Err(crate::stage_f::StageFError::Display(4))
     ));
@@ -11539,6 +12538,12 @@ fn admin_caps_v1_translates_live_gsp_and_dxgk_escapes() {
     });
 }
 
+/// As StartDevice does once BAR0 is mapped.
+fn pre_gsp_bind_presence(ctx: &mut WddmAdapterContext) {
+    let presence = unsafe { crate::pci::Presence::of(&raw const ctx.surprise_removed) };
+    ctx.bar0_map.bind_presence(presence);
+}
+
 /// Published pre-GSP adapter with context 0x55 (channel 1, node 3) running on
 /// the WDDM root `0x2222_2000`. Root pages keep their contents across maps.
 fn pre_gsp_running_context(ctx: &mut WddmAdapterContext) -> *mut WddmContextWrapper {
@@ -11553,6 +12558,7 @@ fn pre_gsp_running_context(ctx: &mut WddmAdapterContext) -> *mut WddmContextWrap
         size: 0x0100_0000,
     };
     ctx.bar0_map = unsafe { MappedBar0::map(bar) }.expect("mock BAR0");
+    pre_gsp_bind_presence(ctx);
     MmioAccess::write32(&mut ctx.bar0_map, 0x0010_0c80, 0x0020_8001);
     MmioAccess::write32(&mut ctx.bar0_map, 0x0080_000c, 0x0000_0001);
     ctx.pre_gsp
@@ -11573,8 +12579,753 @@ fn pre_gsp_running_context(ctx: &mut WddmAdapterContext) -> *mut WddmContextWrap
     unsafe { raw.write(process) };
     pre_gsp_set_root(ctx, raw, 0x2222_2000);
     let slot = ctx.pre_gsp.root_for_handle(0x55).unwrap();
-    assert!(slot.bound && slot.enabled && slot.channel == 1);
+    assert!(slot.bound && slot.enabled && slot.accepting && slot.channel == 1);
     raw
+}
+
+/// A slot by handle, quarantined ones included.
+fn pre_gsp_slot(ctx: &WddmAdapterContext, handle: u32) -> crate::stage_f::RootSlot {
+    *ctx.pre_gsp
+        .roots()
+        .iter()
+        .find(|slot| slot.used && slot.handle == handle)
+        .unwrap()
+}
+
+/// A second context, on node `node`, with its own channel and root.
+fn pre_gsp_second_context(
+    ctx: &mut WddmAdapterContext,
+    handle: u32,
+    node: u32,
+    root_pa: u64,
+) -> *mut WddmContextWrapper {
+    let raw = unsafe {
+        ExAllocatePool2(
+            POOL_FLAG_NON_PAGED,
+            size_of::<WddmContextWrapper>(),
+            NVWIN_POOL_TAG,
+        )
+    }
+    .cast::<WddmContextWrapper>();
+    assert!(!raw.is_null());
+    let mut process = context(ctx);
+    process.handle = handle;
+    process.node_ordinal = node;
+    unsafe { raw.write(process) };
+    pre_gsp_set_root(ctx, raw, root_pa);
+    raw
+}
+
+/// The channel ids of the runlist image last handed to the hardware.
+fn pre_gsp_runlist_channels(ctx: &WddmAdapterContext) -> std::vec::Vec<u32> {
+    use nv_win_core::gpu::MmioAccess;
+    let entries = MmioAccess::read32(&ctx.bar0_map, 0x2274) & 0xfffff;
+    let image = 0x0070_0000 + (ctx.pre_gsp.runlist_fb() & 0xffff) as u32;
+    (0..entries / 2)
+        .map(|channel| MmioAccess::read32(&ctx.bar0_map, image + channel * 16 + 8) & 0xfff)
+        .collect()
+}
+
+/// The next submission is refused before the ring and the doorbell, and its
+/// fence is still delivered, as a fault.
+fn assert_pre_gsp_refuses_work(
+    ctx: &mut WddmAdapterContext,
+    raw: *mut WddmContextWrapper,
+    fence: u32,
+) {
+    let put = ctx.pre_gsp.root_for_handle(0x55).unwrap().put;
+    let doorbell = ctx.pre_gsp.bar1_window_word(0x200 + 0x8c);
+    let mut trace = InterruptTrace::default();
+    set_trace(ctx, &mut trace);
+    pre_gsp_submit(ctx, raw, fence, 16);
+    assert_eq!(ctx.pre_gsp.root_for_handle(0x55).unwrap().put, put);
+    assert_eq!(ctx.pre_gsp.bar1_window_word(0x200 + 0x8c), doorbell);
+    unsafe { service_pre_gsp_completions(ctx) };
+    assert_eq!(trace.packets, [[9, fence, 0, 0, 0, 0]]);
+}
+
+#[test]
+fn pre_gsp_failed_suspend_takes_no_more_work() {
+    use nv_win_core::gpu::MmioAccess;
+    // A busy channel whose disable times out, an unreadable status, and a
+    // runlist update that never completes.
+    for (register, value) in [
+        (0x0080_000c, 0x1100_0001),
+        (0x0080_000c, u32::MAX),
+        (0x0000_2284, 0x0010_0000),
+    ] {
+        with_adapter(|ctx| {
+            let raw = pre_gsp_running_context(ctx);
+            let free = ctx.pre_gsp.owner_free_ranges().to_vec();
+            let idle = MmioAccess::read32(&ctx.bar0_map, register);
+            MmioAccess::write32(&mut ctx.bar0_map, register, value);
+            assert!(ctx
+                .pre_gsp
+                .suspend_channel(&mut ctx.bar0_map, 0x55)
+                .is_err());
+            let slot = ctx.pre_gsp.root_for_handle(0x55).unwrap();
+            assert!(slot.bound && !slot.enabled && !slot.accepting);
+            assert_pre_gsp_refuses_work(ctx, raw, 11);
+            assert!(ctx.pre_gsp.stop_channel(&mut ctx.bar0_map, 0x55).is_err());
+            assert!(ctx.pre_gsp.root_for_handle(0x55).unwrap().bound);
+            assert_eq!(ctx.pre_gsp.owner_free_ranges(), &free[..]);
+
+            // The same shutdown succeeds once the hardware answers.
+            MmioAccess::write32(&mut ctx.bar0_map, register, idle);
+            ctx.pre_gsp.stop_channel(&mut ctx.bar0_map, 0x55).unwrap();
+            assert!(!ctx.pre_gsp.root_for_handle(0x55).unwrap().bound);
+            assert!(pre_gsp_runlist_channels(ctx).is_empty());
+            unsafe { ctx.bar0_map.unmap() };
+        });
+    }
+}
+
+#[test]
+fn pre_gsp_failed_shutdown_stays_out_of_later_runlists_and_is_retried_once() {
+    use nv_win_core::gpu::MmioAccess;
+    with_adapter(|ctx| {
+        let raw = pre_gsp_running_context(ctx);
+        // A busy channel, then another context's runlist update.
+        MmioAccess::write32(&mut ctx.bar0_map, 0x0080_000c, 0x1100_0001);
+        assert_eq!(unsafe { dxgk_ddi_destroy_context(raw.cast()) }, 0);
+        assert!(pre_gsp_slot(ctx, 0x55).orphaned);
+
+        MmioAccess::write32(&mut ctx.bar0_map, 0x0080_0014, 1);
+        let other = pre_gsp_second_context(ctx, 0x66, 4, 0x4444_4000);
+        assert!(ctx.pre_gsp.root_for_handle(0x66).unwrap().accepting);
+        assert_eq!(pre_gsp_runlist_channels(ctx), [2]);
+
+        // A new context with the destroyed context's handle value neither
+        // revives the stuck channel nor shares its memory.
+        MmioAccess::write32(&mut ctx.bar0_map, 0x0080_001c, 1);
+        let reused = pre_gsp_second_context(ctx, 0x55, 3, 0x5555_5000);
+        let slot = ctx.pre_gsp.root_for_handle(0x55).unwrap();
+        assert!(slot.accepting && slot.channel == 3);
+        assert_eq!(pre_gsp_runlist_channels(ctx), [2, 3]);
+        assert_eq!(unsafe { dxgk_ddi_destroy_context(reused.cast()) }, 0);
+        assert_eq!(unsafe { dxgk_ddi_destroy_context(other.cast()) }, 0);
+        // Only the memory of the live contexts came back.
+        let stuck = pre_gsp_slot(ctx, 0x55);
+        assert!(stuck.bound && stuck.orphaned && stuck.channel == 1);
+        assert!(!ctx
+            .pre_gsp
+            .owner_free_ranges()
+            .iter()
+            .any(|&(start, end)| start <= stuck.instance_fb && stuck.instance_fb < end));
+
+        // Unpublish retries the quarantined channel until it stops.
+        assert!(ctx.pre_gsp.unpublish(&mut ctx.bar0_map).is_err());
+        assert!(pre_gsp_slot(ctx, 0x55).bound);
+        MmioAccess::write32(&mut ctx.bar0_map, 0x0080_000c, 1);
+        ctx.pre_gsp.unpublish(&mut ctx.bar0_map).unwrap();
+        ctx.pre_gsp.unpublish(&mut ctx.bar0_map).unwrap();
+        assert!(ctx.pre_gsp.is_empty());
+        unsafe { ctx.bar0_map.unmap() };
+    });
+}
+
+#[test]
+fn pre_gsp_failed_root_replacement_takes_no_work_against_the_old_root() {
+    use nv_win_core::gpu::MmioAccess;
+    // Refused arguments, a failed suspend, a failed TLB invalidate and a
+    // failed runlist publication.
+    for (segment, register, value) in [
+        (1u32, 0u32, 0u32),
+        (0, 0x0080_000c, 0x1100_0001),
+        (0, 0x0010_0c80, 0),
+        (0, 0x0000_2284, 0x0010_0000),
+    ] {
+        with_adapter(|ctx| {
+            let raw = pre_gsp_running_context(ctx);
+            let good = MmioAccess::read32(&ctx.bar0_map, register);
+            if register != 0 {
+                MmioAccess::write32(&mut ctx.bar0_map, register, value);
+            }
+            let mut root: DxgkArgSetRootPageTable = unsafe { core::mem::zeroed() };
+            root.h_context = raw.cast();
+            root.segment_id = segment as _;
+            root.segment_offset = 0x3333_3000;
+            root.num_entries = 512;
+            unsafe { dxgk_ddi_set_root_page_table(from_mut(ctx).cast(), &root) };
+            let failed = ctx.pre_gsp.root_for_handle(0x55).unwrap();
+            assert!(!failed.accepting && !failed.enabled);
+            assert_eq!((failed.root_pa, failed.tables_fb), (0, 0));
+            assert!(!failed.claims_root);
+            assert_eq!(ctx.pre_gsp.root_entry_for_pa(0x2222_2000), None);
+            assert_eq!(ctx.pre_gsp.root_entry_for_pa(0x3333_3000), None);
+            assert_pre_gsp_refuses_work(ctx, raw, 11);
+
+            // A complete replacement admits work again, on the new root.
+            if register != 0 {
+                MmioAccess::write32(&mut ctx.bar0_map, register, good);
+            }
+            pre_gsp_set_root(ctx, raw, 0x3333_3000);
+            let slot = ctx.pre_gsp.root_for_handle(0x55).unwrap();
+            assert!(slot.accepting && slot.root_pa == 0x3333_3000);
+            pre_gsp_submit(ctx, raw, 12, 16);
+            assert_eq!(ctx.pre_gsp.root_for_handle(0x55).unwrap().put, slot.put + 2);
+            unsafe { ctx.bar0_map.unmap() };
+        });
+    }
+}
+
+/// The table set holding context `handle`'s PTEs.
+fn pre_gsp_tables_of(ctx: &WddmAdapterContext, handle: u32) -> crate::stage_f::RootTable {
+    let tables_fb = pre_gsp_slot(ctx, handle).tables_fb;
+    *ctx.pre_gsp
+        .root_tables()
+        .iter()
+        .find(|table| table.used && table.tables_fb == tables_fb)
+        .unwrap()
+}
+
+fn pre_gsp_private_entry(ctx: &WddmAdapterContext, handle: u32) -> u64 {
+    nv_win_core::mmu::pascal_wddm::channel_root_entry(pre_gsp_slot(ctx, handle).tables_fb).unwrap()
+}
+
+#[test]
+fn pre_gsp_failed_root_replacement_drops_the_old_root_claim() {
+    use nv_win_core::gpu::MmioAccess;
+    // Refused arguments, a busy channel, a runlist update that never completes,
+    // VRAM exhausted before a table set can be built, and a failed TLB
+    // invalidate all abort the transition: old and new roots are both retired
+    // and the slot holds no root ownership until a later complete replacement.
+    for (segment, register, value, exhaust_vram) in [
+        (1u32, 0u32, 0u32, false),
+        (0, 0x0080_000c, 0x1100_0001, false),
+        (0, 0x0000_2284, 0x0010_0000, false),
+        (0, 0, 0, true),
+        (0, 0x0010_0c80, 0, false),
+    ] {
+        with_adapter(|ctx| {
+            let raw = pre_gsp_running_context(ctx);
+            let old = pre_gsp_slot(ctx, 0x55);
+            let old_table = old.tables_fb;
+            let good = MmioAccess::read32(&ctx.bar0_map, register);
+            let mut hoard = std::vec::Vec::new();
+            if exhaust_vram {
+                let mut bytes = 16u64 << 30;
+                while bytes >= 0x1000 {
+                    match ctx.pre_gsp.allocate_vram(bytes, 0x1000) {
+                        Ok(lease) => hoard.push(lease),
+                        Err(_) => bytes /= 2,
+                    }
+                }
+            }
+            let mut root: DxgkArgSetRootPageTable = unsafe { core::mem::zeroed() };
+            root.h_context = raw.cast();
+            root.segment_id = segment as _;
+            root.segment_offset = 0x3333_3000;
+            root.num_entries = 512;
+            // A repeat drops nothing twice.
+            for _ in 0..3 {
+                if register != 0 {
+                    MmioAccess::write32(&mut ctx.bar0_map, register, value);
+                }
+                unsafe { dxgk_ddi_set_root_page_table(from_mut(ctx).cast(), &root) };
+
+                let slot = pre_gsp_slot(ctx, 0x55);
+                assert!(!slot.accepting && !slot.enabled);
+                assert_eq!((slot.root_pa, slot.tables_fb), (0, 0));
+                assert!(!slot.claims_root);
+                assert_eq!(ctx.pre_gsp.root_entry_for_pa(0x2222_2000), None);
+                assert_eq!(ctx.pre_gsp.root_entry_for_pa(0x3333_3000), None);
+                assert!(ctx
+                    .pre_gsp
+                    .root_tables()
+                    .iter()
+                    .any(|table| { table.used && table.retired && table.tables_fb == old_table }));
+                assert_pre_gsp_refuses_work(ctx, raw, 11);
+            }
+
+            // A later complete replacement recovers.
+            if register != 0 {
+                MmioAccess::write32(&mut ctx.bar0_map, register, good);
+            }
+            for lease in &mut hoard {
+                ctx.pre_gsp.release_vram(lease).unwrap();
+            }
+            pre_gsp_set_root(ctx, raw, 0x3333_3000);
+            let slot = pre_gsp_slot(ctx, 0x55);
+            assert!(slot.accepting && slot.claims_root && slot.root_pa == 0x3333_3000);
+            assert_eq!(
+                ctx.pre_gsp.root_entry_for_pa(0x3333_3000),
+                Some(pre_gsp_private_entry(ctx, 0x55))
+            );
+            let table = pre_gsp_tables_of(ctx, 0x55);
+            assert_eq!((table.users, table.live_users), (1, 1));
+            unsafe { ctx.bar0_map.unmap() };
+        });
+    }
+}
+
+#[test]
+fn pre_gsp_failed_runlist_publication_retires_both_roots() {
+    use nv_win_core::gpu::MmioAccess;
+    with_adapter(|ctx| {
+        let raw = pre_gsp_running_context(ctx);
+        let good = MmioAccess::read32(&ctx.bar0_map, 0x0000_2284);
+        // An unbound slot skips the suspend, so the last publication is the
+        // first one that meets the stuck runlist.
+        ctx.pre_gsp.stop_channel(&mut ctx.bar0_map, 0x55).unwrap();
+        MmioAccess::write32(&mut ctx.bar0_map, 0x0000_2284, 0x0010_0000);
+        pre_gsp_set_root(ctx, raw, 0x3333_3000);
+        let slot = pre_gsp_slot(ctx, 0x55);
+        assert!(!slot.accepting && !slot.enabled);
+        assert_eq!((slot.root_pa, slot.tables_fb), (0, 0));
+        assert!(!slot.claims_root);
+        assert_eq!(ctx.pre_gsp.root_entry_for_pa(0x2222_2000), None);
+        assert_eq!(ctx.pre_gsp.root_entry_for_pa(0x3333_3000), None);
+        assert!(ctx.pre_gsp.root_tables().iter().any(|table| {
+            table.used && table.retired && table.root_pa == 0x3333_3000 && table.live_users == 0
+        }));
+        assert_pre_gsp_refuses_work(ctx, raw, 11);
+
+        // Once the runlist answers, a later replacement recovers the slot.
+        MmioAccess::write32(&mut ctx.bar0_map, 0x0000_2284, good);
+        pre_gsp_set_root(ctx, raw, 0x4444_4000);
+        let recovered = pre_gsp_slot(ctx, 0x55);
+        assert!(recovered.accepting && recovered.root_pa == 0x4444_4000);
+        assert_eq!(
+            ctx.pre_gsp.root_entry_for_pa(0x4444_4000),
+            Some(pre_gsp_private_entry(ctx, 0x55))
+        );
+        unsafe { ctx.bar0_map.unmap() };
+    });
+}
+
+#[test]
+fn pre_gsp_old_root_address_reused_by_another_context_gets_its_own_tables() {
+    with_adapter(|ctx| {
+        let raw = pre_gsp_running_context(ctx);
+        let mut root: DxgkArgSetRootPageTable = unsafe { core::mem::zeroed() };
+        root.h_context = raw.cast();
+        root.segment_id = 1;
+        root.segment_offset = 0x3333_3000;
+        root.num_entries = 512;
+        unsafe { dxgk_ddi_set_root_page_table(from_mut(ctx).cast(), &root) };
+
+        // VidMm frees the replaced page and gives it to another process, whose
+        // channel 2 reads as idle.
+        nv_win_core::gpu::MmioAccess::write32(&mut ctx.bar0_map, 0x0080_0014, 1);
+        let other = pre_gsp_second_context(ctx, 0x66, 4, 0x2222_2000);
+        let (mine, theirs) = (pre_gsp_slot(ctx, 0x55), pre_gsp_slot(ctx, 0x66));
+        assert!(theirs.accepting);
+        assert_ne!(theirs.tables_fb, mine.tables_fb);
+        let entry = pre_gsp_private_entry(ctx, 0x66);
+        assert_eq!(ctx.pre_gsp.root_entry_for_pa(0x2222_2000), Some(entry));
+        assert_eq!(crate::host::io_page_word(0x2222_2000, 3), entry);
+
+        // Destroying the failed context leaves the new owner's claim alone.
+        assert_eq!(unsafe { dxgk_ddi_destroy_context(raw.cast()) }, 0);
+        assert_eq!(ctx.pre_gsp.root_entry_for_pa(0x2222_2000), Some(entry));
+        assert_eq!(unsafe { dxgk_ddi_destroy_context(other.cast()) }, 0);
+        assert_eq!(ctx.pre_gsp.root_entry_for_pa(0x2222_2000), None);
+        assert!(ctx
+            .pre_gsp
+            .root_tables()
+            .iter()
+            .filter(|table| table.used)
+            .all(|table| table.retired && table.users == 0 && table.live_users == 0));
+        unsafe { ctx.bar0_map.unmap() };
+    });
+}
+
+#[test]
+fn pre_gsp_shared_root_stays_claimed_by_the_context_that_kept_it() {
+    for failed_destroyed_first in [false, true] {
+        with_adapter(|ctx| {
+            let raw = pre_gsp_running_context(ctx);
+            // Channel 2 reads as idle.
+            nv_win_core::gpu::MmioAccess::write32(&mut ctx.bar0_map, 0x0080_0014, 1);
+            let sibling = pre_gsp_second_context(ctx, 0x66, 4, 0x2222_2000);
+            let table = pre_gsp_tables_of(ctx, 0x55);
+            assert_eq!(pre_gsp_slot(ctx, 0x66).tables_fb, table.tables_fb);
+            assert_eq!((table.users, table.live_users), (2, 2));
+
+            let mut root: DxgkArgSetRootPageTable = unsafe { core::mem::zeroed() };
+            root.h_context = raw.cast();
+            root.segment_id = 1;
+            root.segment_offset = 0x3333_3000;
+            root.num_entries = 512;
+            for _ in 0..2 {
+                unsafe { dxgk_ddi_set_root_page_table(from_mut(ctx).cast(), &root) };
+                let shared = pre_gsp_tables_of(ctx, 0x66);
+                // The refused call aborts: the failed slot drops its claim and
+                // reference, while the sibling keeps the shared table live.
+                assert_eq!((shared.users, shared.live_users), (1, 1));
+                assert_eq!(ctx.pre_gsp.root_entry_for_pa(0x2222_2000), Some(shared.pde));
+                let failed = pre_gsp_slot(ctx, 0x55);
+                assert!(!failed.accepting && !failed.claims_root);
+                assert_eq!((failed.root_pa, failed.tables_fb), (0, 0));
+            }
+            assert!(pre_gsp_slot(ctx, 0x66).accepting);
+
+            let (first, second) = if failed_destroyed_first {
+                (raw, sibling)
+            } else {
+                (sibling, raw)
+            };
+            assert_eq!(unsafe { dxgk_ddi_destroy_context(first.cast()) }, 0);
+            // Only the sibling ever vouched for the address after the failure.
+            let expected = failed_destroyed_first.then_some(table.pde);
+            assert_eq!(ctx.pre_gsp.root_entry_for_pa(0x2222_2000), expected);
+            assert_eq!(unsafe { dxgk_ddi_destroy_context(second.cast()) }, 0);
+            assert_eq!(ctx.pre_gsp.root_entry_for_pa(0x2222_2000), None);
+            let table = ctx
+                .pre_gsp
+                .root_tables()
+                .iter()
+                .find(|entry| entry.tables_fb == table.tables_fb)
+                .unwrap();
+            assert!(table.retired && table.users == 0 && table.live_users == 0);
+            unsafe { ctx.bar0_map.unmap() };
+        });
+    }
+}
+
+#[test]
+fn pre_gsp_set_root_same_root_reuses_table_and_failed_replacement_gets_fresh_one() {
+    with_adapter(|ctx| {
+        let raw = pre_gsp_running_context(ctx);
+        let tables_fb = pre_gsp_slot(ctx, 0x55).tables_fb;
+        let used = |ctx: &WddmAdapterContext| {
+            ctx.pre_gsp
+                .root_tables()
+                .iter()
+                .filter(|table| table.used)
+                .count()
+        };
+        let count = used(ctx);
+        // The same root again reuses the slot's own table set.
+        pre_gsp_set_root(ctx, raw, 0x2222_2000);
+        let slot = pre_gsp_slot(ctx, 0x55);
+        assert!(slot.accepting && slot.claims_root);
+        assert_eq!(slot.tables_fb, tables_fb);
+        assert_eq!(used(ctx), count);
+        let table = pre_gsp_tables_of(ctx, 0x55);
+        assert_eq!((table.users, table.live_users), (1, 1));
+
+        // A refused replacement aborts and retires the table set.
+        let mut root: DxgkArgSetRootPageTable = unsafe { core::mem::zeroed() };
+        root.h_context = raw.cast();
+        root.segment_id = 1;
+        root.segment_offset = 0x2222_2000;
+        root.num_entries = 512;
+        unsafe { dxgk_ddi_set_root_page_table(from_mut(ctx).cast(), &root) };
+        let failed = pre_gsp_slot(ctx, 0x55);
+        assert!(!failed.accepting && !failed.claims_root);
+        assert_eq!((failed.root_pa, failed.tables_fb), (0, 0));
+        assert_eq!(ctx.pre_gsp.root_entry_for_pa(0x2222_2000), None);
+        assert!(ctx
+            .pre_gsp
+            .root_tables()
+            .iter()
+            .any(|entry| { entry.used && entry.retired && entry.tables_fb == tables_fb }));
+
+        // Recovery takes a fresh table set for the same physical root.
+        pre_gsp_set_root(ctx, raw, 0x2222_2000);
+        let recovered = pre_gsp_slot(ctx, 0x55);
+        assert!(recovered.accepting && recovered.claims_root);
+        assert_ne!(recovered.tables_fb, tables_fb);
+        assert_eq!(used(ctx), count + 1);
+        assert_eq!(
+            ctx.pre_gsp.root_entry_for_pa(0x2222_2000),
+            Some(pre_gsp_private_entry(ctx, 0x55))
+        );
+        let table = pre_gsp_tables_of(ctx, 0x55);
+        assert_eq!((table.users, table.live_users), (1, 1));
+        unsafe { ctx.bar0_map.unmap() };
+    });
+}
+
+#[test]
+fn pre_gsp_failed_replacement_leaves_later_updates_of_the_old_root_alone() {
+    use nv_win_core::gpu::MmioAccess;
+    with_adapter(|ctx| {
+        publish_pre_gsp_for_test(ctx, None, 16 << 30);
+        ctx.access.bind();
+        let bar = nv_win_abi::wddm::PciResourceBar {
+            bar_index: 0,
+            flags: 0,
+            physical_address: 0x3000_0000,
+            size: 0x0100_0000,
+        };
+        ctx.bar0_map = unsafe { MappedBar0::map(bar) }.expect("mock BAR0");
+        MmioAccess::write32(&mut ctx.bar0_map, 0x0010_0c80, 0x0020_8001);
+        MmioAccess::write32(&mut ctx.bar0_map, 0x0080_0004, 0x0000_0001);
+        let mut root: DxgkArgSetRootPageTable = unsafe { core::mem::zeroed() };
+        // The MmGetPhysicalAddress mock reports 0x1000 for CPU pointers.
+        root.segment_offset = 0x1000;
+        root.num_entries = 512;
+        unsafe { dxgk_ddi_set_root_page_table(from_mut(ctx).cast(), &root) };
+        assert!(ctx.pre_gsp.root_entry_for_pa(0x1000).is_some());
+        root.segment_offset = 0x3000;
+        root.segment_id = 1;
+        unsafe { dxgk_ddi_set_root_page_table(from_mut(ctx).cast(), &root) };
+        assert_eq!(ctx.pre_gsp.root_entry_for_pa(0x1000), None);
+
+        // The old page may now be any root: VidMm's entry is written as given.
+        let entries = [DxgkPte {
+            flags: 0,
+            page_address: 0,
+        }];
+        let mut out = [0xaaaa_aaaa_aaaa_aaaau64; 8];
+        let mut arg: DxgkArgBuildPagingBuffer = unsafe { core::mem::zeroed() };
+        arg.operation = 11;
+        let mut system = context(ctx);
+        system.node_ordinal = nv_win_core::wddm_state::PAGING_NODE;
+        arg.h_system_context = from_mut(&mut system).cast();
+        let u = unsafe {
+            &mut *arg
+                .payload
+                .as_mut_ptr()
+                .cast::<DxgkBuildPagingUpdatePageTable>()
+        };
+        u.page_table_level = 3;
+        u.page_table_address_lo = out.as_mut_ptr() as u64;
+        u.p_page_table_entries = entries.as_ptr();
+        u.start_index = nv_win_core::mmu::pascal_wddm::CHANNEL_PD2_INDEX;
+        u.num_page_table_entries = 1;
+        assert_eq!(
+            unsafe {
+                dxgk_ddi_build_paging_buffer(from_mut(ctx).cast(), from_mut(&mut arg).cast())
+            },
+            0
+        );
+        assert_eq!(out[3], 0);
+        unsafe { ctx.bar0_map.unmap() };
+    });
+}
+
+#[test]
+fn pre_gsp_root_injection_points_retire_ownership_and_recover() {
+    use crate::stage_f::{
+        ROOT_FAIL_CHANNEL_REBIND, ROOT_FAIL_PDB_INVALIDATE, ROOT_FAIL_PDE_WRITE,
+        ROOT_FAIL_POSTED_FLUSH, ROOT_FAIL_ROOT_MAP, ROOT_FAIL_ROOT_SHIM, ROOT_FAIL_VRAM_ALLOC,
+    };
+    for step in [
+        ROOT_FAIL_ROOT_MAP,
+        ROOT_FAIL_VRAM_ALLOC,
+        ROOT_FAIL_PDE_WRITE,
+        ROOT_FAIL_ROOT_SHIM,
+        ROOT_FAIL_POSTED_FLUSH,
+        ROOT_FAIL_PDB_INVALIDATE,
+        ROOT_FAIL_CHANNEL_REBIND,
+    ] {
+        with_adapter(|ctx| {
+            let raw = pre_gsp_running_context(ctx);
+            let old_table = pre_gsp_slot(ctx, 0x55).tables_fb;
+            crate::stage_f::root_failure::fail_next(step);
+            pre_gsp_set_root(ctx, raw, 0x3333_3000);
+            let failed = pre_gsp_slot(ctx, 0x55);
+            assert!(!failed.accepting && !failed.enabled, "step {step}");
+            assert_eq!((failed.root_pa, failed.tables_fb), (0, 0), "step {step}");
+            assert!(!failed.claims_root, "step {step}");
+            assert_eq!(
+                ctx.pre_gsp.root_entry_for_pa(0x2222_2000),
+                None,
+                "step {step}"
+            );
+            assert_eq!(
+                ctx.pre_gsp.root_entry_for_pa(0x3333_3000),
+                None,
+                "step {step}"
+            );
+            assert!(
+                ctx.pre_gsp.root_tables().iter().any(|table| {
+                    table.used
+                        && table.retired
+                        && table.tables_fb == old_table
+                        && table.live_users == 0
+                }),
+                "step {step}: old table retired"
+            );
+            assert_pre_gsp_refuses_work(ctx, raw, 11);
+
+            // A subsequent successful SetRootPageTable recovers the same slot.
+            pre_gsp_set_root(ctx, raw, 0x3333_3000);
+            let recovered = pre_gsp_slot(ctx, 0x55);
+            assert!(
+                recovered.bound
+                    && recovered.enabled
+                    && recovered.accepting
+                    && recovered.claims_root,
+                "step {step}"
+            );
+            assert_eq!(recovered.root_pa, 0x3333_3000, "step {step}");
+            assert_eq!(
+                ctx.pre_gsp.root_entry_for_pa(0x3333_3000),
+                Some(pre_gsp_private_entry(ctx, 0x55)),
+                "step {step}"
+            );
+            pre_gsp_submit(ctx, raw, 12, 16);
+            assert_eq!(
+                pre_gsp_slot(ctx, 0x55).put,
+                recovered.put + 2,
+                "step {step}: submissions resume on the recovered root"
+            );
+            unsafe { ctx.bar0_map.unmap() };
+        });
+    }
+}
+
+#[test]
+fn pre_gsp_root_gr_prepare_failure_retires_ownership_and_recovers() {
+    use nv_win_core::gpu::pre_gsp::{gr_boot, gr_plan::GrPlan};
+    with_adapter(|ctx| {
+        let raw = pre_gsp_running_context(ctx);
+        let old_table = pre_gsp_slot(ctx, 0x55).tables_fb;
+        let plan = GrPlan {
+            total_bytes: 0x26c000,
+            golden_ctx_bytes: 0x20_0000,
+            ..GrPlan::EMPTY
+        };
+        let bytes = plan.mapped_bytes() + plan.page_table_bytes().unwrap();
+        let vram = ctx.pre_gsp.allocate_vram(bytes, 0x1000).unwrap();
+        let sizes = gr_boot::GrContextSizes {
+            main: 0x2000,
+            zcull: 0x1000,
+            pm: 0x1000,
+            preempt: 0x1000,
+        };
+        let topology = nv_win_core::gpu::gp106_gr_init::Topology::EMPTY;
+        ctx.pre_gsp
+            .retain_gr(plan, vram, gr_boot::MmuState::EMPTY, sizes, topology, 7)
+            .unwrap();
+
+        crate::stage_f::root_failure::fail_next(crate::stage_f::ROOT_FAIL_GR_PREPARE);
+        pre_gsp_set_root(ctx, raw, 0x3333_3000);
+        let failed = pre_gsp_slot(ctx, 0x55);
+        assert!(!failed.accepting && !failed.enabled);
+        assert_eq!((failed.root_pa, failed.tables_fb), (0, 0));
+        assert!(!failed.claims_root);
+        assert_eq!(ctx.pre_gsp.root_entry_for_pa(0x2222_2000), None);
+        assert_eq!(ctx.pre_gsp.root_entry_for_pa(0x3333_3000), None);
+        assert!(ctx.pre_gsp.root_tables().iter().any(|table| {
+            table.used && table.retired && table.tables_fb == old_table && table.live_users == 0
+        }));
+
+        // Recovery prepares the GR mapping on a fresh table set.
+        pre_gsp_set_root(ctx, raw, 0x4444_4000);
+        let recovered = pre_gsp_slot(ctx, 0x55);
+        assert!(
+            recovered.accepting
+                && recovered.claims_root
+                && recovered.gr_ctx_ready
+                && recovered.root_pa == 0x4444_4000
+        );
+        assert_eq!(
+            ctx.pre_gsp.root_entry_for_pa(0x4444_4000),
+            Some(pre_gsp_private_entry(ctx, 0x55))
+        );
+        unsafe { ctx.bar0_map.unmap() };
+    });
+}
+
+#[test]
+fn pre_gsp_failed_root_replacement_preserves_shared_roots_and_fresh_reuse() {
+    with_adapter(|ctx| {
+        let raw = pre_gsp_running_context(ctx);
+        nv_win_core::gpu::MmioAccess::write32(&mut ctx.bar0_map, 0x0080_0014, 1);
+        let _other = pre_gsp_second_context(ctx, 0x66, 4, 0x2222_2000);
+        let shared = pre_gsp_tables_of(ctx, 0x66);
+        assert_eq!((shared.users, shared.live_users), (2, 2));
+        let shared_pde = ctx.pre_gsp.root_entry_for_pa(0x2222_2000).unwrap();
+
+        crate::stage_f::root_failure::fail_next(crate::stage_f::ROOT_FAIL_ROOT_SHIM);
+        pre_gsp_set_root(ctx, raw, 0x3333_3000);
+        let failed = pre_gsp_slot(ctx, 0x55);
+        assert!(!failed.accepting && !failed.enabled && !failed.claims_root);
+        assert_eq!((failed.root_pa, failed.tables_fb), (0, 0));
+        // The shared table stays owned by the other live context.
+        let still_shared = ctx
+            .pre_gsp
+            .root_tables()
+            .iter()
+            .find(|table| table.tables_fb == shared.tables_fb)
+            .copied()
+            .unwrap();
+        assert!(still_shared.used && !still_shared.retired);
+        assert_eq!((still_shared.users, still_shared.live_users), (1, 1));
+        assert_eq!(ctx.pre_gsp.root_entry_for_pa(0x2222_2000), Some(shared_pde));
+        assert_eq!(ctx.pre_gsp.root_entry_for_pa(0x3333_3000), None);
+        let other_slot = pre_gsp_slot(ctx, 0x66);
+        assert!(other_slot.accepting && other_slot.claims_root);
+
+        // Recovery can rejoin the shared root and restores its live count.
+        pre_gsp_set_root(ctx, raw, 0x2222_2000);
+        let recovered = pre_gsp_slot(ctx, 0x55);
+        assert!(recovered.accepting && recovered.claims_root);
+        assert_ne!(ctx.pre_gsp.root_entry_for_pa(0x2222_2000), None);
+        let rejoined = ctx
+            .pre_gsp
+            .root_tables()
+            .iter()
+            .find(|table| table.tables_fb == shared.tables_fb)
+            .copied()
+            .unwrap();
+        assert_eq!((rejoined.users, rejoined.live_users), (2, 2));
+        unsafe { ctx.bar0_map.unmap() };
+    });
+
+    // A reused physical root address after a failed replacement gets a fresh
+    // table set; the retired old set is never matched again.
+    with_adapter(|ctx| {
+        let raw = pre_gsp_running_context(ctx);
+        let old_table = pre_gsp_slot(ctx, 0x55).tables_fb;
+        crate::stage_f::root_failure::fail_next(crate::stage_f::ROOT_FAIL_POSTED_FLUSH);
+        pre_gsp_set_root(ctx, raw, 0x3333_3000);
+        assert_eq!(ctx.pre_gsp.root_entry_for_pa(0x2222_2000), None);
+        assert!(ctx
+            .pre_gsp
+            .root_tables()
+            .iter()
+            .any(|table| { table.used && table.retired && table.tables_fb == old_table }));
+
+        nv_win_core::gpu::MmioAccess::write32(&mut ctx.bar0_map, 0x0080_0014, 1);
+        let _reused = pre_gsp_second_context(ctx, 0x77, 4, 0x2222_2000);
+        let slot = pre_gsp_slot(ctx, 0x77);
+        assert!(slot.accepting && slot.claims_root);
+        assert_ne!(slot.tables_fb, old_table);
+        assert_eq!(
+            ctx.pre_gsp.root_entry_for_pa(0x2222_2000),
+            Some(crate::host::io_page_word(0x2222_2000, 3))
+        );
+        assert!(ctx
+            .pre_gsp
+            .root_tables()
+            .iter()
+            .any(|table| { table.used && table.retired && table.tables_fb == old_table }));
+        // The failed context recovers by joining the fresh shared table.
+        pre_gsp_set_root(ctx, raw, 0x2222_2000);
+        let recovered = pre_gsp_slot(ctx, 0x55);
+        assert!(recovered.accepting && recovered.tables_fb == slot.tables_fb);
+        let _ = _reused;
+        unsafe { ctx.bar0_map.unmap() };
+    });
+}
+
+#[test]
+fn pre_gsp_failed_first_bind_keeps_the_instance_memory_until_unbound() {
+    use nv_win_core::gpu::MmioAccess;
+    with_adapter(|ctx| {
+        pre_gsp_running_context(ctx);
+        // Channel 2 is bound but its status is unreadable: neither the enable
+        // nor the unbind can be verified.
+        MmioAccess::write32(&mut ctx.bar0_map, 0x0080_0014, u32::MAX);
+        let raw = pre_gsp_second_context(ctx, 0x66, 4, 0x4444_4000);
+        let slot = ctx.pre_gsp.root_for_handle(0x66).unwrap();
+        assert!(slot.bound && !slot.enabled && !slot.accepting);
+        let free = ctx.pre_gsp.owner_free_ranges().to_vec();
+        assert_eq!(unsafe { dxgk_ddi_destroy_context(raw.cast()) }, 0);
+        assert_eq!(ctx.pre_gsp.owner_free_ranges(), &free[..]);
+        assert!(pre_gsp_slot(ctx, 0x66).orphaned);
+        MmioAccess::write32(&mut ctx.bar0_map, 0x0080_0014, 0);
+        ctx.pre_gsp.unpublish(&mut ctx.bar0_map).unwrap();
+        assert_eq!(MmioAccess::read32(&ctx.bar0_map, 0x0080_0010), 0);
+        unsafe { ctx.bar0_map.unmap() };
+    });
 }
 
 fn pre_gsp_set_root(ctx: &mut WddmAdapterContext, raw: *mut WddmContextWrapper, root_pa: u64) {
@@ -11591,12 +13342,22 @@ fn pre_gsp_submit(
     fence: u32,
     bytes: u32,
 ) {
+    pre_gsp_submit_on(ctx, raw, 3, fence, bytes);
+}
+
+fn pre_gsp_submit_on(
+    ctx: &mut WddmAdapterContext,
+    raw: *mut WddmContextWrapper,
+    node: u32,
+    fence: u32,
+    bytes: u32,
+) {
     let mut args: DxgkArgSubmitCommand = unsafe { core::mem::zeroed() };
     args.h_context = raw.cast();
     args.dma_buffer_virtual_address = 0x20000;
     args.dma_buffer_submission_end_offset = bytes;
     args.submission_fence_id = fence;
-    args.node_ordinal = 3;
+    args.node_ordinal = node;
     assert_eq!(
         unsafe { dxgk_ddi_submit_command(from_mut(ctx).cast(), &args) },
         0
@@ -11613,11 +13374,136 @@ fn pre_gsp_preempt(ctx: &mut WddmAdapterContext, fence: u32) {
     );
 }
 
-/// The GPU consumed context 0x55's ring up to `gp_get`.
-fn pre_gsp_consume(ctx: &mut WddmAdapterContext, gp_get: u32) {
-    let userd = ctx.pre_gsp.root_for_handle(0x55).unwrap().userd_fb;
+/// The GPU fetched context `handle`'s ring up to `gp_get`.
+fn pre_gsp_fetch(ctx: &mut WddmAdapterContext, handle: u32, gp_get: u32) {
+    let userd = ctx.pre_gsp.root_for_handle(handle).unwrap().userd_fb;
     let reg = 0x0070_0000 + ((userd + 0x88) & 0xffff) as u32;
     nv_win_core::gpu::MmioAccess::write32(&mut ctx.bar0_map, reg, gp_get);
+}
+
+/// The GPU wrote `value` to context `handle`'s completion semaphore.
+fn pre_gsp_release(ctx: &mut WddmAdapterContext, handle: u32, value: u32) {
+    use nv_win_core::fifo::pascal_channel::COMPLETION_SEMAPHORE_OFFSET;
+    let page = ctx.pre_gsp.root_for_handle(handle).unwrap().completion_fb;
+    let reg = 0x0070_0000 + ((page + COMPLETION_SEMAPHORE_OFFSET) & 0xffff) as u32;
+    nv_win_core::gpu::MmioAccess::write32(&mut ctx.bar0_map, reg, value);
+}
+
+/// The GPU executed the first `count` DMA buffers of context 0x55. Each one is
+/// its GPFIFO entry and the release behind it; payloads count from 1.
+fn pre_gsp_consume(ctx: &mut WddmAdapterContext, count: u32) {
+    pre_gsp_fetch(ctx, 0x55, count.wrapping_mul(2) % 512);
+    pre_gsp_release(ctx, 0x55, count);
+}
+
+/// A `DxgkDdiSubmitCommandVirtual` call for `context`, with empty private data.
+fn pre_gsp_virtual_args(
+    context: *mut WddmContextWrapper,
+    private: &mut [u32; 4],
+    fence: u32,
+    bytes: u32,
+) -> DxgkArgSubmitCommandVirtual {
+    let mut a: DxgkArgSubmitCommandVirtual = unsafe { core::mem::zeroed() };
+    a.h_context = context.cast();
+    a.node_ordinal = 3;
+    a.dma_buffer_virtual_address = 0x20000;
+    a.dma_buffer_size = bytes;
+    a.dma_buffer_private_data = private.as_mut_ptr().cast();
+    a.dma_buffer_private_data_size = 16;
+    a.submission_fence_id = fence;
+    a
+}
+
+fn pre_gsp_submit_virtual(ctx: &mut WddmAdapterContext, a: &DxgkArgSubmitCommandVirtual) {
+    assert_eq!(
+        unsafe { dxgk_ddi_submit_command_virtual(from_mut(ctx).cast(), a) },
+        0
+    );
+}
+
+/// The GP_PUT of context 0x55's ring, as written through BAR1.
+fn pre_gsp_ring_put(ctx: &WddmAdapterContext) -> u32 {
+    let channel = ctx.pre_gsp.root_for_handle(0x55).unwrap().channel;
+    let offset = nv_win_core::fifo::pascal_channel::userd_put_offset(channel).unwrap();
+    ctx.pre_gsp.bar1_window_word(offset).unwrap()
+}
+
+#[test]
+fn pre_gsp_virtual_submission_runs_the_dma_buffer_and_completes_on_its_release() {
+    use nv_win_core::gpu::MmioAccess;
+    with_adapter(|ctx| {
+        let raw = pre_gsp_running_context(ctx);
+        let mut trace = InterruptTrace::default();
+        set_trace(ctx, &mut trace);
+        // StartDevice allocates the GSP executor on every path, pre-GSP too.
+        ctx.hw_exec = unsafe { HwExecManager::alloc_uninit() };
+        let mut private = [0; 4];
+        let a = pre_gsp_virtual_args(raw, &mut private, 11, 16);
+        pre_gsp_submit_virtual(ctx, &a);
+        // The DMA buffer's GPU VA is the ring entry, and its release follows.
+        let slot = ctx.pre_gsp.root_for_handle(0x55).unwrap();
+        let entry = 0x0070_0000 + (slot.gpfifo_fb & 0xffff) as u32;
+        assert_eq!(MmioAccess::read32(&ctx.bar0_map, entry), 0x20000);
+        assert_eq!(MmioAccess::read32(&ctx.bar0_map, entry + 4), (16 / 4) << 10);
+        assert_eq!(pre_gsp_ring_put(ctx), 2);
+        assert_eq!(ctx.d3d_q_tail.load(Ordering::Acquire), 0);
+        pre_gsp_fetch(ctx, 0x55, 2);
+        assert!(unsafe { service_pre_gsp_completions(ctx) });
+        assert!(trace.packets.is_empty());
+        pre_gsp_release(ctx, 0x55, 1);
+        assert!(!unsafe { service_pre_gsp_completions(ctx) });
+        assert_eq!(trace.packets, [[1, 11, 3, 0, 0, 0]]);
+        assert_eq!(ctx.lanes[3 * 8].submitted.load(Ordering::Acquire), 11);
+        unsafe { ExFreePoolWithTag(ctx.hw_exec.cast(), NVWIN_POOL_TAG) };
+        ctx.hw_exec = null_mut();
+    });
+}
+
+#[test]
+fn pre_gsp_virtual_submissions_complete_in_order_and_fault_what_cannot_run() {
+    with_adapter(|ctx| {
+        let raw = pre_gsp_running_context(ctx);
+        let mut trace = InterruptTrace::default();
+        set_trace(ctx, &mut trace);
+        let mut private = [0; 4];
+        let work = pre_gsp_virtual_args(raw, &mut private, 11, 16);
+        pre_gsp_submit_virtual(ctx, &work);
+        // An empty paging buffer, and the switch to the null context that
+        // Windows submits before it moves memory, wait behind the work.
+        let mut paging = pre_gsp_virtual_args(raw, &mut private, 12, 0);
+        paging.flags = 1;
+        pre_gsp_submit_virtual(ctx, &paging);
+        let mut switch = pre_gsp_virtual_args(null_mut(), &mut private, 13, 0);
+        switch.flags = 0x40;
+        pre_gsp_submit_virtual(ctx, &switch);
+        assert!(unsafe { service_pre_gsp_completions(ctx) });
+        assert!(trace.packets.is_empty());
+        pre_gsp_release(ctx, 0x55, 1);
+        assert!(!unsafe { service_pre_gsp_completions(ctx) });
+        assert_eq!(
+            trace.packets,
+            [11, 12, 13].map(|fence| [1, fence, 3, 0, 0, 0])
+        );
+
+        // Copy commands in a paging buffer, a stock driver's GPFIFO list in
+        // private data: neither reaches the ring, both fault.
+        let put = pre_gsp_ring_put(ctx);
+        let mut paging = pre_gsp_virtual_args(raw, &mut private, 14, 0x40);
+        paging.flags = 1;
+        pre_gsp_submit_virtual(ctx, &paging);
+        private[0] = nv_win_abi::wddm::NVL_ESC_SIGNATURE;
+        let mut list = pre_gsp_virtual_args(raw, &mut private, 15, 16);
+        list.dma_buffer_umd_private_data_size = 16;
+        pre_gsp_submit_virtual(ctx, &list);
+        // Null rendering completes without running the DMA buffer.
+        let mut null = pre_gsp_virtual_args(raw, &mut private, 16, 16);
+        null.flags = 1 << 3;
+        pre_gsp_submit_virtual(ctx, &null);
+        assert_eq!(pre_gsp_ring_put(ctx), put);
+        assert!(!unsafe { service_pre_gsp_completions(ctx) });
+        let tail: std::vec::Vec<_> = trace.packets[3..].iter().map(|p| (p[0], p[1])).collect();
+        assert_eq!(tail, [(9, 14), (9, 15), (1, 16)]);
+    });
 }
 
 #[test]
@@ -11720,9 +13606,9 @@ fn pre_gsp_set_root_on_a_live_channel_keeps_its_pending_fence() {
             pre_gsp_consume(ctx, 2);
             assert!(!unsafe { service_pre_gsp_completions(ctx) });
             assert_eq!(trace.packets.last(), Some(&[1, 12, 3, 0, 0, 0]));
-            // The ring continues at entry 2.
+            // The ring continues at entry 4.
             pre_gsp_submit(ctx, raw, 13, 16);
-            assert_eq!(ctx.pre_gsp.root_for_handle(0x55).unwrap().put, 3);
+            assert_eq!(ctx.pre_gsp.root_for_handle(0x55).unwrap().put, 6);
             unsafe { ctx.bar0_map.unmap() };
         });
     }
@@ -11824,7 +13710,8 @@ fn pre_gsp_destroy_keeps_the_memory_of_a_channel_it_cannot_stop() {
         // The runlist update never leaves the pending state.
         MmioAccess::write32(&mut ctx.bar0_map, 0x2284, 0x0010_0000);
         assert_eq!(unsafe { dxgk_ddi_destroy_context(raw.cast()) }, 0);
-        assert!(ctx.pre_gsp.root_for_handle(0x55).unwrap().bound);
+        let slot = pre_gsp_slot(ctx, 0x55);
+        assert!(slot.bound && slot.orphaned && !slot.enabled && !slot.accepting);
         assert_eq!(ctx.pre_gsp.owner_free_ranges(), &free[..]);
         assert_ne!(MmioAccess::read32(&ctx.bar0_map, 0x0080_0008), 0);
         unsafe { ctx.bar0_map.unmap() };
@@ -12005,10 +13892,12 @@ fn pre_gsp_timeout_reset_requires_quiescence_not_an_empty_notification_queue() {
     use nv_win_core::gpu::MmioAccess;
     with_adapter(|ctx| {
         let raw = pre_gsp_running_context(ctx);
+        let mut trace = InterruptTrace::default();
+        set_trace(ctx, &mut trace);
         // Queue empty, but the channel still has an un-fetched GPFIFO entry
         // and an advancing producer index: has_pending() alone is not proof.
         pre_gsp_submit(ctx, raw, 11, 16);
-        ctx.pre_gsp.discard_pending_notifications();
+        ctx.pre_gsp.ack_completions(&[1]);
         assert_eq!(ctx.pre_gsp.pending_count(), 0);
         let free = ctx.pre_gsp.owner_free_ranges().to_vec();
         assert_eq!(
@@ -12042,12 +13931,12 @@ fn pre_gsp_timeout_reset_discards_software_only_notifications() {
         assert_eq!(unsafe { reset_from_timeout(from_mut(ctx).cast()) }, 0);
         assert_eq!(ctx.pre_gsp.pending_count(), 0);
         assert!(trace.packets.is_empty());
-        // No completion is fabricated for the discarded fence; the lane is
-        // back to its last delivered completion so preemption is not stuck.
-        assert_eq!(ctx.lanes[3 * 8].completed.load(Ordering::Acquire), 0);
-        assert_eq!(ctx.lanes[3 * 8].submitted.load(Ordering::Acquire), 0);
+        // No completion is notified for the discarded fence. After an adapter
+        // reset Windows takes the last submitted fence as the last completed
+        // one, so the driver's lane must say the same.
+        assert_eq!(pre_gsp_lane(ctx, 3), (11, 11));
         pre_gsp_preempt(ctx, 77);
-        assert_eq!(trace.packets, [[2, 77, 0, 3, 0, 0]]);
+        assert_eq!(trace.packets, [[2, 77, 11, 3, 0, 0]]);
         unsafe { ctx.bar0_map.unmap() };
     });
 }
@@ -12057,6 +13946,8 @@ fn pre_gsp_timeout_reset_refuses_busy_ccsr_and_busy_or_unreadable_gr() {
     use nv_win_core::gpu::MmioAccess;
     with_adapter(|ctx| {
         let _raw = pre_gsp_running_context(ctx);
+        let mut trace = InterruptTrace::default();
+        set_trace(ctx, &mut trace);
         // CCSR reports the channel busy/loaded; it cannot be proved stopped.
         MmioAccess::write32(&mut ctx.bar0_map, 0x0080_000c, 0x1100_0001);
         assert_eq!(
@@ -12092,29 +13983,403 @@ fn pre_gsp_timeout_reset_refuses_busy_ccsr_and_busy_or_unreadable_gr() {
     });
 }
 
+/// The submitted and completed fence of `node`.
+fn pre_gsp_lane(ctx: &WddmAdapterContext, node: usize) -> (u32, u32) {
+    let lane = &ctx.lanes[node * 8];
+    (
+        lane.submitted.load(Ordering::Acquire),
+        lane.completed.load(Ordering::Acquire),
+    )
+}
+
+fn pre_gsp_engine_status(ctx: &mut WddmAdapterContext, node: u32, old: u32) -> u32 {
+    let mut words = [node, 0, old];
+    assert_eq!(
+        unsafe { dxgk_ddi_query_engine_status(from_mut(ctx).cast(), words.as_mut_ptr().cast()) },
+        0
+    );
+    words[2]
+}
+
+/// The status and the third word, which starts as a canary.
+fn pre_gsp_reset_engine(ctx: &mut WddmAdapterContext, node: u32) -> (NtStatusRaw, u32) {
+    let mut words = [node, 0, 0xdead_beef];
+    let status = unsafe { dxgk_ddi_reset_engine(from_mut(ctx).cast(), words.as_mut_ptr().cast()) };
+    (status, words[2])
+}
+
+/// Contexts 0x55 on node 3 and 0x66 on node 4, each with its own channel.
+fn pre_gsp_two_nodes(
+    ctx: &mut WddmAdapterContext,
+    trace: &mut InterruptTrace,
+) -> [*mut WddmContextWrapper; 2] {
+    let raw = pre_gsp_running_context(ctx);
+    nv_win_core::gpu::MmioAccess::write32(&mut ctx.bar0_map, 0x0080_0014, 1);
+    let other = pre_gsp_second_context(ctx, 0x66, 4, 0x4444_4000);
+    set_trace(ctx, trace);
+    [raw, other]
+}
+
+const PRE_GSP_REFUSED: (NtStatusRaw, u32) = (NtStatus::UNSUCCESSFUL.raw(), 0xdead_beef);
+
 #[test]
-fn pre_gsp_query_engine_status_tracks_register_readability() {
+fn pre_gsp_query_engine_status_needs_readable_registers_and_progress() {
     use nv_win_core::gpu::MmioAccess;
     with_adapter(|ctx| {
-        let _raw = pre_gsp_running_context(ctx);
-        let mut words = [3u32, 0, 0xffff_fffe];
-        assert_eq!(
-            unsafe {
-                dxgk_ddi_query_engine_status(from_mut(ctx).cast(), words.as_mut_ptr().cast())
-            },
-            0
-        );
-        assert_eq!(words[2], 0xffff_ffff);
+        let raw = pre_gsp_running_context(ctx);
+        let mut trace = InterruptTrace::default();
+        set_trace(ctx, &mut trace);
+        // Idle and readable.
+        assert_eq!(pre_gsp_engine_status(ctx, 3, 0xffff_fffe), 0xffff_ffff);
+
+        // 10 MHz clock, 2 s limit. Work that does not move for the limit makes
+        // its own node unresponsive and no other.
+        crate::host::set_ticks(1_000);
+        pre_gsp_submit(ctx, raw, 11, 16);
+        pre_gsp_submit(ctx, raw, 12, 16);
+        crate::host::set_ticks(1_000 + 19_999_999);
+        assert_eq!(pre_gsp_engine_status(ctx, 3, 0), 1);
+        crate::host::set_ticks(1_000 + 20_000_000);
+        assert_eq!(pre_gsp_engine_status(ctx, 3, 0xffff_ffff), 0xffff_fffe);
+        assert_eq!(pre_gsp_engine_status(ctx, 4, 0), 1);
+        // One of the two finishes: the limit starts again.
+        pre_gsp_consume(ctx, 1);
+        assert!(unsafe { service_pre_gsp_completions(ctx) });
+        assert_eq!(pre_gsp_engine_status(ctx, 3, 0), 1);
+        crate::host::set_ticks(1_000 + 40_000_000);
+        assert_eq!(pre_gsp_engine_status(ctx, 3, 1), 0);
+        pre_gsp_consume(ctx, 2);
+        assert!(!unsafe { service_pre_gsp_completions(ctx) });
+        assert_eq!(pre_gsp_engine_status(ctx, 3, 0), 1);
 
         MmioAccess::write32(&mut ctx.bar0_map, 0x0000_0200, 0xbadf_1100);
-        let mut words = [3u32, 0, 0xffff_ffff];
+        assert_eq!(pre_gsp_engine_status(ctx, 3, 0xffff_ffff), 0xffff_fffe);
+        unsafe { ctx.bar0_map.unmap() };
+    });
+}
+
+#[test]
+fn pre_gsp_engine_reset_of_busy_work_changes_nothing() {
+    use nv_win_core::gpu::MmioAccess;
+    // Unfetched work, a busy channel, a busy GR, and unreadable registers.
+    for (consumed, register, value) in [
+        (1, 0, 0),
+        (2, 0x0080_000c, 0x1100_0001),
+        (2, 0x0080_000c, u32::MAX),
+        (2, 0x0000_0200, 0xbadf_1100),
+    ] {
+        with_adapter(|ctx| {
+            let mut trace = InterruptTrace::default();
+            let [raw, other] = pre_gsp_two_nodes(ctx, &mut trace);
+            // Completed 11, pending 12.
+            pre_gsp_submit(ctx, raw, 11, 16);
+            pre_gsp_consume(ctx, 1);
+            assert!(!unsafe { service_pre_gsp_completions(ctx) });
+            pre_gsp_submit(ctx, raw, 12, 16);
+            pre_gsp_submit_on(ctx, other, 4, 21, 16);
+            pre_gsp_consume(ctx, consumed);
+            if register != 0 {
+                MmioAccess::write32(&mut ctx.bar0_map, register, value);
+            }
+            let slots = ctx.pre_gsp.roots().to_vec();
+            let runlist = ctx.pre_gsp.runlist_entries();
+            let packets = trace.packets.clone();
+            assert_eq!(pre_gsp_reset_engine(ctx, 3), PRE_GSP_REFUSED);
+            assert_eq!(ctx.pre_gsp.roots(), slots);
+            assert_eq!(ctx.pre_gsp.runlist_entries(), runlist);
+            assert_eq!(ctx.pre_gsp.pending_count(), 2);
+            assert_eq!(pre_gsp_lane(ctx, 3), (12, 11));
+            assert_eq!(pre_gsp_lane(ctx, 4), (21, 0));
+            assert_eq!(trace.packets, packets);
+            unsafe { ctx.bar0_map.unmap() };
+        });
+    }
+}
+
+#[test]
+fn pre_gsp_engine_reset_ends_only_its_own_node() {
+    with_adapter(|ctx| {
+        let mut trace = InterruptTrace::default();
+        let [raw, other] = pre_gsp_two_nodes(ctx, &mut trace);
+        pre_gsp_submit(ctx, raw, 11, 16);
+        pre_gsp_consume(ctx, 1);
+        assert!(!unsafe { service_pre_gsp_completions(ctx) });
+        assert_eq!(trace.packets, [[1, 11, 3, 0, 0, 0]]);
+
+        // Nothing queued: the last completed fence.
+        assert_eq!(pre_gsp_reset_engine(ctx, 3), (0, 11));
+
+        // The hardware queue of node 3 is empty; two notifications and a
+        // preemption wait. Node 4 has hardware work and a preemption.
+        pre_gsp_submit(ctx, raw, 12, 16);
+        pre_gsp_submit(ctx, raw, 13, 0);
+        pre_gsp_preempt(ctx, 77);
+        pre_gsp_consume(ctx, 2);
+        pre_gsp_submit_on(ctx, other, 4, 21, 16);
+        submit_preempt(ctx, 4, 78);
+        let slots = ctx.pre_gsp.roots().to_vec();
+        assert_eq!(pre_gsp_reset_engine(ctx, 3), (0, 13));
+        assert_eq!(pre_gsp_lane(ctx, 3), (13, 13));
+        assert_eq!(pre_gsp_lane(ctx, 4), (21, 0));
+        assert_eq!(ctx.pre_gsp.roots(), slots);
+        assert_eq!(ctx.pre_gsp.pending_count(), 1);
+
+        // Nothing of node 3 is notified afterwards. It takes work at once,
+        // and node 4 finishes and acknowledges its preemption.
+        assert!(unsafe { service_pre_gsp_completions(ctx) });
+        assert_eq!(trace.packets.len(), 1);
+        pre_gsp_submit(ctx, raw, 14, 16);
+        pre_gsp_consume(ctx, 3);
+        pre_gsp_fetch(ctx, 0x66, 2);
+        pre_gsp_release(ctx, 0x66, 1);
+        assert!(!unsafe { service_pre_gsp_completions(ctx) });
         assert_eq!(
-            unsafe {
-                dxgk_ddi_query_engine_status(from_mut(ctx).cast(), words.as_mut_ptr().cast())
-            },
-            0
+            trace.packets[1..],
+            [
+                [1, 21, 4, 0, 0, 0],
+                [1, 14, 3, 0, 0, 0],
+                [2, 78, 21, 4, 0, 0]
+            ]
         );
-        assert_eq!(words[2], 0xffff_fffe);
+        unsafe { ctx.bar0_map.unmap() };
+    });
+}
+
+#[test]
+fn pre_gsp_adapter_reset_after_a_refused_engine_reset_ends_every_node() {
+    // Also across the fence wrap.
+    for first in [11u32, u32::MAX] {
+        with_adapter(|ctx| {
+            let mut trace = InterruptTrace::default();
+            let [raw, other] = pre_gsp_two_nodes(ctx, &mut trace);
+            pre_gsp_submit(ctx, raw, first, 16);
+            pre_gsp_consume(ctx, 1);
+            assert!(!unsafe { service_pre_gsp_completions(ctx) });
+            let next = first.wrapping_add(1);
+            pre_gsp_submit(ctx, raw, next, 16);
+            pre_gsp_submit_on(ctx, other, 4, 21, 0);
+            pre_gsp_preempt(ctx, 77);
+            assert_eq!(pre_gsp_reset_engine(ctx, 3), PRE_GSP_REFUSED);
+            // The GPU still owes the work: no success, nothing ended.
+            assert_eq!(
+                unsafe { reset_from_timeout(from_mut(ctx).cast()) },
+                NtStatus::UNSUCCESSFUL.raw()
+            );
+            assert_eq!(pre_gsp_lane(ctx, 3), (next, first));
+            assert_eq!(pre_gsp_lane(ctx, 4), (21, 0));
+
+            pre_gsp_consume(ctx, 2);
+            let packets = trace.packets.clone();
+            assert_eq!(unsafe { reset_from_timeout(from_mut(ctx).cast()) }, 0);
+            // Last completed is last submitted, on each node by itself.
+            assert_eq!(pre_gsp_lane(ctx, 3), (next, next));
+            assert_eq!(pre_gsp_lane(ctx, 4), (21, 21));
+            assert_eq!(pre_gsp_lane(ctx, 5), (0, 0));
+            assert_eq!(ctx.pre_gsp.pending_count(), 0);
+            assert!(!unsafe { service_pre_gsp_completions(ctx) });
+            assert_eq!(trace.packets, packets);
+
+            // A new root makes the context run again, with later fences.
+            pre_gsp_set_root(ctx, raw, 0x2222_2000);
+            pre_gsp_consume(ctx, 0);
+            pre_gsp_submit(ctx, raw, next.wrapping_add(1), 16);
+            pre_gsp_consume(ctx, 1);
+            assert!(!unsafe { service_pre_gsp_completions(ctx) });
+            assert_eq!(
+                trace.packets.last(),
+                Some(&[1, next.wrapping_add(1), 3, 0, 0, 0])
+            );
+            unsafe { ctx.bar0_map.unmap() };
+        });
+    }
+}
+
+/// `GP_GET` shows only what the host fetched. Completion, preemption
+/// acknowledgement and both resets wait for the release that executes after
+/// the work.
+#[test]
+fn pre_gsp_fetched_work_completes_only_when_its_release_executes() {
+    with_adapter(|ctx| {
+        let raw = pre_gsp_running_context(ctx);
+        let mut trace = InterruptTrace::default();
+        set_trace(ctx, &mut trace);
+        pre_gsp_submit(ctx, raw, 11, 16);
+        pre_gsp_submit(ctx, raw, 12, 16);
+        pre_gsp_preempt(ctx, 77);
+        // Everything fetched (GP_GET == GP_PUT), nothing executed.
+        pre_gsp_fetch(ctx, 0x55, 4);
+        assert!(unsafe { service_pre_gsp_completions(ctx) });
+        assert!(trace.packets.is_empty());
+        assert_eq!(pre_gsp_reset_engine(ctx, 3), PRE_GSP_REFUSED);
+        assert_eq!(
+            unsafe { reset_from_timeout(from_mut(ctx).cast()) },
+            NtStatus::UNSUCCESSFUL.raw()
+        );
+        // The first buffer's release executes: only its fence completes.
+        pre_gsp_release(ctx, 0x55, 1);
+        assert!(unsafe { service_pre_gsp_completions(ctx) });
+        assert_eq!(trace.packets, [[1, 11, 3, 0, 0, 0]]);
+        // Then the second one's: its fence, then the preemption, once.
+        pre_gsp_release(ctx, 0x55, 2);
+        assert!(!unsafe { service_pre_gsp_completions(ctx) });
+        assert!(!unsafe { service_pre_gsp_completions(ctx) });
+        assert_eq!(
+            trace.packets,
+            [
+                [1, 11, 3, 0, 0, 0],
+                [1, 12, 3, 0, 0, 0],
+                [2, 77, 12, 3, 0, 0]
+            ]
+        );
+        assert_eq!(unsafe { reset_from_timeout(from_mut(ctx).cast()) }, 0);
+        unsafe { ctx.bar0_map.unmap() };
+    });
+}
+
+#[test]
+fn pre_gsp_stalled_graphics_work_does_not_hold_back_the_copy_node() {
+    with_adapter(|ctx| {
+        let raw = pre_gsp_running_context(ctx);
+        nv_win_core::gpu::MmioAccess::write32(&mut ctx.bar0_map, 0x0080_0014, 1);
+        let copy = pre_gsp_second_context(ctx, 0x66, 1, 0x4444_4000);
+        let mut trace = InterruptTrace::default();
+        set_trace(ctx, &mut trace);
+        crate::host::set_ticks(1_000);
+        pre_gsp_submit(ctx, raw, 11, 16);
+        pre_gsp_submit_on(ctx, copy, 1, 21, 16);
+        pre_gsp_fetch(ctx, 0x55, 2);
+        pre_gsp_fetch(ctx, 0x66, 2);
+        pre_gsp_release(ctx, 0x66, 1);
+        assert!(unsafe { service_pre_gsp_completions(ctx) });
+        assert_eq!(trace.packets, [[1, 21, 1, 0, 0, 0]]);
+        // 10 MHz clock: fetched graphics work that has not finished within the
+        // 2 s limit makes its node, and only its node, unresponsive.
+        crate::host::set_ticks(1_000 + 20_000_000);
+        assert_eq!(pre_gsp_engine_status(ctx, 3, 1), 0);
+        assert_eq!(pre_gsp_engine_status(ctx, 1, 0), 1);
+        pre_gsp_release(ctx, 0x55, 1);
+        assert!(!unsafe { service_pre_gsp_completions(ctx) });
+        assert_eq!(pre_gsp_engine_status(ctx, 3, 0), 1);
+        assert_eq!(trace.packets.last(), Some(&[1, 11, 3, 0, 0, 0]));
+        unsafe { ctx.bar0_map.unmap() };
+    });
+}
+
+#[test]
+fn pre_gsp_unreadable_or_impossible_semaphore_completes_nothing() {
+    with_adapter(|ctx| {
+        let raw = pre_gsp_running_context(ctx);
+        let mut trace = InterruptTrace::default();
+        set_trace(ctx, &mut trace);
+        pre_gsp_submit(ctx, raw, 11, 16);
+        pre_gsp_fetch(ctx, 0x55, 2);
+        // All ones: the device or its memory is gone. A value ahead of what was
+        // issued: not this channel's release.
+        for value in [u32::MAX, 5] {
+            pre_gsp_release(ctx, 0x55, value);
+            assert!(unsafe { service_pre_gsp_completions(ctx) });
+            assert!(trace.packets.is_empty());
+            assert_eq!(pre_gsp_engine_status(ctx, 3, 1), 0);
+            assert_eq!(pre_gsp_reset_engine(ctx, 3), PRE_GSP_REFUSED);
+        }
+        pre_gsp_release(ctx, 0x55, 1);
+        assert!(!unsafe { service_pre_gsp_completions(ctx) });
+        assert_eq!(trace.packets, [[1, 11, 3, 0, 0, 0]]);
+        unsafe { ctx.bar0_map.unmap() };
+    });
+}
+
+#[test]
+fn pre_gsp_destroy_completes_executed_fences_and_faults_the_rest() {
+    with_adapter(|ctx| {
+        let raw = pre_gsp_running_context(ctx);
+        let mut trace = InterruptTrace::default();
+        set_trace(ctx, &mut trace);
+        pre_gsp_submit(ctx, raw, 11, 16);
+        pre_gsp_submit(ctx, raw, 12, 16);
+        pre_gsp_fetch(ctx, 0x55, 4);
+        pre_gsp_release(ctx, 0x55, 1);
+        assert_eq!(unsafe { dxgk_ddi_destroy_context(raw.cast()) }, 0);
+        assert!(!unsafe { service_pre_gsp_completions(ctx) });
+        assert_eq!(pre_gsp_delivered(&trace, 3), ([11].into(), [12].into()));
+        unsafe { ctx.bar0_map.unmap() };
+    });
+}
+
+#[test]
+fn pre_gsp_rebound_channel_ignores_the_old_generation_semaphore() {
+    with_adapter(|ctx| {
+        let raw = pre_gsp_running_context(ctx);
+        let mut trace = InterruptTrace::default();
+        set_trace(ctx, &mut trace);
+        pre_gsp_submit(ctx, raw, 11, 16);
+        pre_gsp_consume(ctx, 1);
+        assert!(!unsafe { service_pre_gsp_completions(ctx) });
+        assert_eq!(unsafe { reset_from_timeout(from_mut(ctx).cast()) }, 0);
+        // The new binding restarts the ring and the semaphore at 0, so the
+        // executed release of the old one completes nothing now.
+        pre_gsp_set_root(ctx, raw, 0x2222_2000);
+        pre_gsp_submit(ctx, raw, 12, 16);
+        assert!(unsafe { service_pre_gsp_completions(ctx) });
+        assert_eq!(trace.packets, [[1, 11, 3, 0, 0, 0]]);
+        pre_gsp_consume(ctx, 1);
+        assert!(!unsafe { service_pre_gsp_completions(ctx) });
+        assert_eq!(trace.packets.last(), Some(&[1, 12, 3, 0, 0, 0]));
+        unsafe { ctx.bar0_map.unmap() };
+    });
+}
+
+#[test]
+fn pre_gsp_completion_batch_collected_before_a_reset_is_dropped() {
+    for adapter_wide in [false, true] {
+        with_adapter(|ctx| {
+            let mut trace = InterruptTrace::default();
+            let [raw, other] = pre_gsp_two_nodes(ctx, &mut trace);
+            pre_gsp_submit(ctx, raw, 11, 0);
+            pre_gsp_submit_on(ctx, other, 4, 21, 0);
+            // The worker has collected both and is about to synchronize.
+            let mut batch = [crate::stage_f::CompletedFence::EMPTY; PRE_GSP_NOTIFY_BATCH];
+            let epoch = ctx.pre_gsp.reset_epoch().load(Ordering::Acquire);
+            let count = ctx
+                .pre_gsp
+                .poll_completions(&mut ctx.bar0_map, &mut batch)
+                .unwrap();
+            assert_eq!(count, 2);
+            if adapter_wide {
+                assert_eq!(unsafe { reset_from_timeout(from_mut(ctx).cast()) }, 0);
+            } else {
+                assert_eq!(pre_gsp_reset_engine(ctx, 3), (0, 11));
+            }
+            assert!(!unsafe { deliver_pre_gsp_completions(ctx, &batch[..count], epoch) });
+            assert!(trace.packets.is_empty());
+            // The next pass reports what the reset left: node 4 of an engine
+            // reset, nothing of an adapter reset.
+            assert!(!unsafe { service_pre_gsp_completions(ctx) });
+            let left: &[[u32; 6]] = if adapter_wide {
+                &[]
+            } else {
+                &[[1, 21, 4, 0, 0, 0]]
+            };
+            assert_eq!(trace.packets, left);
+            unsafe { ctx.bar0_map.unmap() };
+        });
+    }
+}
+
+#[test]
+fn pre_gsp_reset_without_synchronization_fails_and_ends_nothing() {
+    with_adapter(|ctx| {
+        let mut trace = InterruptTrace::default();
+        let [raw, _] = pre_gsp_two_nodes(ctx, &mut trace);
+        pre_gsp_submit(ctx, raw, 11, 0);
+        trace.fail_sync = true;
+        assert_eq!(pre_gsp_reset_engine(ctx, 3), PRE_GSP_REFUSED);
+        assert_eq!(
+            unsafe { reset_from_timeout(from_mut(ctx).cast()) },
+            NtStatus::UNSUCCESSFUL.raw()
+        );
+        assert_eq!(pre_gsp_lane(ctx, 3), (11, 0));
+        assert_eq!(ctx.pre_gsp.pending_count(), 1);
         unsafe { ctx.bar0_map.unmap() };
     });
 }
@@ -12148,45 +14413,665 @@ fn pre_gsp_fences_and_preemption_wrap_across_u32_max() {
     });
 }
 
+/// Fences of the packets `trace` received for `node`, split by kind.
+fn pre_gsp_delivered(
+    trace: &InterruptTrace,
+    node: u32,
+) -> (std::vec::Vec<u32>, std::vec::Vec<u32>) {
+    let done = trace.packets.iter().filter(|p| p[0] == 1 && p[2] == node);
+    let faulted = trace
+        .packets
+        .iter()
+        .zip(&trace.tails)
+        .filter(|(p, _)| p[0] == 9);
+    (
+        done.map(|p| p[1]).collect(),
+        faulted
+            .filter(|(p, tail)| faulted_node(p, tail) == node)
+            .map(|(p, _)| p[1])
+            .collect(),
+    )
+}
+
+/// The node of a DMA_FAULTED packet as this driver encodes it.
+fn faulted_node(packet: &[u32; 6], tail: &[u64; 6]) -> u32 {
+    let nodes = 0..nv_win_core::wddm_state::SCHEDULER_NODES;
+    nodes
+        .into_iter()
+        .find(|&node| {
+            let expected = faulted_packet(packet[1], node, 0);
+            expected.payload_tail == *tail
+                && expected.node_ordinal == packet[2]
+                && expected.engine_ordinal == packet[3]
+                && expected._pad1 == packet[4]
+        })
+        .unwrap()
+}
+
 #[test]
-fn pre_gsp_queue_saturation_faults_new_work_and_unblocks_preemption() {
+fn pre_gsp_caps_bound_the_packets_windows_queues() {
+    with_adapter(|ctx| {
+        let mut caps = [0u8; 0x250];
+        let mut query = |ctx: &mut WddmAdapterContext| {
+            let mut q: DxgkArgQueryAdapterInfo = unsafe { core::mem::zeroed() };
+            q.r#type = 1;
+            q.output_data = caps.as_mut_ptr().cast();
+            q.output_data_size = caps.len() as u32;
+            assert_eq!(
+                unsafe { dxgk_ddi_query_adapter_info(from_mut(ctx).cast(), &mut q) },
+                0
+            );
+            u32::from_le_bytes(caps[0x40..0x44].try_into().unwrap())
+        };
+        assert_eq!(query(ctx), 0x4f);
+        publish_pre_gsp_for_test(ctx, None, 16 << 30);
+        assert_eq!(query(ctx), 0x4f | (14 << 7));
+    });
+}
+
+#[test]
+fn pre_gsp_overflows_deliver_every_fence_once_and_in_order() {
+    // 257, 258 and many consecutive submissions, also across the fence wrap.
+    for (first, count) in [(1u32, 257u32), (1, 258), (1, 400), (u32::MAX - 299, 512)] {
+        with_adapter(|ctx| {
+            let raw = pre_gsp_running_context(ctx);
+            let mut trace = InterruptTrace::default();
+            set_trace(ctx, &mut trace);
+            for n in 0..count {
+                pre_gsp_submit(ctx, raw, first.wrapping_add(n), 16);
+            }
+            let last = first.wrapping_add(count - 1);
+            let lane = 3 * 8;
+            // Only 64 releases can be outstanding on a channel; every fence
+            // has a record.
+            assert_eq!(ctx.pre_gsp.root_for_handle(0x55).unwrap().put, 128);
+            assert_eq!(ctx.pre_gsp.pending_count(), count as usize);
+            assert_eq!(ctx.lanes[lane].submitted.load(Ordering::Acquire), last);
+            pre_gsp_preempt(ctx, 77);
+            assert!(trace.packets.is_empty());
+
+            // A failed notification loses and repeats nothing.
+            pre_gsp_consume(ctx, 64);
+            trace.fail_sync = true;
+            assert!(unsafe { service_pre_gsp_completions(ctx) });
+            assert_eq!(ctx.pre_gsp.pending_count(), count as usize);
+            assert!(trace.packets.is_empty());
+            trace.fail_sync = false;
+            assert!(!unsafe { service_pre_gsp_completions(ctx) });
+            assert!(!unsafe { service_pre_gsp_completions(ctx) });
+
+            let expect = |range: core::ops::Range<u32>| -> std::vec::Vec<u32> {
+                range.map(|n| first.wrapping_add(n)).collect()
+            };
+            let (done, faulted) = pre_gsp_delivered(&trace, 3);
+            assert_eq!(done, expect(0..64));
+            assert_eq!(faulted, expect(64..count));
+            // The preemption waited for the last fault, not for a lost one.
+            assert_eq!(trace.packets.len(), count as usize + 1);
+            assert_eq!(trace.packets.last(), Some(&[2, 77, last, 3, 0, 0]));
+            assert_eq!(ctx.lanes[lane].completed.load(Ordering::Acquire), last);
+
+            // The ring continues where it stopped.
+            pre_gsp_submit(ctx, raw, last.wrapping_add(1), 16);
+            assert_eq!(ctx.pre_gsp.root_for_handle(0x55).unwrap().put, 130);
+            unsafe { ctx.bar0_map.unmap() };
+        });
+    }
+}
+
+#[test]
+fn pre_gsp_overflow_on_two_nodes_after_a_partial_drain_keeps_each_order() {
+    with_adapter(|ctx| {
+        let raw = pre_gsp_running_context(ctx);
+        nv_win_core::gpu::MmioAccess::write32(&mut ctx.bar0_map, 0x0080_0014, 1);
+        let other = pre_gsp_second_context(ctx, 0x66, 4, 0x4444_4000);
+        let mut trace = InterruptTrace::default();
+        set_trace(ctx, &mut trace);
+        let submit = |ctx: &mut WddmAdapterContext, node: u32, fence: u32| {
+            let mut args: DxgkArgSubmitCommand = unsafe { core::mem::zeroed() };
+            args.h_context = if node == 3 { raw } else { other }.cast();
+            args.dma_buffer_virtual_address = 0x20000;
+            args.dma_buffer_submission_end_offset = 16;
+            args.submission_fence_id = fence;
+            args.node_ordinal = node;
+            unsafe { dxgk_ddi_submit_command(from_mut(ctx).cast(), &args) }
+        };
+        // 64 of each reach the hardware, two more of each are faulted.
+        for fence in 1..=66 {
+            for node in [3, 4] {
+                assert_eq!(submit(ctx, node, fence), 0);
+            }
+        }
+        // Node 3 finishes 50. Node 4 stands still and holds back its faults.
+        pre_gsp_consume(ctx, 50);
+        assert!(unsafe { service_pre_gsp_completions(ctx) });
+        assert_eq!(pre_gsp_delivered(&trace, 3).0.len(), 50);
+        assert_eq!(pre_gsp_delivered(&trace, 4), ([].into(), [].into()));
+        // New work is issued behind the old faults, then it overflows again.
+        for fence in 67..=176 {
+            assert_eq!(submit(ctx, 3, fence), 0);
+        }
+        // Each executed release freed one slot: 50 more reached the hardware.
+        assert_eq!(ctx.pre_gsp.root_for_handle(0x55).unwrap().issued, 114);
+
+        pre_gsp_finish_all(ctx);
+        assert!(!unsafe { service_pre_gsp_completions(ctx) });
+        for (node, last, issued) in [(3, 176, 114), (4, 66, 64)] {
+            let (done, faulted) = pre_gsp_delivered(&trace, node);
+            assert_eq!(done.len(), issued as usize);
+            assert!(done.is_sorted() && faulted.is_sorted());
+            let mut all = [done, faulted].concat();
+            all.sort_unstable();
+            assert_eq!(all, (1..=last).collect::<std::vec::Vec<u32>>());
+            let lane = &ctx.lanes[node as usize * 8];
+            assert_eq!(lane.completed.load(Ordering::Acquire), last);
+            assert_eq!(lane.submitted.load(Ordering::Acquire), last);
+        }
+        unsafe { ctx.bar0_map.unmap() };
+    });
+}
+
+#[test]
+fn pre_gsp_submission_without_a_record_is_an_error_and_never_silent() {
+    with_adapter(|ctx| {
+        let raw = pre_gsp_running_context(ctx);
+        for fence in 1..=512u32 {
+            pre_gsp_submit(ctx, raw, fence, 16);
+        }
+        let mut args: DxgkArgSubmitCommand = unsafe { core::mem::zeroed() };
+        args.h_context = raw.cast();
+        args.dma_buffer_virtual_address = 0x20000;
+        args.dma_buffer_submission_end_offset = 16;
+        args.submission_fence_id = 513;
+        args.node_ordinal = 3;
+        assert_eq!(
+            unsafe { dxgk_ddi_submit_command(from_mut(ctx).cast(), &args) },
+            NtStatus::UNSUCCESSFUL.raw()
+        );
+        assert_eq!(ctx.pre_gsp.pending_count(), 512);
+        assert_eq!(ctx.lanes[3 * 8].submitted.load(Ordering::Acquire), 512);
+        unsafe { ctx.bar0_map.unmap() };
+    });
+}
+
+#[test]
+fn pre_gsp_malformed_ranges_and_unreadable_channels_still_deliver_faults() {
+    with_adapter(|ctx| {
+        let raw = pre_gsp_running_context(ctx);
+        nv_win_core::gpu::MmioAccess::write32(&mut ctx.bar0_map, 0x0080_0014, 1);
+        let other = pre_gsp_second_context(ctx, 0x66, 4, 0x4444_4000);
+        let mut trace = InterruptTrace::default();
+        set_trace(ctx, &mut trace);
+        pre_gsp_submit(ctx, raw, 11, 16);
+        pre_gsp_consume(ctx, u32::MAX);
+        for (start, end, va) in [(32u32, 16u32, 0x20000u64), (16, 32, u64::MAX - 8)] {
+            let mut args: DxgkArgSubmitCommand = unsafe { core::mem::zeroed() };
+            args.h_context = other.cast();
+            args.dma_buffer_virtual_address = va;
+            args.dma_buffer_submission_start_offset = start;
+            args.dma_buffer_submission_end_offset = end;
+            args.submission_fence_id = start;
+            args.node_ordinal = 4;
+            trace.packets.clear();
+            trace.tails.clear();
+            assert_eq!(
+                unsafe { dxgk_ddi_submit_command(from_mut(ctx).cast(), &args) },
+                0
+            );
+            assert!(unsafe { service_pre_gsp_completions(ctx) });
+            assert_eq!(pre_gsp_delivered(&trace, 4).1, [start]);
+            assert_eq!(trace.packets.len(), 1);
+        }
+        unsafe { ctx.bar0_map.unmap() };
+    });
+}
+
+/// Two contexts, one fence finished and one unfinished on node 3, one
+/// waiting on node 4, a preemption requested, and the interrupts enabled.
+fn pre_gsp_busy_adapter(
+    ctx: &mut WddmAdapterContext,
+    trace: &mut InterruptTrace,
+) -> [*mut WddmContextWrapper; 2] {
+    use nv_win_core::gpu::gp102_nonstall::{Routing, MAX_LCE};
+    let contexts = pre_gsp_two_nodes(ctx, trace);
+    unsafe { ctx.pregsp_intr.open() };
+    let mut ce_bit = [u32::MAX; MAX_LCE];
+    ce_bit[0] = 5;
+    let rearm = nv_win_core::gpu::pre_gsp::intr_plan::Rearm::Msi;
+    ctx.pregsp_intr
+        .configure(Routing { gr_bit: 12, ce_bit }, rearm)
+        .unwrap();
+    ctx.pregsp_intr.arm();
+    unsafe { pre_gsp_intr_switch(from_mut(ctx), PreGspIntrSwitch::Enable) };
+    assert!(ctx.pregsp_intr.live());
+    pre_gsp_submit(ctx, contexts[0], 11, 16);
+    pre_gsp_submit(ctx, contexts[0], 12, 16);
+    pre_gsp_submit_on(ctx, contexts[1], 4, 21, 16);
+    pre_gsp_preempt(ctx, 77);
+    pre_gsp_consume(ctx, 1);
+    contexts
+}
+
+fn device_accesses() -> u64 {
+    crate::host::DEVICE_ACCESSES.get()
+}
+
+fn pre_gsp_surprise(ctx: &mut WddmAdapterContext) {
+    assert_eq!(
+        unsafe { dxgk_ddi_notify_surprise_removal(from_mut(ctx).cast(), 0) },
+        0
+    );
+}
+
+fn pre_gsp_flush_tlb(ctx: &mut WddmAdapterContext) -> NtStatusRaw {
+    let mut page = PagingBytes([0; 1024]);
+    let mut data = [0u8; paging::PRIVATE_SIZE];
+    let mut system = context(ctx);
+    system.policy.class = 0;
+    system.node_ordinal = nv_win_core::wddm_state::PAGING_NODE;
+    let mut q = build_args(&mut page, &mut data, &mut system, 12);
+    let flush = unsafe { &mut *q.payload.as_mut_ptr().cast::<DxgkBuildPagingFlushTlb>() };
+    flush.root_segment_offset = 0x2222_2000;
+    flush.end_virtual_address = 0x1ffff;
+    build_paging_callback(ctx, &mut q)
+}
+
+#[test]
+fn pre_gsp_surprise_removal_ends_every_hardware_access() {
+    with_adapter(|ctx| {
+        let mut trace = InterruptTrace::default();
+        let [raw, other] = pre_gsp_busy_adapter(ctx, &mut trace);
+        let before = device_accesses();
+        assert_ne!(before, 0);
+        pre_gsp_surprise(ctx);
+        // The interrupt state is withdrawn without a mask or an acknowledge,
+        // and no later enable is accepted.
+        assert!(!ctx.pregsp_intr.live() && !ctx.pregsp_intr.ready());
+        assert!(ctx.pregsp_intr.closed() && !ctx.pregsp_intr.armed());
+        let adapter = from_mut(ctx);
+        for op in [
+            PreGspIntrSwitch::Enable,
+            PreGspIntrSwitch::Rearm,
+            PreGspIntrSwitch::Mask,
+        ] {
+            unsafe { pre_gsp_intr_switch(adapter, op) };
+        }
+        assert_eq!(unsafe { dxgk_ddi_interrupt_routine(adapter.cast(), 0) }, 0);
+        invoke_dpc(ctx);
+
+        // Submissions succeed without a record, and nothing is notified.
+        let records = ctx.pre_gsp.pending_count();
+        pre_gsp_submit(ctx, raw, 13, 16);
+        assert_eq!(ctx.pre_gsp.pending_count(), records);
+        assert!(!unsafe { service_pre_gsp_completions(ctx) });
+        assert_eq!(ctx.pre_gsp.pending_count(), records);
+        assert!(trace.packets.is_empty());
+
+        // A paging failure would be a bugcheck.
+        assert_eq!(pre_gsp_flush_tlb(ctx), 0);
+        pre_gsp_set_root(ctx, raw, 0x3333_3000);
+        assert!(!pre_gsp_slot(ctx, 0x55).accepting);
+
+        // The engine does not respond, its reset is refused, and the adapter
+        // reset ends every fence, without a notification.
+        assert_eq!(pre_gsp_engine_status(ctx, 3, 1), 0);
+        assert_eq!(pre_gsp_reset_engine(ctx, 3), PRE_GSP_REFUSED);
+        assert_eq!(unsafe { reset_from_timeout(from_mut(ctx).cast()) }, 0);
+        assert_eq!(pre_gsp_lane(ctx, 3), (13, 13));
+        assert_eq!(pre_gsp_lane(ctx, 4), (21, 21));
+        assert_eq!(ctx.pre_gsp.pending_count(), 0);
+        assert!(trace.packets.is_empty());
+
+        // Software cleanup only, and it can be repeated.
+        for raw in [raw, other] {
+            assert_eq!(unsafe { dxgk_ddi_destroy_context(raw.cast()) }, 0);
+        }
+        for _ in 0..2 {
+            pre_gsp_surprise(ctx);
+            assert_eq!(unsafe { dxgk_ddi_stop_device(from_mut(ctx).cast()) }, 0);
+            assert!(ctx.pre_gsp.is_empty() && !ctx.bar0_map.contains32(0));
+        }
+        assert_eq!(device_accesses(), before);
+    });
+}
+
+#[test]
+fn pre_gsp_removal_at_any_access_stops_the_operation_there() {
+    type Op = fn(&mut WddmAdapterContext, [*mut WddmContextWrapper; 2]);
+    let ops: [(&str, Op); 10] = [
+        ("submit", |ctx, [raw, _]| pre_gsp_submit(ctx, raw, 13, 16)),
+        ("service", |ctx, _| {
+            unsafe { service_pre_gsp_completions(ctx) };
+        }),
+        ("root", |ctx, [raw, _]| {
+            pre_gsp_consume(ctx, 2);
+            pre_gsp_set_root(ctx, raw, 0x3333_3000);
+        }),
+        ("destroy", |ctx, [raw, _]| {
+            pre_gsp_consume(ctx, 2);
+            assert_eq!(unsafe { dxgk_ddi_destroy_context(raw.cast()) }, 0);
+        }),
+        ("status", |ctx, _| {
+            pre_gsp_engine_status(ctx, 3, 0);
+        }),
+        ("engine reset", |ctx, _| {
+            pre_gsp_consume(ctx, 2);
+            pre_gsp_reset_engine(ctx, 3);
+        }),
+        ("adapter reset", |ctx, _| {
+            pre_gsp_finish_all(ctx);
+            assert_eq!(unsafe { reset_from_timeout(from_mut(ctx).cast()) }, 0);
+        }),
+        ("tlb", |ctx, _| assert_eq!(pre_gsp_flush_tlb(ctx), 0)),
+        ("interrupt", |ctx, _| {
+            nv_win_core::gpu::MmioAccess::write32(&mut ctx.bar0_map, 0x104, 1 << 12);
+            unsafe { dxgk_ddi_interrupt_routine(from_mut(ctx).cast(), 0) };
+        }),
+        ("stop", |ctx, _| {
+            pre_gsp_finish_all(ctx);
+            assert_eq!(unsafe { dxgk_ddi_stop_device(from_mut(ctx).cast()) }, 0);
+        }),
+    ];
+    for (name, op) in ops {
+        // The number of accesses of the undisturbed operation.
+        let total = AtomicU64::new(0);
+        with_adapter(|ctx| {
+            let mut trace = InterruptTrace::default();
+            let contexts = pre_gsp_busy_adapter(ctx, &mut trace);
+            let before = device_accesses();
+            op(ctx, contexts);
+            total.store(device_accesses() - before, Ordering::Relaxed);
+        });
+        let total = total.into_inner();
+        assert_ne!(total, 0, "{name}");
+        // Every access near both ends, and samples of long table writes.
+        let step = (total / 24).max(1) as usize;
+        let points = (1..=total.min(12))
+            .chain((1..=total).step_by(step))
+            .chain(total.saturating_sub(11).max(1)..=total);
+        for at in points {
+            with_adapter(|ctx| {
+                let mut trace = InterruptTrace::default();
+                let contexts = pre_gsp_busy_adapter(ctx, &mut trace);
+                let before = device_accesses();
+                crate::host::remove_after(at, &raw const ctx.surprise_removed);
+                op(ctx, contexts);
+                assert_eq!(device_accesses() - before, at, "{name}");
+                assert!(ctx.surprise_removed.load(Ordering::Acquire));
+
+                let packets = trace.packets.clone();
+                pre_gsp_surprise(ctx);
+                assert!(!unsafe { service_pre_gsp_completions(ctx) });
+                assert_eq!(unsafe { reset_from_timeout(from_mut(ctx).cast()) }, 0);
+                assert_eq!(unsafe { dxgk_ddi_stop_device(from_mut(ctx).cast()) }, 0);
+                assert!(ctx.pre_gsp.is_empty());
+                assert_eq!(trace.packets, packets, "{name} {at}");
+                assert_eq!(device_accesses() - before, at, "{name} {at}");
+            });
+        }
+    }
+}
+
+/// How `DxgkCbSynchronizeExecution` behaves after the removal.
+#[derive(Clone, Copy, Debug)]
+enum Synchronization {
+    Works,
+    Refused,
+    RoutineNotRun,
+    NoCallback,
+}
+
+fn set_synchronization(
+    ctx: &mut WddmAdapterContext,
+    trace: &mut InterruptTrace,
+    sync: Synchronization,
+) {
+    match sync {
+        Synchronization::Works => {}
+        Synchronization::Refused => trace.fail_sync = true,
+        Synchronization::RoutineNotRun => trace.skip_routine = true,
+        Synchronization::NoCallback => ctx.dxgk_interface.dxgk_cb_synchronize_execution = None,
+    }
+}
+
+#[test]
+fn pre_gsp_removed_adapter_reset_propagates_sync_failure_and_recovers() {
+    for sync in [
+        Synchronization::Works,
+        Synchronization::Refused,
+        Synchronization::RoutineNotRun,
+        Synchronization::NoCallback,
+    ] {
+        with_adapter(|ctx| {
+            let mut trace = InterruptTrace::default();
+            let [raw, other] = pre_gsp_two_nodes(ctx, &mut trace);
+            // Unfinished work on two nodes, across the fence wrap on node 4,
+            // and a preemption waiting on node 3.
+            pre_gsp_submit(ctx, raw, 11, 16);
+            pre_gsp_submit_on(ctx, other, 4, u32::MAX - 1, 16);
+            pre_gsp_preempt(ctx, 77);
+            assert_eq!(ctx.lanes[3 * 8].preemption.pending(), Some(77));
+            assert!(ctx.pre_gsp.bar1_window_word(0).is_some());
+            pre_gsp_surprise(ctx);
+            // Submissions after the removal have no record.
+            pre_gsp_submit(ctx, raw, 12, 16);
+            pre_gsp_submit_on(ctx, other, 4, 1, 16);
+            let sync_callback = ctx.dxgk_interface.dxgk_cb_synchronize_execution;
+            set_synchronization(ctx, &mut trace, sync);
+            let epoch = ctx.pre_gsp.reset_epoch().load(Ordering::Acquire);
+            let before = device_accesses();
+            assert_eq!(ctx.pre_gsp.bar1_window_word(0), None);
+            let works = matches!(sync, Synchronization::Works);
+            if !works {
+                // Failed synchronized retirement propagates failure, keeps
+                // pending records and lanes, and does not advance the epoch.
+                assert_eq!(
+                    unsafe { reset_from_timeout(from_mut(ctx).cast()) },
+                    NtStatus::UNSUCCESSFUL.raw(),
+                    "{sync:?}"
+                );
+                assert_eq!(ctx.pre_gsp.pending_count(), 2, "{sync:?}");
+                assert_eq!(pre_gsp_lane(ctx, 3), (12, 0), "{sync:?}");
+                assert_eq!(pre_gsp_lane(ctx, 4), (1, 0), "{sync:?}");
+                assert_eq!(ctx.lanes[3 * 8].preemption.pending(), Some(77));
+                assert_eq!(ctx.pre_gsp.reset_epoch().load(Ordering::Acquire), epoch);
+                assert!(trace.packets.is_empty(), "{sync:?}");
+                trace.fail_sync = false;
+                trace.skip_routine = false;
+                ctx.dxgk_interface.dxgk_cb_synchronize_execution = sync_callback;
+            }
+            for _ in 0..2 {
+                assert_eq!(
+                    unsafe { reset_from_timeout(from_mut(ctx).cast()) },
+                    0,
+                    "{sync:?}"
+                );
+                assert_eq!(pre_gsp_lane(ctx, 3), (12, 12), "{sync:?}");
+                assert_eq!(pre_gsp_lane(ctx, 4), (1, 1), "{sync:?}");
+                assert_eq!(ctx.pre_gsp.pending_count(), 0);
+                assert_eq!(ctx.lanes[3 * 8].preemption.pending(), None);
+                assert_eq!(ctx.lanes[3 * 8].preemption.acknowledged(), 77);
+            }
+            assert_ne!(ctx.pre_gsp.reset_epoch().load(Ordering::Acquire), epoch);
+            assert!(!unsafe { service_pre_gsp_completions(ctx) });
+            assert!(trace.packets.is_empty(), "{sync:?}");
+            for raw in [raw, other] {
+                assert_eq!(unsafe { dxgk_ddi_destroy_context(raw.cast()) }, 0);
+            }
+            for _ in 0..2 {
+                pre_gsp_surprise(ctx);
+                assert_eq!(unsafe { dxgk_ddi_stop_device(from_mut(ctx).cast()) }, 0);
+            }
+            assert_eq!(device_accesses(), before, "{sync:?}");
+        });
+    }
+}
+
+#[test]
+fn pre_gsp_removal_inside_reset_or_delivery_keeps_pending_until_sync_succeeds() {
+    type Op = fn(&mut WddmAdapterContext);
+    let reset: Op = |ctx| {
+        unsafe { reset_from_timeout(from_mut(ctx).cast()) };
+    };
+    let delivery: Op = |ctx| {
+        unsafe { service_pre_gsp_completions(ctx) };
+    };
+    for (name, op) in [("reset", reset), ("delivery", delivery)] {
+        let busy = |ctx: &mut WddmAdapterContext, trace: &mut InterruptTrace| {
+            let [raw, other] = pre_gsp_two_nodes(ctx, trace);
+            pre_gsp_submit(ctx, raw, 11, 16);
+            pre_gsp_submit_on(ctx, other, 4, 21, 16);
+            pre_gsp_finish_all(ctx);
+        };
+        let total = AtomicU64::new(0);
+        with_adapter(|ctx| {
+            let mut trace = InterruptTrace::default();
+            busy(ctx, &mut trace);
+            let before = device_accesses();
+            op(ctx);
+            total.store(device_accesses() - before, Ordering::Relaxed);
+        });
+        let total = total.into_inner();
+        assert_ne!(total, 0, "{name}");
+        for at in (1..=total).step_by((total / 16).max(1) as usize) {
+            with_adapter(|ctx| {
+                let mut trace = InterruptTrace::default();
+                busy(ctx, &mut trace);
+                let before = device_accesses();
+                crate::host::remove_after(at, &raw const ctx.surprise_removed);
+                trace.fail_sync = true;
+                op(ctx);
+                assert!(ctx.surprise_removed.load(Ordering::Acquire), "{name} {at}");
+                let pending = ctx.pre_gsp.pending_count();
+                if pending > 0 {
+                    assert_eq!(
+                        unsafe { reset_from_timeout(from_mut(ctx).cast()) },
+                        NtStatus::UNSUCCESSFUL.raw(),
+                        "{name} {at}"
+                    );
+                    assert_eq!(ctx.pre_gsp.pending_count(), pending, "{name} {at}");
+                }
+                trace.fail_sync = false;
+                trace.skip_routine = false;
+                assert_eq!(unsafe { reset_from_timeout(from_mut(ctx).cast()) }, 0);
+                assert_eq!(pre_gsp_lane(ctx, 3), (11, 11), "{name} {at}");
+                assert_eq!(pre_gsp_lane(ctx, 4), (21, 21), "{name} {at}");
+                assert_eq!(ctx.pre_gsp.pending_count(), 0);
+                assert!(trace.packets.is_empty(), "{name} {at}");
+                assert_eq!(device_accesses() - before, at, "{name} {at}");
+            });
+        }
+    }
+}
+
+#[test]
+fn pre_gsp_end_removed_propagates_sync_failure_and_retries() {
+    // Callback failure: pending fences and lanes stay intact until retry.
     with_adapter(|ctx| {
         let raw = pre_gsp_running_context(ctx);
         let mut trace = InterruptTrace::default();
         set_trace(ctx, &mut trace);
-        for fence in 1..=256u32 {
-            pre_gsp_submit(ctx, raw, fence, 16);
-        }
-        assert_eq!(ctx.pre_gsp.pending_count(), 256);
-        assert_eq!(ctx.pre_gsp.root_for_handle(0x55).unwrap().put, 256);
-        pre_gsp_preempt(ctx, 77);
+        pre_gsp_submit(ctx, raw, 11, 0);
+        pre_gsp_surprise(ctx);
+        let epoch = ctx.pre_gsp.reset_epoch().load(Ordering::Acquire);
+        trace.fail_sync = true;
+        assert_eq!(
+            unsafe { reset_from_timeout(from_mut(ctx).cast()) },
+            NtStatus::UNSUCCESSFUL.raw()
+        );
+        assert_eq!(ctx.pre_gsp.pending_count(), 1);
+        assert_eq!(pre_gsp_lane(ctx, 3), (11, 0));
+        assert_eq!(ctx.pre_gsp.reset_epoch().load(Ordering::Acquire), epoch);
         assert!(trace.packets.is_empty());
 
-        // Submission 257 cannot be admitted to the 256-entry completion
-        // queue. It is not issued to hardware; it is latched as a faulted
-        // completion and the lane advances so preemption can drain.
-        pre_gsp_submit(ctx, raw, 257, 16);
-        assert_eq!(ctx.pre_gsp.root_for_handle(0x55).unwrap().put, 256);
-        assert_eq!(ctx.pre_gsp.pending_count(), 256);
-        assert!(ctx.pre_gsp.overflow_pending());
-        assert_eq!(ctx.lanes[3 * 8].submitted.load(Ordering::Acquire), 257);
-
-        pre_gsp_consume(ctx, 256);
-        assert!(!unsafe { service_pre_gsp_completions(ctx) });
-        assert_eq!(trace.packets.len(), 258);
-        assert_eq!(trace.packets[0], [1, 1, 3, 0, 0, 0]);
-        assert_eq!(trace.packets[255], [1, 256, 3, 0, 0, 0]);
-        assert_eq!(trace.packets[256], [9, 257, 0, 0, 0, 0]);
-        assert_eq!(trace.packets[257], [2, 77, 257, 3, 0, 0]);
-        assert_eq!(ctx.lanes[3 * 8].completed.load(Ordering::Acquire), 257);
-        assert_eq!(ctx.lanes[3 * 8].submitted.load(Ordering::Acquire), 257);
-        assert!(!ctx.pre_gsp.overflow_pending());
+        trace.fail_sync = false;
+        assert_eq!(unsafe { reset_from_timeout(from_mut(ctx).cast()) }, 0);
         assert_eq!(ctx.pre_gsp.pending_count(), 0);
+        assert_eq!(pre_gsp_lane(ctx, 3), (11, 11));
+        assert_eq!(
+            ctx.pre_gsp.reset_epoch().load(Ordering::Acquire),
+            epoch.wrapping_add(1)
+        );
+        assert!(trace.packets.is_empty());
+        // A repeated reset is idempotent and notifies nothing.
+        assert_eq!(unsafe { reset_from_timeout(from_mut(ctx).cast()) }, 0);
+        assert_eq!(pre_gsp_lane(ctx, 3), (11, 11));
+        assert!(trace.packets.is_empty());
+    });
 
-        // The queue accepts work again after the drain, continuing the ring.
-        pre_gsp_submit(ctx, raw, 258, 16);
+    // Missing DxgkCbSynchronizeExecution: fail closed, then recover when the
+    // callback is present again.
+    with_adapter(|ctx| {
+        let raw = pre_gsp_running_context(ctx);
+        let mut trace = InterruptTrace::default();
+        set_trace(ctx, &mut trace);
+        pre_gsp_submit(ctx, raw, 11, 0);
+        pre_gsp_surprise(ctx);
+        let sync = ctx.dxgk_interface.dxgk_cb_synchronize_execution;
+        ctx.dxgk_interface.dxgk_cb_synchronize_execution = None;
+        let epoch = ctx.pre_gsp.reset_epoch().load(Ordering::Acquire);
+        assert_eq!(
+            unsafe { reset_from_timeout(from_mut(ctx).cast()) },
+            NtStatus::UNSUCCESSFUL.raw()
+        );
         assert_eq!(ctx.pre_gsp.pending_count(), 1);
-        assert_eq!(ctx.pre_gsp.root_for_handle(0x55).unwrap().put, 257);
-        unsafe { ctx.bar0_map.unmap() };
+        assert_eq!(pre_gsp_lane(ctx, 3), (11, 0));
+        assert_eq!(ctx.pre_gsp.reset_epoch().load(Ordering::Acquire), epoch);
+        assert!(trace.packets.is_empty());
+
+        ctx.dxgk_interface.dxgk_cb_synchronize_execution = sync;
+        assert_eq!(unsafe { reset_from_timeout(from_mut(ctx).cast()) }, 0);
+        assert_eq!(ctx.pre_gsp.pending_count(), 0);
+        assert_eq!(pre_gsp_lane(ctx, 3), (11, 11));
+        assert_eq!(
+            ctx.pre_gsp.reset_epoch().load(Ordering::Acquire),
+            epoch.wrapping_add(1)
+        );
+        assert!(trace.packets.is_empty());
+    });
+}
+
+/// The GPU has executed all work of both contexts.
+fn pre_gsp_finish_all(ctx: &mut WddmAdapterContext) {
+    for handle in [0x55, 0x66] {
+        let slot = ctx.pre_gsp.root_for_handle(handle).unwrap();
+        pre_gsp_fetch(ctx, handle, slot.put);
+        pre_gsp_release(ctx, handle, slot.issued);
+    }
+}
+
+#[test]
+fn pre_gsp_host_aperture_calls_of_a_removed_adapter_succeed_without_access() {
+    with_adapter(|ctx| {
+        publish_with_post_framebuffer(ctx);
+        pre_gsp_bind_presence(ctx);
+        let (aperture, pages) = ([2u32, 3], [4u64, 5]);
+        let mut map: DxgkArgMapCpuHostAperture = unsafe { core::mem::zeroed() };
+        map.segment_id = segments::LOCAL as u16;
+        map.number_of_pages = 2;
+        map.p_cpu_host_aperture_pages = aperture.as_ptr();
+        map.p_memory_segment_pages = pages.as_ptr();
+        let mut unmap: DxgkArgUnmapCpuHostAperture = unsafe { core::mem::zeroed() };
+        unmap.segment_id = segments::LOCAL as u16;
+        unmap.number_of_pages = 2;
+        unmap.p_cpu_host_aperture_pages = aperture.as_ptr();
+        let adapter = from_mut(ctx).cast();
+        // Mapped before the removal and unmapped after it, then both after.
+        assert_eq!(unsafe { dxgk_ddi_map_cpu_host_aperture(adapter, &map) }, 0);
+        pre_gsp_surprise(ctx);
+        let before = device_accesses();
+        let adapter = from_mut(ctx).cast();
+        assert_eq!(
+            unsafe { dxgk_ddi_unmap_cpu_host_aperture(adapter, &unmap) },
+            0
+        );
+        assert_eq!(unsafe { dxgk_ddi_map_cpu_host_aperture(adapter, &map) }, 0);
+        assert_eq!(
+            unsafe { dxgk_ddi_unmap_cpu_host_aperture(adapter, &unmap) },
+            0
+        );
+        assert_eq!(ctx.wddm_state.cpu_aperture_mapped_bytes(), 0);
+        assert_eq!(unsafe { dxgk_ddi_stop_device(from_mut(ctx).cast()) }, 0);
+        assert_eq!(device_accesses(), before);
     });
 }

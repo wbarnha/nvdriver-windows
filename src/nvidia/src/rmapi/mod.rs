@@ -3950,6 +3950,27 @@ pub fn fill_driver_caps_for_model(
     Ok(())
 }
 
+/// `DXGK_VIDSCHCAPS::HwQueuePacketCap` of the pre-GSP path: the most DMA
+/// packets Windows may queue to one node. The field holds up to 15; 14 is the
+/// largest value for which twice the cap on every node fits in the 256
+/// completion records with which work is issued.
+pub const HW_QUEUE_PACKET_CAP: u32 = 14;
+
+/// Reports [`HW_QUEUE_PACKET_CAP`] in a filled `DXGK_DRIVERCAPS`. SchedulingCaps
+/// is at +0x040 and the field takes its bits 7..=10 from WDDM 2.3 on
+/// (d3dkmddi.h); before that the bits are reserved.
+pub fn limit_hw_queue(out: &mut [u8], model: u32) -> Result<(), NvStatus> {
+    if model < 0x2300 {
+        return Err(NvStatus::NOT_SUPPORTED);
+    }
+    let field = out
+        .get_mut(0x040..0x044)
+        .ok_or(NvStatus::INVALID_ARGUMENT)?;
+    let caps = crate::le::idx::u32(field, 0) | (HW_QUEUE_PACKET_CAP << 7);
+    field.copy_from_slice(&caps.to_le_bytes());
+    Ok(())
+}
+
 /// Populates exact x64 WDK `DXGK_QUERYSEGMENTOUT4` (`DXGKQAITYPE_QUERYSEGMENT4 = 11`, `0x28` B)
 /// header. Keep both queries consistent with the 621.01 default at
 /// 0x141955ba9..be0 and 0x1419518f0. Segment IDs start at one.

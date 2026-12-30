@@ -765,8 +765,12 @@ range exceeding reported VRAM fails closed (`display_plan::Error`; mapped to
 fused-off skips acquisition), calls the callback at PASSIVE_LEVEL, records
 `PreGspDisp` `[state, status|width<<32, height|pitch<<32, physical]`, and stages
 the result in `WddmAdapterContext`. Calling Acquire claims POST display
-ownership; the existing
-`DxgkDdiStopDeviceAndReleasePostDisplayOwnership`/StopDevice path releases it.
+ownership; `DxgkDdiStopDeviceAndReleasePostDisplayOwnership` now refuses with
+`STATUS_NOT_SUPPORTED` (`PostRelNo`) behind an explicit false readiness gate
+because no verified current HPD/DDC connectivity source exists, leaving
+Dxgkrnl to call `StopDevice`; the ported target/mode helpers and read-only
+`post_display_current` preflight are tested for future handoff but never
+authorize a release while the gate is false.
 `PreGspRuntime::prepare_owned_with_display` appends the console range to the
 discovered WPR exclusions (with the fixed VGA aperture, up to six disjoint
 intervals are tracked), removes console/display ranges from the driver VRAM
@@ -858,6 +862,26 @@ passed; workspace lib 6148 passed / 164 ignored, miniport 530 passed, `.sys`
 874,496 bytes SHA-256
 `aace6b103a0bee91f63510ae7e60fc56a0ee3a28ab12a2639bbf0d763c1f87d4`, largest
 stack 1016 B, 0 SIMD.
+
+**Superseded 2026-12-30 (round-3 consolidation):** the unreadable-register
+fallbacks described in the entries below (`0x250000`, `0x290000` plus VGA extra,
+`0x350000`, `0x390000`) were removed: any fallback could be smaller than the
+derived reservation, so a driver allocation could land inside the display
+reservation. The current implementation has distinct diagnostics: an unreadable
+`0x619f04` or `0x2a78` fails publication with `StageFError::Display(9)`
+(`Error::UnreadableRegister`), while readable inputs whose derived/checked
+reservation fails (including the aligned reserved region reaching 1 MiB) fail
+with `Display(6)` (`Error::ReservedRegion`) or `Display(2)`/`Display(4)` for
+overflow/VRAM insufficiency. No fallback range exists. Reference combined
+reservations on 2 GiB and 4 GiB cards: `0x2a0000` with zero VGA extra, `0x2e0000`
+with 256 KiB (`0x40000`), `0x330000` with `0x90000` (reserved `0xf0000`, below
+the 1 MiB limit); `0xa0000` or `0xf0000` VGA extra reaches reserved
+`0x100000`/`0x150000` and fails `Display(6)`. `display_plan`, `gp106` and
+`placement` use checked arithmetic for the VGA-extra megabyte rounding, hidden
+BAR2 bytes and `init_reserved` top; the tests cover 2/4 GiB, hidden windows
+through 0x40000 entries (20 tables, combined `0x2b0000`), all reference VGA
+extras, overflow, WPR/VPR and overlapping/adjacent exclusions, and real driver
+allocations never intersecting the display reservation.
 
 **Stage F GP106/Pascal reserved-region derivation landed (`gp106.rs`,
 `display_plan.rs`, `stage_f.rs`, `[V]` host-tested behind `Trial\PreGspPublish`):**
@@ -1231,6 +1255,14 @@ BAR1 host-aperture table owner / host-aperture DDIs
 must not be enabled on the dock until the hardware test plan's prerequisite stages are
 reviewed.
 
+**Superseded 2026-12-30** (submission and completion in the paragraph above):
+both `DxgkDdiSubmitCommand` and `DxgkDdiSubmitCommandVirtual` take the pre-GSP
+path, and Windows uses the virtual one for user and paging work because every
+node reports GpuMmu support. Each submission appends a release entry that waits
+for idle and writes a per-channel completion semaphore; a fence completes when
+that semaphore reaches its payload, not when `GP_GET` advances. See
+`reports/gp107-pregsp-review-2026-12-30.md`, "Third review".
+
 ## 4. Stage gates and logging
 
 `PreGspStage` (`Card=0`, `Firmware=1`, `HardwareBoot=2`, `Inputs=3`) and `PreGspStop` codes
@@ -1274,16 +1306,21 @@ failure `[0, 15, detail, 0]` (`ERR_ENGINE = 15`; detail 1-6 cache state, `0x10` 
 discovery, `0x1_0000 | NvStatus` inventory, `0x20` no graphics engine, `0x21` duplicate
 graphics engine), `PreGspDisp` (state 0 unreadable fuse failure, 1 callback absent, 2
 display fused off, 3 `[status|width<<32, height|pitch<<32, physical]`), `PreGspCons`
-(`[1, start, end, bytes]` or `[0, detail, 0, 0]`), `PreGspVga` (tag 1 `[raw_0x619f04,
-extra_bytes, 0]` or tag 0 `[raw, 0x100000, 0]`), `PreGspResv` (tag 1
-`[reserved_base, reserved_size, hidden_bytes]` for the derived GP106/Pascal
-reserved region, or tag 0 `[raw_2a78, vga_unreadable|detail, 0]` on unreadable
-fallback/derivation failure), `PreGspHeap` (tag 1 `[ltc_count, comptag_bytes,
-heap_lower_bound]` from `0x12006c`/`0x17e3f4`, or tag 0 `[raw_ltc,
-raw_geometry, 0/1]`; diagnostic only), `PreGspDispRes` (`[1, start, end, bytes]` for the
-Pascal EVO top-of-VRAM reservation: derived reserved region + ISO heap
-`0x240000`, or fallback `0x250000` + VGA extra; tag 0 `[0, detail, 0, 0]`
-including detail 6), `PreGspUuid` (`[1, uuid_lo, uuid_hi, 0]` or
+(`[1, start, end, bytes]` or tag 0 `[detail, 0, 0, 0]`), `PreGspVga` (when
+display is on: tag 1 `[raw_0x619f04, extra_bytes, 0]` for a readable register,
+tag 0 `[raw, 0, 0]` when unreadable, or tag 0 `[raw, 0, detail]` on checked
+overflow), `PreGspResv` (tag 1 `[reserved_base, reserved_size, hidden_bytes]`
+for the derived GP106/Pascal reserved region; tag 0 `[raw_2a78, vga_unreadable,
+9]` when either essential register is unreadable, which fails publication as
+`Display(9)`; tag 0 `[raw_2a78, detail, 0]` on derivation failure, detail 6 for
+the 1 MiB reserved-region refusal, 2 overflow or 4 outside VRAM), `PreGspHeap`
+(tag 1 `[ltc_count, comptag_bytes, heap_lower_bound]` from
+`0x12006c`/`0x17e3f4`, or tag 0 `[raw_ltc, raw_geometry, 0]` unreadable /
+`[raw_ltc, raw_geometry, 1]` derivation failure; diagnostic only),
+`PreGspDispRes` (tag 1 `[start, end, bytes, 0]` for the Pascal EVO top-of-VRAM
+reservation: derived reserved region + ISO heap `0x240000`; tag 0
+`[detail, 0, 0, 0]` on failure, with detail 9 for unreadable registers and 6
+for the reserved-region limit), `PreGspUuid` (`[1, uuid_lo, uuid_hi, 0]` or
 `[0, 0, 0, 0]`), `PreGspIntr` `[intr_trial_on, bar1_bound, host_present, 16]`,
 `PreGspIntrCfg` (with `Trial\PreGspIntr`: `[1, gr_bit, ce_mask | nonstall<<32, stall |
 rearm<<32 | vector_mask<<40]` or `[0, detail, 0, 0]`), `PreGspIntrEn` (completion-thread
@@ -1310,16 +1347,21 @@ without a host aperture; restore failure `[0, previous_block, previous_userd, 0]
 `HostApUnmap` (first 24 calls: `[first_aperture_page, count, 0, 0]`) and
 `HostApMapErr`/`HostApUnmapErr` on a rejected run or BAR1 invalidate failure,
 `PreGspRoot` (per-context root shim result `[1, h_context, root_pa, shim_fb]` or
-`[0, code, detail, 0]`; with GR ownership, GR context copy/header/map failures log code 6
-detail 7/8, and a TLB flush failure logs code 6 detail `0x1000 | low12(NvStatus)`),
+tag 0 `[code, detail, 0, 0]`; with GR ownership, GR context copy/header/map failures log code 6
+detail 7/8, and a TLB flush failure logs code 6 detail `0x1000 | low12(NvStatus)`;
+a failed root replacement is aborted/retired and logs `PreGspHeld` if the
+channel cannot be stopped),
 `PreGspGrCtx` (with `Trial\PreGspGrOwn`: tag 1 `[channel, gr_ctx_fb, gr_ctx_va]` on a
 published SetRootPageTable), `PreGspRunlist` (success `[1, entries, runlist_fb, 0]`, failure
-`[0, code<<32 | detail, 0, 0]`), `PreGspSub` (success `[1, fence<<32 | channel, put, va]`,
-zero-length `[2, fence<<32 | channel, 0, 0]`, failure `[0, code<<32 | detail, fence, va]`),
-`PreGspChan` (channel bind `[1, channel, instance_fb, h_context]`, unbind/release `[0,
-channel, instance_fb, h_context]`, or `[u64::MAX, code, detail, h_context]` on failure),
-`PreGspTlb` `[nv_status, h_context, start_va, end_va]` on a failed Pascal per-PDB or global
-fallback TLB invalidate, and, on stop/remove, `PreGspUnpub` `[fb_bytes, local_bytes, 0, 0]`. `PreGspStageC` tag 4 records a pool
+`[0, code<<32 | detail, 0, 0]`), `PreGspSub` (success `[1, fence<<32 | channel, put, va]`
+for a hardware submission, zero-length `[2, fence<<32 | channel, 0, 0]`, failure
+`[0, code<<32 | detail, fence, va]`; paging buffers with commands and stock
+GPFIFO lists fault closed), `PreGspChan` (channel bind `[1, channel, instance_fb,
+h_context]`, unbind/release `[0, channel, instance_fb, h_context]`, or
+`[u64::MAX, code, detail, h_context]` on failure), `PreGspTlb` `[nv_status,
+h_context, start_va, end_va]` on a failed Pascal per-PDB or global fallback TLB
+invalidate, `PostRelNo` `[target_id, 0/2, 0, 0]` when POST-display release
+refuses, and, on stop/remove, `PreGspUnpub` `[fb_bytes, local_bytes, 0, 0]`. `PreGspStageC` tag 4 records a pool
 allocation failure for the Stage C prepared set; tag 3 records preparation errors. Absent the
 explicit `Trial\PreGspPublish` gate none of these changes the Code 43 result; with that gate
 present and its preconditions met the adapter is published, otherwise it remains fail-closed to
@@ -1328,6 +1370,41 @@ Code 43. The first-hardware-test procedure, safety envelope and rollback runbook
 `PreGspStage`/stop pair and
 klog receipt before the next stage is attempted; every stage refuses if its precondition or
 completion token is missing.
+
+**Round-3 consolidation (2026-12-30, host-tested `[V]` only):** the
+authoritative branch `fix/gp107-pregsp-review-round-3` consolidates the
+concurrent round-3 implementations while preserving
+`fix/gp107-pregsp-review-round-3-opencode` unchanged for comparison. The
+release-semaphore completion path is retained as primary and independently
+verified at the encoding, payload/wrap, two-entry GPFIFO accounting, channel
+lifetime, completion/preemption, reset-quiescence and teardown boundaries;
+`GP_GET` is never treated as execution completion, and live hardware execution
+remains behind the absent `Trial\PreGspPublish` readiness gate (release
+behavior is host-tested, not silicon-verified). Root replacement uses one claim
+model plus `abort_root_replacement` on every failed transition (stop/quarantine,
+retire ownership, preserve shared tables, retain GPU-visible pages, recover on a
+later complete replacement) with injected failure tests instead of a parallel
+transition enum. Display reservations distinguish unreadable registers
+(`Display(9)`) from invalid/1 MiB derivations (`Display(6)`), use checked
+arithmetic and the values above. POST-display release retains conservative
+refusal behind a permanently false readiness gate and never treats cached child
+state as current connectivity; the ported target/mode helpers and
+`post_display_current` preflight are tested. Removed-adapter reset propagates
+failed synchronized retirement and retains pending records/epoch for retry (no
+fence rewind, no device access after removal). The installer resolves each
+verified adapter's exact class key (`DEVPKEY_Device_Driver` or
+`Enum\<InstanceId>\Driver`), validates all intended destinations before writing,
+and preserves all start/Code 43/restart gates (37 mocked cases). See
+`reports/gp107-pregsp-review-2026-12-30.md`, "Round 3 consolidation".
+
+Consolidated validation (`target\validate-after-consolidation.log`): **ALL 6/6
+validation gates passed**; workspace lib 6155 passed / 164 ignored, release
+miniport 581 passed, Python stage-Pascal 31 tests (1 skipped) and
+install-driver 37 cases, release `.sys` 915,968 bytes SHA-256
+`032bea0d8d4b0bad3471cd153794b49ae7195ee30dc248261de353bdc251c9c8`, PE gate
+`passed: true`, largest stack 904 B, 0 SIMD, 0 errors (only the pre-existing
+`LNK4216` linker-info warning). Consolidated commits: `8b45be3`
+(kernel/core/tests), `36ec8cb` (tools), documentation on top.
 
 ## 5. Verification plan
 

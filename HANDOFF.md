@@ -4,6 +4,30 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-30 - GP107 pre-GSP, round-3 consolidation (branch `fix/gp107-pregsp-review-round-3`, host work only)
+
+- Authoritative branch `fix/gp107-pregsp-review-round-3` stays the branch of record, starting at `c05035b` (round 2 + `feat/gp107-pregsp` `1e1538d` integrated). Consolidated commits: `8b45be3` (kernel/core/tests), `36ec8cb` (tools), documentation on top. Alternative `fix/gp107-pregsp-review-round-3-opencode` (`c95b18e`) preserved unchanged for comparison; no wholesale merge or cherry-pick, no force-push.
+- Kept/merged: release-semaphore completion as primary (host-tested only; `GP_GET` never retires a hardware fence; two-entry GPFIFO, WFI scope ALL + system membar + semaphore release, 64 release slots skipping all-ones, wrap-aware payloads; ring-wrap/full-ring and unpublish-retains-pending tests); single claim-based root ownership plus `abort_root_replacement` on every failed `SetRootPageTable` path (stop/quarantine, retire ownership, preserve shared tables, retain GPU-visible pages, later replacement recovers; `ROOT_FAIL_*` injection tests); checked display reservation arithmetic with distinct `Display(9)` for unreadable `0x619f04`/`0x2a78` vs `Display(6)` for invalid/1 MiB derivation (reference `0x2a0000` / `0x2e0000` / `0x330000`, `0xa0000` refused, 2/4 GiB tested, no fallback); removed-adapter reset propagating failed/missing synchronized commit (`RstTmoWhy` 5/UNSUCCESSFUL, pending records and epoch retained, no fence rewind, no device access after removal); installer exact device-to-class-key targeting (`DEVPKEY_Device_Driver` or `Enum\<InstanceId>\Driver`) with all intended destinations validated before writing (37 mocked cases); POST-display release kept conservatively refused behind a false readiness gate with ported target/mode/preflight helpers and tests; authoritative virtual submissions and Pascal paging TLB invalidates retained.
+- Safety/readiness: `Trial\PreGspPublish` remains absent on installed systems and was not enabled; release-semaphore completion is host-tested only, not silicon-verified. No driver install, VM, live GPU, registry, Secure Boot, BitLocker, HVCI or testsigning change; Option B remains paused.
+- Still open: no paging engine (paging buffers with commands fault), 8 channels and about 32 root lifetimes per publication, no verified Pascal engine reset (hung engine ends in bugcheck 0x116), no verified HPD/DDC path for POST handoff, machine-local INF UMD values, `PreGspHeap` diagnostic-only lower bound.
+- [V] offline only. `target\validate-after-consolidation.log`: `tools\validate_all.ps1` with LLVM on `PATH` **ALL 6/6 GATES PASSED**; workspace lib 6155 passed / 164 ignored, release miniport 581 passed, Python stage-Pascal 31 tests (1 skipped) / install-driver 37 cases, release `.sys` 915,968 bytes SHA-256 `032bea0d8d4b0bad3471cd153794b49ae7195ee30dc248261de353bdc251c9c8`, PE gate `passed: true`, largest stack 904 B, 0 SIMD, 0 errors (only pre-existing LNK4216 linker-info warning).
+- Details: `reports/gp107-pregsp-review-2026-12-30.md` ("Round 3 consolidation"), `reports/gp107-pregsp-plan-2026-12-28.md`, `reports/pascal-pregsp-design-2026-12-28.md`, `reports/gtx1050-hardware-test-plan-2026-12-29.md`, `reports/gtx1050-option-b-runbook-2026-12-30.md`, `reports/gtx1050-gaming-roadmap-2026-12-28.md`.
+
+## 2026-12-30 · GP107 pre-GSP, third review: six findings (branch `fix/gp107-pregsp-review-round-3`, host work only)
+
+- Base: round 2 merged with `feat/gp107-pregsp` `1e1538d`.
+- Fixed: completion from a channel release semaphore instead of `GP_GET` (unverified on silicon), stale root claim, display fallback (publication now fails on an unreadable `0x619f04`/`0x2a78`), surprise-removal reset, installer adapter isolation, virtual submissions on the pre-GSP path, Pascal TLB invalidate for paging.
+- POST display release now returns `STATUS_NOT_SUPPORTED`; on UEFI-only systems a PnP stop then needs a reboot.
+- Still open: no paging engine (copy or fill paging buffers fault), 8 channels and about 32 root lifetimes per publication, no Pascal engine reset. Not ready for `Trial\PreGspPublish`.
+- [V] offline only. `tools\validate_all.ps1` passed 6/6 on `windows-latest` CI at `58c06f6` (run `52818613080`). Details and counts: `reports/gp107-pregsp-review-2026-12-30.md`, "Third review".
+
+## 2026-12-30 · GP107 pre-GSP, second review: seven findings (branch `fix/gp107-pregsp-review-round-2` on `ab0a70b`, host work only)
+
+- Fixed: POST display structure overrun, reserved VRAM visible to Windows, engine reset and adapter reset contracts, submissions to a channel whose shutdown failed, lost faults after several overflows, hardware access after surprise removal, UMD wiring beside an expected Code 43.
+- Reporting changes Windows sees: invalid memory ranges in the local segment, `HwQueuePacketCap` 14, `QueryEngineStatus` not responsive after 2 s without progress.
+- Still open: no Pascal engine reset (a hung engine ends in bugcheck 0x116), completions rely on `GP_GET`, and the 32 root tables can run out in a long session (fails closed).
+- [V] offline only. Details, counts and the checks not run: `reports/gp107-pregsp-review-2026-12-30.md`, "Second review". Before any VM run: `tools\validate_all.ps1` on Windows.
+
 ## 2026-12-26 · GPU PDI: `GPU_GET_INFO_V2` indices 0x23 / 0x24 from the GB202 register pair (issue #157, trial build 20.0.16.2633, host work only)
 
 - **Symptom [T]:** `nvidia-smi -q` prints "GPU PDI: Invalid Argument" on nvdriver; the firmware answers the whole control with 0x1f when the list names 0x23 / 0x24. Stock returns `0x876bb717` / `0x4396bf1b` on this card.

@@ -37,6 +37,22 @@ pub fn trace_event(op: u8, address: usize) {
         }
     });
 }
+/// One read or write that reaches a mapped BAR.
+pub fn device_access() {
+    DEVICE_ACCESSES.set(DEVICE_ACCESSES.get() + 1);
+    let (left, removed) = REMOVE_AFTER.get();
+    if left == 1 {
+        // SAFETY: the test keeps the flag alive while the countdown runs.
+        unsafe { &*removed }.store(true, Ordering::Release);
+    }
+    REMOVE_AFTER.set((left.saturating_sub(1), removed));
+}
+
+/// Sets `removed` during the `count`th device access from now.
+pub fn remove_after(count: u64, removed: *const core::sync::atomic::AtomicBool) {
+    REMOVE_AFTER.set((count, removed));
+}
+
 pub fn trace_begin() {
     TRACE.with_borrow_mut(|t| *t = Some(std::vec::Vec::new()))
 }
@@ -52,6 +68,8 @@ std::thread_local! {
     static TRACE:core::cell::RefCell<Option<std::vec::Vec<Event>>>=const {core::cell::RefCell::new(None)};
     // Queue waits must advance only with reads from this fixture's thread.
     static INTERRUPT_TIME: core::cell::Cell<u64> = const {core::cell::Cell::new(0)};
+    pub(crate) static DEVICE_ACCESSES: core::cell::Cell<u64> = const {core::cell::Cell::new(0)};
+    static REMOVE_AFTER: core::cell::Cell<(u64, *const core::sync::atomic::AtomicBool)> = const {core::cell::Cell::new((0, core::ptr::null()))};
     static TEST_TICKS: core::cell::Cell<i64> = const {core::cell::Cell::new(0)};
     pub(crate) static QPC_STEP: core::cell::Cell<i64> = const {core::cell::Cell::new(0)};
     pub(crate) static QPC_READS: core::cell::Cell<u64> = const {core::cell::Cell::new(0)};

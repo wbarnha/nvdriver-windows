@@ -467,10 +467,7 @@ fn stage_f_plan_uses_probe_vram_and_bar1() {
         pages: 0x400,
     };
     let seg = stage_f_segments(&mapped, 256 << 20, Some(host)).expect("segment preview");
-    assert_eq!(
-        seg.local_bytes,
-        (4 << 30) - nv_win_core::gpu::pre_gsp::wddm_plan::VGA_DISPLAY_BYTES
-    );
+    assert_eq!(seg.local_bytes, 4 << 30);
     assert_eq!(seg.aperture_bytes, 8 << 30);
     assert_eq!(seg.host_aperture, Some(host));
     assert_eq!(
@@ -486,7 +483,7 @@ fn stage_f_plan_uses_probe_vram_and_bar1() {
     .unwrap();
     assert_eq!(
         u64::from_le_bytes(descriptor[0x10..0x18].try_into().unwrap()),
-        (4 << 30) - nv_win_core::gpu::pre_gsp::wddm_plan::VGA_DISPLAY_BYTES
+        4 << 30
     );
     assert_eq!(
         u64::from_le_bytes(descriptor[0x28..0x30].try_into().unwrap()),
@@ -496,8 +493,20 @@ fn stage_f_plan_uses_probe_vram_and_bar1() {
         u32::from_le_bytes(descriptor[0..4].try_into().unwrap()) & 0x2000,
         0x2000
     );
+    // Types 2 and 5 cannot carry the invalid VGA range.
+    for (q_type, stride) in [(2u32, 0x38usize), (5, 0x48)] {
+        let mut output = std::vec![0u8; stride * 2];
+        let status = unsafe {
+            crate::dxgk::write_pre_gsp_segments(&seg, q_type, output.as_mut_ptr(), stride, 2)
+        };
+        assert_eq!(status, NtStatus::NOT_SUPPORTED.raw(), "type {q_type}");
+    }
     // The dxgk pre-GSP writer publishes the same descriptor bytes for types
     // 2, 5 and 11 without the R620 coherent-aperture path.
+    let seg = nv_win_core::gpu::pre_gsp::wddm_plan::SegmentPlan {
+        invalid: nv_win_core::gpu::pre_gsp::wddm_plan::ExcludedRanges::new(),
+        ..seg
+    };
     for (q_type, stride) in [(2u32, 0x38usize), (5, 0x48), (11, 0x58)] {
         let mut output = std::vec![0u8; stride * 2];
         let status = unsafe {
@@ -612,11 +621,20 @@ fn stage_f_plan_excludes_discovered_wpr_and_vga_display_ranges() {
         plan.memory.excluded_bytes,
         wddm_plan::VGA_DISPLAY_BYTES + 0x4_0000 + 0x4_0000 + 0x10_0000
     );
+    assert_eq!(plan.segments.local_bytes, 3840 << 20);
     assert_eq!(
-        plan.segments.local_bytes,
-        (3840 << 20) - wddm_plan::VGA_DISPLAY_BYTES - 0x4_0000 - 0x4_0000 - 0x10_0000
+        plan.segments.invalid.ranges(),
+        &[
+            wddm_plan::VGA_DISPLAY_RANGE,
+            excluded[0],
+            excluded[1],
+            excluded[2],
+        ]
     );
-    assert!(plan.segments.local_bytes < (3840 << 20));
+    assert_eq!(
+        plan.memory.windows_local_upper_bound,
+        (3840 << 20) - plan.memory.excluded_bytes
+    );
 }
 
 /// Exercises the gated PRAMIN upload against the flat synthetic BAR0 mapping:
@@ -793,7 +811,7 @@ fn gr_own_prepare_reserves_combined_lease_and_uploads_tables() {
     )
     .unwrap();
     let mut runtime = crate::stage_f::PreGspRuntime::default();
-    runtime.activate(plan, owner).unwrap();
+    runtime.activate(&plan, owner).unwrap();
     let free_before = std::vec::Vec::from(runtime.owner_free_ranges());
     host::use_distinct_phys(true);
     let mut prepared = gr_own_prepare(&pack, 0x137, &mut runtime).expect("persistent GR prepare");
