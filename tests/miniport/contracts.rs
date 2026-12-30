@@ -5016,7 +5016,7 @@ fn post_display_interface_tail_needs_version_and_extent_and_fuse_gates_discovery
         ctx.acquire_post_display = Some(acquire_post_probe);
         ctx.dxgk_interface.device_handle = 0x1234usize as Pvoid;
         // Mock BAR0 starts zero: display fuse bit 0 clear (display present).
-        unsafe { pre_gsp_post_display(ctx) }.expect("display fuse readable");
+        assert_eq!(unsafe { pre_gsp_post_display(ctx) }, Ok(true));
         let info = ctx.post_display;
         assert_eq!(
             (info.width, info.height, info.pitch, info.color_format),
@@ -5031,7 +5031,7 @@ fn post_display_interface_tail_needs_version_and_extent_and_fuse_gates_discovery
             1,
         );
         ctx.acquire_post_display = Some(acquire_post_fail_probe);
-        assert_eq!(unsafe { pre_gsp_post_display(ctx) }, Ok(()));
+        assert_eq!(unsafe { pre_gsp_post_display(ctx) }, Ok(false));
         assert!(ctx.post_display.absent());
 
         // Unreadable fuse fails closed.
@@ -5051,7 +5051,7 @@ fn post_display_interface_tail_needs_version_and_extent_and_fuse_gates_discovery
             nv_win_core::gpu::display::profile::REG_FUSE_STATUS_OPT_DISPLAY,
             0,
         );
-        assert_eq!(unsafe { pre_gsp_post_display(ctx) }, Ok(()));
+        assert_eq!(unsafe { pre_gsp_post_display(ctx) }, Ok(true));
         assert!(ctx.post_display.absent());
         unsafe { ctx.bar0_map.unmap() };
     });
@@ -5153,6 +5153,7 @@ fn pre_gsp_stage_f_excludes_post_display_console_range_and_fails_closed() {
         color_format: 22,
         physical_address: BAR1_PA + 0x0100_0000,
     };
+    let internal = nv_win_core::gpu::pre_gsp::display_plan::pascal_evo_internal_display_bytes();
     let (plan, _owner) = PreGspRuntime::prepare_owned_with_display(
         &mut mapped,
         BAR1_BYTES,
@@ -5161,18 +5162,20 @@ fn pre_gsp_stage_f_excludes_post_display_console_range_and_fails_closed() {
         wddm_plan::GP107_RESERVED_BYTES,
         BAR1_PA,
         Some(&info),
+        true,
     )
     .unwrap();
     assert_eq!(
         plan.memory.excluded_bytes,
-        wddm_plan::VGA_DISPLAY_BYTES + 0x7f_0000
+        wddm_plan::VGA_DISPLAY_BYTES + internal + 0x7f_0000
     );
     assert_eq!(
         plan.segments.local_bytes,
-        (3840 << 20) - wddm_plan::VGA_DISPLAY_BYTES - 0x7f_0000
+        (3840 << 20) - wddm_plan::VGA_DISPLAY_BYTES - internal - 0x7f_0000
     );
 
-    // POST framebuffer in system memory (outside BAR1) adds no VRAM exclusion.
+    // POST framebuffer in system memory (outside BAR1) adds no console range,
+    // but display-present still reserves the Pascal EVO internal display range.
     let system = PostDisplayInfo {
         physical_address: 0x1_0000_0000,
         ..info
@@ -5185,6 +5188,24 @@ fn pre_gsp_stage_f_excludes_post_display_console_range_and_fails_closed() {
         wddm_plan::GP107_RESERVED_BYTES,
         BAR1_PA,
         Some(&system),
+        true,
+    )
+    .unwrap();
+    assert_eq!(
+        plan.memory.excluded_bytes,
+        wddm_plan::VGA_DISPLAY_BYTES + internal
+    );
+
+    // Fused-off/headless display: no internal display reservation.
+    let (plan, _owner) = PreGspRuntime::prepare_owned_with_display(
+        &mut mapped,
+        BAR1_BYTES,
+        16 << 30,
+        None,
+        wddm_plan::GP107_RESERVED_BYTES,
+        BAR1_PA,
+        Some(&system),
+        false,
     )
     .unwrap();
     assert_eq!(plan.memory.excluded_bytes, wddm_plan::VGA_DISPLAY_BYTES);
@@ -5200,6 +5221,7 @@ fn pre_gsp_stage_f_excludes_post_display_console_range_and_fails_closed() {
             wddm_plan::GP107_RESERVED_BYTES,
             BAR1_PA,
             Some(&bad),
+            true,
         ),
         Err(crate::stage_f::StageFError::Display(1))
     ));
@@ -5215,6 +5237,7 @@ fn pre_gsp_stage_f_excludes_post_display_console_range_and_fails_closed() {
             0,
             BAR1_PA,
             Some(&info),
+            true,
         ),
         Err(crate::stage_f::StageFError::Display(4))
     ));

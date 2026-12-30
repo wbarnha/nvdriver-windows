@@ -4277,13 +4277,15 @@ pub(crate) fn complete_pre_gsp_gpu_init(rm_server: &mut RmServer, bar0: &impl Mm
 /// interface exposes `DxgkCbAcquirePostDisplayOwnership` (+0xd8), the callback
 /// reports the current POST framebuffer. A non-success callback status means
 /// no representable POST framebuffer (no console VRAM reservation); an
-/// unreadable display fuse fails closed. Calling Acquire claims POST display
-/// ownership; `DxgkDdiStopDeviceAndReleasePostDisplayOwnership` releases it
-/// during the existing StopDevice path.
+/// unreadable display fuse fails closed. Returns whether display is fused on
+/// (true) so Stage F can apply the Pascal EVO internal display reservations;
+/// fused-off returns false. Calling Acquire claims POST display ownership;
+/// `DxgkDdiStopDeviceAndReleasePostDisplayOwnership` releases it during the
+/// existing StopDevice path.
 #[inline(never)]
 unsafe fn pre_gsp_post_display(
     ctx: &mut WddmAdapterContext,
-) -> Result<(), crate::stage_f::StageFError> {
+) -> Result<bool, crate::stage_f::StageFError> {
     ctx.post_display = nv_win_core::gpu::pre_gsp::display_plan::PostDisplayInfo::default();
     let fuse = MmioAccess::read32(
         &ctx.bar0_map,
@@ -4295,11 +4297,11 @@ unsafe fn pre_gsp_post_display(
     }
     if !nv_win_core::gpu::display::DisplayProfile::is_fused_enabled(fuse) {
         klog::record(b"PreGspDisp", 2, 0, 0, u64::from(fuse));
-        return Ok(());
+        return Ok(false);
     }
     let Some(acquire) = ctx.acquire_post_display else {
         klog::record(b"PreGspDisp", 1, 0, 0, u64::from(fuse));
-        return Ok(());
+        return Ok(true);
     };
     let mut raw = DxgkDisplayInformation::default();
     let status = unsafe { acquire(ctx.dxgk_interface.device_handle, &mut raw) };
@@ -4311,7 +4313,7 @@ unsafe fn pre_gsp_post_display(
         raw.physical_address,
     );
     if status < 0 {
-        return Ok(());
+        return Ok(true);
     }
     ctx.post_display = nv_win_core::gpu::pre_gsp::display_plan::PostDisplayInfo {
         width: raw.width,
@@ -4320,7 +4322,7 @@ unsafe fn pre_gsp_post_display(
         color_format: raw.color_format,
         physical_address: raw.physical_address,
     };
-    Ok(())
+    Ok(true)
 }
 
 /// Stage F pre-GSP publication attempt, gated by `Trial\PreGspPublish`.
@@ -4382,16 +4384,19 @@ unsafe fn pre_gsp_publish(
                 | (u64::from(ctx.pregsp_intr.vector_mask()) << 40),
         );
     }
-    if let Err(error) = unsafe { pre_gsp_post_display(ctx) } {
-        klog::record(
-            b"PreGspPub",
-            0,
-            u64::from(error.code()),
-            u64::from(error.detail()),
-            0,
-        );
-        return NtStatus::NOT_SUPPORTED.raw();
-    }
+    let display_present = match unsafe { pre_gsp_post_display(ctx) } {
+        Ok(present) => present,
+        Err(error) => {
+            klog::record(
+                b"PreGspPub",
+                0,
+                u64::from(error.code()),
+                u64::from(error.detail()),
+                0,
+            );
+            return NtStatus::NOT_SUPPORTED.raw();
+        }
+    };
     let (plan, owner) = match crate::stage_f::PreGspRuntime::prepare_owned_with_display(
         &mut ctx.bar0_map,
         ctx.bar1_size,
@@ -4400,6 +4405,7 @@ unsafe fn pre_gsp_publish(
         reserved,
         ctx.bar1_pa,
         Some(&ctx.post_display),
+        display_present,
     ) {
         Ok(value) => value,
         Err(error) => {

@@ -19,6 +19,18 @@ pub const CONSOLE_ALIGN_BYTES: u64 = 0x10000;
 pub const MAX_DISPLAY_DIMENSION: u32 = 16_384;
 pub const MAX_DISPLAY_PITCH: u32 = 1 << 20;
 
+/// Pascal EVO display-instance memory (`DisplayInstanceMemory+0x48`,
+/// `_nv037477rm` / GM107 `memmgrPreInitReservedMemory_GM107`): 64 KiB.
+pub const PASCAL_EVO_DISPLAY_INSTANCE_BYTES: u64 = 0x1_0000;
+/// Pascal EVO display heads (`OBJDISP+0x438`, `EVO_MAX_HEADS` / Pascal
+/// `DisplayProfile::max_heads`).
+pub const PASCAL_EVO_DISPLAY_HEADS: u32 = 4;
+/// ISO internal-heap reservation inputs from `_nv043815rm`:
+/// `up(((heads << 19) + 0x4_0000), 0x1_0000)`.
+pub const ISO_HEAP_BASE_BYTES: u32 = 0x4_0000;
+pub const ISO_HEAP_PER_HEAD_BYTES: u32 = 0x8_0000;
+pub const INTERNAL_DISPLAY_ALIGN_BYTES: u64 = 0x1_0000;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     /// Active POST display information has zero/invalid geometry or format.
@@ -29,6 +41,40 @@ pub enum Error {
     OutsideBar1,
     /// Framebuffer range maps inside BAR1 but exceeds the reported frame buffer.
     OutsideFramebuffer,
+}
+
+/// ISO heap reservation (`_nv043815rm`) for a display engine with `heads`
+/// heads, rounded up to 64 KiB exactly like the GP106/Pascal placement model.
+pub const fn pascal_evo_iso_heap_bytes(heads: u32) -> u64 {
+    let raw = heads
+        .wrapping_mul(ISO_HEAP_PER_HEAD_BYTES)
+        .wrapping_add(ISO_HEAP_BASE_BYTES) as u64;
+    raw.wrapping_add(INTERNAL_DISPLAY_ALIGN_BYTES - 1) & !(INTERNAL_DISPLAY_ALIGN_BYTES - 1)
+}
+
+/// Total Pascal EVO internal display reservation: 64 KiB display-instance
+/// memory plus the 4-head ISO heap (`0x24_0000`), i.e. `0x25_0000`.
+pub const fn pascal_evo_internal_display_bytes() -> u64 {
+    PASCAL_EVO_DISPLAY_INSTANCE_BYTES + pascal_evo_iso_heap_bytes(PASCAL_EVO_DISPLAY_HEADS)
+}
+
+/// Conservative top-of-VRAM range covering the Pascal EVO display-instance and
+/// ISO-heap reservations. Stock GP106 placement puts DisplayInstanceMemory at
+/// the top of the reserved region with BAR page tables below it and the ISO
+/// heap in the internal heap; without those placement inputs this model
+/// reserves one contiguous top range of the exact total size for the WDDM
+/// budget and driver-heap exclusion. NvDisplay's `NV_PDISP_VGA_WORKSPACE_BASE`
+/// (`0x625f04`) is not derived for Pascal EVO (EVO display, not NvDisplay), so
+/// no separate VGA-workspace range is added here.
+pub fn pascal_evo_internal_display_range(fb_bytes: u64) -> Result<Range, Error> {
+    let bytes = pascal_evo_internal_display_bytes();
+    if fb_bytes < bytes {
+        return Err(Error::OutsideFramebuffer);
+    }
+    Ok(Range {
+        start: fb_bytes - bytes,
+        end: fb_bytes,
+    })
 }
 
 /// Subset of WDDM `DXGK_DISPLAY_INFORMATION` needed to derive a VRAM range.
@@ -177,6 +223,26 @@ mod tests {
             display(1920, 1080, 7680, BAR1_PA + BAR1_BYTES)
                 .vram_range(BAR1_PA, BAR1_BYTES, FOUR_GIB),
             Ok(None)
+        );
+    }
+
+    #[test]
+    fn pascal_evo_internal_display_reservations_cover_instance_and_iso_heap() {
+        assert_eq!(pascal_evo_iso_heap_bytes(0), 0x4_0000);
+        assert_eq!(pascal_evo_iso_heap_bytes(1), 0xc_0000);
+        assert_eq!(pascal_evo_iso_heap_bytes(4), 0x24_0000);
+        assert_eq!(PASCAL_EVO_DISPLAY_INSTANCE_BYTES, 0x1_0000);
+        assert_eq!(pascal_evo_internal_display_bytes(), 0x25_0000);
+        assert_eq!(
+            pascal_evo_internal_display_range(FOUR_GIB),
+            Ok(Range {
+                start: FOUR_GIB - 0x25_0000,
+                end: FOUR_GIB,
+            })
+        );
+        assert_eq!(
+            pascal_evo_internal_display_range(0x24_ffff),
+            Err(Error::OutsideFramebuffer)
         );
     }
 

@@ -78,6 +78,11 @@ impl<const N: usize> Heap<N> {
     pub fn free_ranges(&self) -> &[(u64, u64)] {
         self.pool.free_ranges()
     }
+    /// Removes an additional caller-owned display/firmware range from the free
+    /// list without touching hardware selectors or protection state.
+    pub fn exclude(&mut self, base: u64, end: u64) -> Result<(), p::Error> {
+        self.pool.exclude(base, end)
+    }
     pub fn allocate(&mut self, bytes: u64, alignment: u64) -> Result<Allocation, p::Error> {
         if self.owner == 0 {
             return Err(p::Error::Foreign);

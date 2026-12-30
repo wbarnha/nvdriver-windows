@@ -616,9 +616,9 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
       `contracts::pre_gsp_pascal_large_page_update_encodes_a_2m_pte_in_the_low_half`.
       Silicon large-page behaviour and WDDM large-page allocation policy remain open.
     - Stage F Windows-segment WPR/VPR + VGA/display exclusions (`[V]` host-tested):
-      `wddm_plan::ExcludedRanges` stores up to `MAX_EXCLUDED_RANGES = 4` sorted disjoint
+      `wddm_plan::ExcludedRanges` stores up to `MAX_EXCLUDED_RANGES = 6` sorted disjoint
       physical VRAM intervals, merges overlapping/adjacent inputs, clips to `fb_bytes` for
-      `bytes_within`, and returns `false` on a fifth disjoint interval (`Error::TooManyExclusions`,
+      `bytes_within`, and returns `false` on a seventh disjoint interval (`Error::TooManyExclusions`,
       Plan detail 4). `VGA_DISPLAY_RANGE = [0, VGA_BYTES)` (256 KiB, shared with the VRAM heap's
       `gp106_bootstrap::VGA_BYTES`) is always excluded; `wddm_plan::plan`, `publication` and
       `PreGspRuntime::plan_from_probe` take an `excluded: &[Range]` slice for discovered WPR/VPR
@@ -636,9 +636,8 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
       `pregsp::stage_f_plan_excludes_discovered_wpr_and_vga_display_ranges`,
       `fb` protected-range + active-VPR refusal assertions, updated Stage F budgets and
       `contracts` published segment descriptors (flat mock: 3840 MiB - 256 KiB locally; real
-      discovery additionally subtracts WPR ranges). Internal display-instance/ISO/Pascal-EVO
-      VGA-workspace reservations beyond the POST framebuffer and silicon verification remain
-      open.
+      discovery additionally subtracts WPR ranges). Pascal EVO display-instance/ISO
+      reservations and the VGA-workspace register are covered in the next bullet.
     - Stage F POST-display/console reservation discovery (`[V]` host-tested behind
       `Trial\PreGspPublish`): new core `gpu::pre_gsp::display_plan` decodes the WDDM
       `DXGK_DISPLAY_INFORMATION` subset (width/height/pitch/color format/physical address),
@@ -660,8 +659,22 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
       OutsideBar1/OutsideFramebuffer/overflow fail-closed) and miniport
       `contracts::post_display_interface_tail_needs_version_and_extent_and_fuse_gates_discovery`,
       `contracts::pre_gsp_stage_f_excludes_post_display_console_range_and_fails_closed`.
-      Internal display-instance/ISO/VGA-workspace reservations for Pascal EVO and live
-      `AcquirePostDisplayOwnership` data on the dock remain open.
+      Live `AcquirePostDisplayOwnership` data and the Pascal EVO VGA-workspace register
+      remain open; display-instance/ISO reservations landed in the next bullet.
+    - Stage F Pascal EVO internal display reservations (`[V]` host-tested behind
+      `Trial\PreGspPublish`): `display_plan` derives 64 KiB display-instance memory
+      (`DisplayInstanceMemory+0x48` / GM107 `memmgrPreInitReservedMemory_GM107`) plus the
+      4-head ISO heap `up((4 << 19) + 0x4_0000, 0x1_0000) = 0x24_0000` (`_nv043815rm`),
+      total `0x25_0000`. `pascal_evo_internal_display_range(fb)` returns the conservative
+      top-of-VRAM range `[fb - 0x25_0000, fb)`; `pre_gsp_post_display` returns display
+      fused-on state, `prepare_owned_with_display` excludes the range only when display is
+      present, logs `PreGspDispRes` `[1, start, end, bytes]` / failure `[0, detail, 0, 0]`,
+      and removes console/internal ranges from the driver heap (`FbOwner::exclude` /
+      `gp106_bootstrap::Heap::exclude`). `wddm_plan::MAX_EXCLUDED_RANGES` is now 6.
+      NvDisplay's `NV_PDISP_VGA_WORKSPACE_BASE` (`0x625f04`) is not read for Pascal EVO.
+      Host tests: core `display_plan` 4; miniport
+      `fb::fb_owner_excludes_extra_display_range_from_free_list` and updated
+      `contracts::pre_gsp_stage_f_excludes_post_display_console_range_and_fails_closed`.
     - Stage F hardware GPU UUID wiring (`[V]` host-tested behind `Trial\PreGspPublish`):
       `pre_gsp_publish` now calls `complete_pre_gsp_gpu_init` instead of passing `[0; 16]`.
       `dxgk::pre_gsp_gpu_uuid` reads the nine silicon fuse + PMC boot words through BAR0
@@ -680,11 +693,12 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
       on the dock remain unverified; `Trial\PreGspPublish` stays host-tested only.
 - Gap: the six-client PMU ACR shadow, SEC2 runner/PMU start, VRAM owner, persistent GR
   ownership, host-mocked per-channel GR context creation, per-PDB channel TLB invalidation,
-  host-tested 2 MiB large-page PTE encoding, host-tested Stage F VGA/display, WPR/VPR and
-  POST-display/console segment exclusions and interrupt path are staged/wired offline, but
-  live hardware readiness still needs exclusive framebuffer ownership/display reservation
-  policy (internal display-instance/ISO/VGA-workspace reservations are not separately
-  derived; WDDM POST console range is host-tested only), kernel DMA/IOMMU + BAR2/PRAMIN
+  host-tested 2 MiB large-page PTE encoding, host-tested Stage F VGA/display, WPR/VPR,
+  POST-display/console and Pascal EVO display-instance/ISO segment exclusions and interrupt
+  path are staged/wired offline, but live hardware readiness still needs exclusive
+  framebuffer ownership/display reservation policy (the Pascal EVO VGA-workspace register
+  and WDDM POST console/display-instance/ISO ranges are host-tested only; NvDisplay
+  `0x625f04` is not used), kernel DMA/IOMMU + BAR2/PRAMIN
   ownership, and hardware verification of the GP107 PTOP/SEC2/PMU/GR/interrupt sequences,
   per-channel GR context binding and large-page allocation behaviour.
 - Validation after Stage B (`[V]`, `target\validate-after-stageb-final.log`):
@@ -979,6 +993,18 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
   `0f76316713504367c3252da34148c9ef80fbed305806cc06aaa22933430cea40`, PE gate
   `passed: true`, largest stack 1000 B, 0 SIMD, 0 errors; kernel build has only
   the pre-existing LNK4216 linker-info warning). `Trial\PreGspStageERun`,
+  `Trial\PreGspStageE`, `Trial\PreGspPublish`, `Trial\PreGspIntr` and
+  `Trial\PreGspGrOwn` remain host-tested only and are not enabled on the dock.
+- Validation after Stage F Pascal EVO internal display reservations (`[V]`,
+  `target\validate-after-pascal-internal-display.log`): `tools\validate_all.ps1` with
+  LLVM on `PATH` **ALL 6/6 GATES PASSED** (fmt, clippy `-D warnings`, workspace lib
+  6147 passed / 164 ignored, miniport 530 tests incl.
+  `fb::fb_owner_excludes_extra_display_range_from_free_list` and updated
+  `contracts::pre_gsp_stage_f_excludes_post_display_console_range_and_fails_closed`,
+  Python stage-Pascal 31 / install-driver 25 cases, release `.sys` 874,496 bytes
+  SHA-256 `c4fbb25fd1e749d365191003de61f15b14ad0588f252877bee4ea88b8a700eb3`, PE gate
+  `passed: true`, largest stack 1016 B, 0 SIMD, 0 errors; kernel build has only the
+  pre-existing LNK4216 linker-info warning). `Trial\PreGspStageERun`,
   `Trial\PreGspStageE`, `Trial\PreGspPublish`, `Trial\PreGspIntr` and
   `Trial\PreGspGrOwn` remain host-tested only and are not enabled on the dock.
 

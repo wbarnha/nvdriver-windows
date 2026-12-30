@@ -170,6 +170,26 @@ fn fb_owner_discovers_vram_and_allocates_aligned_non_overlapping_ranges() {
 }
 
 #[test]
+fn fb_owner_excludes_extra_display_range_from_free_list() {
+    let mut bus = SimBus::new();
+    let mut owner = FbOwner::discover(&mut bus).expect("4 GiB discovery");
+    let range = vram::Range {
+        start: FOUR_GIB - 0x25_0000,
+        end: FOUR_GIB,
+    };
+    owner.exclude(range).unwrap();
+    for &(start, end) in owner.free_ranges() {
+        assert!(start >= 0x40000);
+        assert!(
+            end <= range.start,
+            "excluded display range stays unavailable"
+        );
+    }
+    let allocation = owner.allocate(0x1000, 0x1000).unwrap();
+    assert!(allocation.address() + allocation.bytes() <= range.start);
+}
+
+#[test]
 fn fb_owner_failure_restores_selectors_and_reports_probe_or_recovery_errors() {
     // Fail on the very first read: no selector was changed, recover succeeds.
     let mut bus = SimBus::new();

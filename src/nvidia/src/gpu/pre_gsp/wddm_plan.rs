@@ -33,9 +33,10 @@ pub const VGA_DISPLAY_RANGE: Range = Range {
     end: VGA_DISPLAY_BYTES,
 };
 /// Maximum disjoint excluded intervals tracked by [`ExcludedRanges`]:
-/// VGA/display, two WPR/VPR protected ranges and one caller-supplied display
-/// reservation. More disjoint ranges fail closed.
-pub const MAX_EXCLUDED_RANGES: usize = 4;
+/// VGA/display, two WPR/VPR protected ranges, the WDDM POST console range and
+/// the internal Pascal EVO display reservation (with room for one more display
+/// range). More disjoint ranges fail closed.
+pub const MAX_EXCLUDED_RANGES: usize = 6;
 
 /// Sorted, disjoint physical VRAM ranges kept out of the Windows local segment
 /// budget. Adding overlapping/adjacent ranges merges them, so a protected range
@@ -62,15 +63,9 @@ impl ExcludedRanges {
 
     /// Starts with the reserved VGA/display aperture `[0, VGA_DISPLAY_BYTES)`.
     pub const fn legacy() -> Self {
-        Self {
-            ranges: [
-                VGA_DISPLAY_RANGE,
-                Range { start: 0, end: 0 },
-                Range { start: 0, end: 0 },
-                Range { start: 0, end: 0 },
-            ],
-            count: 1,
-        }
+        let mut ranges = [Range { start: 0, end: 0 }; MAX_EXCLUDED_RANGES];
+        ranges[0] = VGA_DISPLAY_RANGE;
+        Self { ranges, count: 1 }
     }
 
     /// Adds one half-open range, merging overlaps/adjacency. Empty ranges are
@@ -681,7 +676,8 @@ mod tests {
         assert_eq!(memory.excluded_bytes, 0xD_0000);
         assert_eq!(memory.windows_local_upper_bound, (3840 << 20) - 0xD_0000);
 
-        // A fifth disjoint interval fails closed instead of being ignored.
+        // A seventh disjoint interval (including the fixed VGA range) fails
+        // closed instead of being ignored.
         let too_many = [
             Range {
                 start: 0x10_0000,
@@ -698,6 +694,14 @@ mod tests {
             Range {
                 start: 0x40_0000,
                 end: 0x41_0000,
+            },
+            Range {
+                start: 0x50_0000,
+                end: 0x51_0000,
+            },
+            Range {
+                start: 0x60_0000,
+                end: 0x61_0000,
             },
         ];
         assert_eq!(

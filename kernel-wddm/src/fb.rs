@@ -112,6 +112,14 @@ impl FbOwner {
         self.protected
     }
 
+    /// Removes an additional display/console reservation from the driver heap
+    /// so later allocations cannot overlap it.
+    pub(crate) fn exclude(&mut self, range: vram::Range) -> Result<(), FbError> {
+        self.heap
+            .exclude(range.start, range.end)
+            .map_err(FbError::Heap)
+    }
+
     pub(crate) fn allocate(&mut self, bytes: u64, alignment: u64) -> Result<FbAllocation, FbError> {
         let allocation = self
             .heap

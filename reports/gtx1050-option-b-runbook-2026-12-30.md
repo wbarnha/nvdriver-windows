@@ -34,16 +34,18 @@ driver, certificate, or GPU state was changed.**
 - `C:\Users\willi\nvdriver-package` does not exist yet. `target\package` is stale
   and unsigned (632,320 B `.sys`, old 12/26/2026 INF) — do not use it.
   `target\wddm\nvdriver_wddm.sys` is the current unsigned build. Latest build also
-  adds `PreGspDisp`/`PreGspCons` logging for WDDM POST-display console discovery;
-  if the dock GPU is not the POST device, `DxgkCbAcquirePostDisplayOwnership` may
-  return an empty framebuffer and no console range is subtracted. It also logs
-  `PreGspUuid` tag 1 `[uuid_lo, uuid_hi, 0]` after completing GPU init with the
-  hardware fuse SHA-1 UUID (tag 0 means a fuse/PMC read was unreadable and the
-  zero placeholder was kept; publication still succeeds). Validated build:
-  `.sys` 873,984 bytes SHA-256
-  `0f76316713504367c3252da34148c9ef80fbed305806cc06aaa22933430cea40` (see
-  `target\validate-after-pascal-tlb-range.log`); re-run `tools\validate_all.ps1` at
-  start and record the current hash in `HANDOFF.md`.
+  adds `PreGspDisp`/`PreGspCons` logging for WDDM POST-display console discovery
+  and `PreGspDispRes` for the Pascal EVO display-instance + 4-head ISO heap
+  top-of-VRAM reservation (`0x25_0000`) when display is fused on; if the dock GPU
+  is not the POST device, `DxgkCbAcquirePostDisplayOwnership` may return an empty
+  framebuffer and no console range is subtracted. It also logs `PreGspUuid` tag 1
+  `[uuid_lo, uuid_hi, 0]` after completing GPU init with the hardware fuse SHA-1
+  UUID (tag 0 means a fuse/PMC read was unreadable and the zero placeholder was
+  kept; publication still succeeds). Validated build:
+  `.sys` 874,496 bytes SHA-256
+  `c4fbb25fd1e749d365191003de61f15b14ad0588f252877bee4ea88b8a700eb3` (see
+  `target\validate-after-pascal-internal-display.log`); re-run
+  `tools\validate_all.ps1` at start and record the current hash in `HANDOFF.md`.
 - No `NvdriverBootGuard` scheduled task or state directory exists.
 - Free space on C: ~59 GiB (enough for the ~80 MiB host-UMD package).
 
@@ -155,13 +157,13 @@ driver, certificate, or GPU state was changed.**
 ## Validation and offline evidence
 
 `tools\validate_all.ps1` with LLVM on `PATH`
-(`target\validate-after-option-b-phase1-tooling.log`): **ALL 6/6 VALIDATION
-GATES PASSED**; workspace lib 6,146 passed / 164 ignored, release miniport 529
+(`target\validate-after-pascal-internal-display.log`): **ALL 6/6 VALIDATION
+GATES PASSED**; workspace lib 6,147 passed / 164 ignored, release miniport 530
 passed, Python stage-Pascal tests 31 (30 offline + 1 env-gated real-driver
 discovery test; skipped without `NV_WIN_PASCAL_SYS`), `test_install_driver.ps1`
-25 cases passed, release `.sys` 873,984 bytes SHA-256
-`0f76316713504367c3252da34148c9ef80fbed305806cc06aaa22933430cea40`, PE gate
-`passed: true`, largest stack 1000 B, 0 SIMD. The real host auto-discovery
+25 cases passed, release `.sys` 874,496 bytes SHA-256
+`c4fbb25fd1e749d365191003de61f15b14ad0588f252877bee4ea88b8a700eb3`, PE gate
+`passed: true`, largest stack 1016 B, 0 SIMD. The real host auto-discovery
 dry-run (`python tools\stage_pascal_firmware.py --dry-run` without `--sys`)
 found `nvlti.inf_amd64_fc2271e4849237c2` and produced the 43-role container
 SHA-256 `b87793f4ab0e0a142838c6098731a6508cb748deef5e1ccc097b142eacc7a5b4`;

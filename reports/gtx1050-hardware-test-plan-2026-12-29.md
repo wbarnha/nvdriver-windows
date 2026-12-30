@@ -19,9 +19,10 @@ the recommended path is an isolated test environment.
   Stage F exclusion of the 256 KiB VGA/display aperture plus discovered WPR
   protected ranges (active VPR refuses discovery), host-mocked WDDM
   POST-display console framebuffer discovery via
-  `DxgkCbAcquirePostDisplayOwnership` + display-fuse gating, and host-mocked
-  hardware fuse-derived GPU UUID completion (`PreGspUuid`) from the Windows
-  local budget);
+  `DxgkCbAcquirePostDisplayOwnership` + display-fuse gating, host-mocked Pascal
+  EVO display-instance/ISO internal reservations (NvDisplay `0x625f04`
+  VGA-workspace register not derived), and host-mocked hardware fuse-derived
+  GPU UUID completion (`PreGspUuid`) from the Windows local budget);
   `tools\validate_all.ps1` 6/6 gates pass with LLVM on `PATH`.
   StartDevice on Pascal is still fail-closed: read-only preflight, logs
   `PreGspProbe`, `PreGspCfg`, `PreGspFw` (43-role container), `PreGspStop` code
@@ -332,9 +333,10 @@ VAs must be below 1 TiB (higher VAs
 fail closed as faulted fences); all PRAMIN/CCSR/MMIO/runlist/root-page/BAR1
 writes, the BAR1 table owner, engine discovery, the Stage E GR path, persistent
 GR ownership, per-channel GR context mapping, per-PDB TLB invalidation, 2 MiB
-large-page PTE encoding, Stage F VGA/display + WPR segment exclusions and
-POST-display console discovery, the fuse-derived GPU UUID wire-up, the
-interrupt path and the host-aperture DDIs are host-mocked only.
+large-page PTE encoding, Stage F VGA/display + WPR segment exclusions,
+POST-display console discovery and Pascal EVO display-instance/ISO reservations,
+the fuse-derived GPU UUID wire-up, the interrupt path and the host-aperture
+DDIs are host-mocked only.
 Expected records: `PreGspIntr`, `PreGspIntrCfg` (with `Trial\PreGspIntr`:
 `[1, gr_bit, ce_mask | nonstall<<32, stall | rearm<<32 | vector_mask<<40]` or
 `[0, detail, 0, 0]` and `PreGspPub` code 11 fail-closed), `PreGspIntrEn`
@@ -354,7 +356,9 @@ hardware_count, mask_lo, mask_hi]` or failure `[0, 15, detail, 0]`),
 `PreGspDisp` (state 0 unreadable fuse failure, 1 callback absent, 2 display
 fused off, 3 callback result `[status|width<<32, height|pitch<<32, physical]`),
 `PreGspCons` (`[1, start, end, bytes]` for a BAR1-mapped POST console range or
-`[0, detail, 0, 0]` for no range/failure),
+`[0, detail, 0, 0]` for no range/failure), `PreGspDispRes` (`[1, start, end,
+0x250000]` for the Pascal EVO display-instance + 4-head ISO heap top-of-VRAM
+reservation when display is fused on, or `[0, detail, 0, 0]` on failure),
 `PreGspPub` tag 1 `[fb_bytes, local_bytes, aperture_bytes]` (on a flat mock
 4 GiB board with the 256 MiB GP107 reserve, `local_bytes = 3840 MiB - 256 KiB`
 for the VGA/display aperture; real discovery also subtracts both WPR ranges and

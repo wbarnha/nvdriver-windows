@@ -489,6 +489,7 @@ impl PreGspRuntime {
             reserved_bytes,
             0,
             None,
+            false,
         )
     }
 
@@ -497,7 +498,14 @@ impl PreGspRuntime {
     /// console reservation excluded from the Windows local segment budget.
     /// A framebuffer outside BAR1 (system memory or no POST display) adds no
     /// range; invalid geometry or a range crossing BAR1/VRAM fails closed.
+    /// When `display_present` is true (Pascal display fuse unfused), the
+    /// GP106/Pascal internal display reservations (64 KiB display-instance
+    /// memory plus the 4-head ISO heap) are also excluded as a conservative
+    /// top-of-VRAM range and removed from the driver VRAM heap. The NvDisplay
+    /// `0x625f04` VGA-workspace register is not derived for Pascal EVO and is
+    /// not read or reserved here.
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn prepare_owned_with_display(
         bar0: &mut MappedBar0,
         bar1_bytes: u64,
@@ -506,14 +514,15 @@ impl PreGspRuntime {
         reserved_bytes: u64,
         bar1_physical: u64,
         post_display: Option<&PostDisplayInfo>,
+        display_present: bool,
     ) -> Result<(PublicationPlan, FbOwner), StageFError> {
         let probe = PreGspStateProbe::read(&*bar0);
         if probe.posted() != Some(true) {
             return Err(StageFError::NotPosted);
         }
-        let owner = FbOwner::discover(&mut *bar0).map_err(StageFError::Fb)?;
+        let mut owner = FbOwner::discover(&mut *bar0).map_err(StageFError::Fb)?;
         let protected = owner.protected();
-        let mut excluded = [Range { start: 0, end: 0 }; 3];
+        let mut excluded = [Range { start: 0, end: 0 }; 4];
         let mut count = 0usize;
         for range in protected.into_iter().flatten() {
             excluded[count] = range;
@@ -525,6 +534,7 @@ impl PreGspRuntime {
                 .ok_or(StageFError::Plan(wddm_plan::Error::VramUnknown))?;
             match info.vram_range(bar1_physical, bar1_bytes, fb_bytes) {
                 Ok(Some(range)) => {
+                    owner.exclude(range).map_err(StageFError::Fb)?;
                     crate::klog::record(
                         b"PreGspCons",
                         1,
@@ -541,6 +551,35 @@ impl PreGspRuntime {
                 Err(error) => {
                     crate::klog::record(
                         b"PreGspCons",
+                        0,
+                        u64::from(display_error_detail(error)),
+                        0,
+                        0,
+                    );
+                    return Err(StageFError::Display(display_error_detail(error)));
+                }
+            }
+        }
+        if display_present {
+            let fb_bytes = probe
+                .vram_bytes()
+                .ok_or(StageFError::Plan(wddm_plan::Error::VramUnknown))?;
+            match display_plan::pascal_evo_internal_display_range(fb_bytes) {
+                Ok(range) => {
+                    owner.exclude(range).map_err(StageFError::Fb)?;
+                    crate::klog::record(
+                        b"PreGspDispRes",
+                        1,
+                        range.start,
+                        range.end,
+                        range.end - range.start,
+                    );
+                    excluded[count] = range;
+                    count += 1;
+                }
+                Err(error) => {
+                    crate::klog::record(
+                        b"PreGspDispRes",
                         0,
                         u64::from(display_error_detail(error)),
                         0,
