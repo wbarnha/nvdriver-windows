@@ -1,0 +1,140 @@
+# GTX 1050 dock — Option B dry-run and runbook
+
+30 December 2026. Branch `feat/gp107-pregsp`, after merging the GP107 pre-GSP
+review fixes (`c22d1b3`). Scope: read-only host dry-run for Option B on this
+laptop plus the offline tooling gaps it exposed. **No boot/security setting,
+driver, certificate, or GPU state was changed.**
+
+## Read-only host findings
+
+- OS: Windows 11 Pro build 26300; current shell non-admin `desktop-om9kprp\willi`.
+- Secure Boot registry `UEFISecureBootEnabled = 1`; VBS status `2` and HVCI
+  service `2` (running). `bcdedit` read needs elevation; testsigning is off.
+- BitLocker is not used per the user; elevated `manage-bde -status C:` can
+  confirm at start. No recovery-key dependency is expected.
+- Dock GPU `PCI\VEN_10DE&DEV_1C8D&SUBSYS_506717AA` is healthy on stock 582.78:
+  - Service `nvlddmkm`, driver version `32.0.15.8278`, published INF `oem56.inf`.
+  - `oem56.inf` Original Name is `nvlti.inf`; stock DriverStore folder is
+    `C:\Windows\System32\DriverStore\FileRepository\nvlti.inf_amd64_fc2271e4849237c2`.
+  - `nvidia-smi` reports GTX 1050, 582.78, 4096 MiB, problem code 0.
+- Stock package contains valid WHCP-signed `nvlddmkm.sys` (110,691,560 B),
+  `nvcubins.bin` (80,053,708 B), `nvldumdx.dll`, `nv-vk64.json`, `nv-vk32.json`,
+  `nvoglv64.dll`, `nvapi*.dll`; no `nvapi*_impl.dll` split files.
+- Firmware: `target\pascal-fw\pascal_gp10x.bin` exists (408,896 B, SHA-256
+  `B87793F4AB0E0A142838C6098731A6508CB748DEEF5E1CCC097B142EACC7A5B4`).
+  `stage_pascal_firmware.py --dry-run` now auto-discovers the `nvlti` package
+  and selects all 43 roles with the same container SHA-256.
+- `C:\Windows\System32\drivers\pascal_gp10x.bin` is **not** present. The driver
+  loader reads `\SystemRoot\System32\drivers\pascal_gp10x.bin`; `install_driver.ps1`
+  does not copy it. Copy and hash-verify it elevated before Phase 1.
+- WDK tools present: `signtool.exe` x64 under `Windows Kits\10\bin\10.0.26100.0\x64`;
+  `Inf2Cat.exe` under `...\10.0.26100.0\x86` (package script searches recursively).
+- No nvdriver test certificates exist yet in `Cert:\CurrentUser\My` or
+  `Cert:\LocalMachine\My`; `build_driver.ps1` creates the CurrentUser cert.
+- `C:\Users\willi\nvdriver-package` does not exist yet. `target\package` is stale
+  and unsigned (632,320 B `.sys`, old 12/26/2026 INF) — do not use it.
+  `target\wddm\nvdriver_wddm.sys` is the current unsigned build.
+- No `NvdriverBootGuard` scheduled task or state directory exists.
+- Free space on C: ~59 GiB (enough for the ~80 MiB host-UMD package).
+
+## Tooling gaps fixed offline
+
+1. `tools/stage_pascal_firmware.py` auto-discovery changed from the
+   `nv_dispi.inf_amd64_*` glob to `nv*.inf_amd64_*`, and packages without
+   `nvlddmkm.sys` are still ignored. Discovery now finds this laptop's
+   `nvlti.inf_amd64_fc2271e4849237c2` package automatically.
+   Tests: `tests/stage-pascal-firmware/test_stage_pascal_firmware.py` 28 passed
+   (including real-driver discovery with `NV_WIN_PASCAL_SYS` and the live
+   `nvlti` auto-discovery dry-run).
+2. `tools/switch_driver.ps1 -To Stock` now uses `Test-NvStockPackage` from
+   `tools/umd_registry.ps1`: it recognizes stock NVIDIA Display-class INF leaves
+   including OEM-renamed `nvlti.inf`, never treats `nvdriver_wddm.inf` as stock,
+   and rejects non-display packages. Tests: `tools/test_install_driver.ps1`
+   23 cases passed.
+3. This runbook records the Option B host-specific steps, the expected Code 43
+   install quirk, the real Trial registry path, and rollback details.
+
+## Prerequisites (do not start until the user is present)
+
+1. Confirm the tree is at the validated commit and run full
+   `tools\validate_all.ps1`; record the `.sys` hash in `HANDOFF.md`.
+2. Record original state: Secure Boot ON, VBS/HVCI ON, testsigning OFF,
+   non-admin shell; stock `nvlddmkm` 582.78 bound (`oem56.inf`).
+3. User: disable Secure Boot in UEFI, boot Windows; verify elevated
+   `Confirm-SecureBootUEFI` = `False` and registry `UEFISecureBootEnabled = 0`.
+4. Elevated PowerShell: disable Memory Integrity (Windows Security -> Device
+   security -> Core isolation -> Memory integrity OFF), then
+   `bcdedit /set testsigning on`.
+5. User reboots manually (do not call `shutdown /r`/`Restart-Computer` ourselves).
+6. After reboot verify: `bcdedit /enum "{current}"` shows `testsigning Yes`;
+   `Confirm-SecureBootUEFI` is `False`; `Win32_DeviceGuard`
+   `VirtualizationBasedSecurityStatus = 0`, `SecurityServicesRunning` empty;
+   stock `nvlddmkm` still healthy before switching.
+
+## Build, stage firmware, sign and install
+
+1. Normal (non-admin) shell:
+   `powershell -NoProfile -ExecutionPolicy Bypass -File tools\build_driver.ps1`
+   - runs full validation, stages `C:\Users\willi\nvdriver-package` with the
+     local `nvlti` UMD companions (`nvcubins.bin`), generates
+     `nvdriver_wddm.cat` via Inf2Cat, creates the CurrentUser test cert, signs
+     `.sys` + `.cat`, exports `nvdriver_wddm_test.cer`.
+   - verify `Get-AuthenticodeSignature` on `.sys`/`.cat` is `Valid`; confirm
+     package `.sys` hash matches `target\wddm\nvdriver_wddm.sys`.
+2. Elevated shell: copy firmware:
+   `Copy-Item target\pascal-fw\pascal_gp10x.bin C:\Windows\System32\drivers\pascal_gp10x.bin`
+   and verify SHA-256 matches `B87793F4...A5B4`.
+3. Elevated install Phase 1 (expected Code 43):
+   `powershell -NoProfile -ExecutionPolicy Bypass -File tools\install_driver.ps1 -PackageDir C:\Users\willi\nvdriver-package`
+   - imports `nvdriver_wddm_test.cer` into LocalMachine Root + TrustedPublisher,
+     `pnputil /add-driver ... /install`, waits for bind.
+   - **Expected quirk:** `install_driver.ps1` treats ProblemCode 43 as install
+     failure and throws `"bound ... did not start cleanly"` (exit 1). The package
+     remains bound to `nvdriver_wddm`; UMD registry wiring is skipped. Verify
+     Device Manager/service = `nvdriver_wddm`, ProblemCode 43, and
+     `C:\Windows\Temp\nvwin_klog.txt` has `PreGspProbe`, `PreGspCfg`,
+     `PreGspFw` (43 records, source hash), `PreGspStop` code 1.
+   - Do not arm `NvdriverBootGuard` for Phase 1/2: it is not registered and would
+     auto-rollback an unconfirmed Code 43 driver on the second boot. Manual
+     rollback is sufficient for read-only phases.
+4. Phase 2 trial keys (one per boot, volatile key):
+   actual driver read path is
+   `HKLM\SYSTEM\CurrentControlSet\Services\nvdriver_wddm\Trial\<name>`
+   (not the `Parameters` subkey). Use `REG_DWORD 1` and delete before the next
+   step. Order: `PreGspStageF` -> `PreGspStageD` -> `PreGspStageC` ->
+   `PreGspStageCUpload` -> `PreGspStageE`. Stop at the first failing receipt.
+5. Do not use `Trial\PreGspPublish`, `PreGspGrOwn`, `PreGspIntr`,
+   `PreGspStageCRun`, `PreGspStageDRun`, or `PreGspStageERun` without a
+   separately reviewed live run.
+
+## Rollback / recovery
+
+- Preferred rollback: elevated
+  `powershell -NoProfile -ExecutionPolicy Bypass -File tools\install_driver.ps1 -Uninstall`
+  then verify stock `nvlddmkm` 582.78 rebinds (`oem56.inf` / `nvlti.inf`).
+- `switch_driver.ps1 -To Stock` now recognizes `nvlti.inf` as a stock Display
+  package via `Test-NvStockPackage`, so it is also a valid rollback path once
+  the tooling fix is on the branch; `install_driver.ps1 -Uninstall` remains the
+  minimal manual option.
+- If boot is black/hung: hold power/reset once if needed; on recovery menu choose
+  Safe Mode (no display miniport), run `install_driver.ps1 -Uninstall`, restart.
+  Remove `Trial` values first. If the dock GPU wedges, power-cycle the dock PSU
+  (unplug 30 s); never run `restart-tb-up`/`restart-tb-host` under load.
+- After testing: `bcdedit /set testsigning off`; re-enable Memory Integrity/VBS;
+  re-enable Secure Boot in UEFI; reboot; verify `Confirm-SecureBootUEFI` True,
+  VBS/HVCI running, stock 582.78 bound; remove the test certificate from
+  LocalMachine Root/TrustedPublisher (and optionally CurrentUser My).
+
+## Validation and offline evidence
+
+`tools\validate_all.ps1` with LLVM on `PATH`
+(`target\validate-after-option-b-tooling.log`): **ALL 6/6 VALIDATION GATES
+PASSED**; workspace lib 6,143 passed / 164 ignored, release miniport 525 passed,
+Python stage-Pascal tests 28 passed, `test_install_driver.ps1` 23 cases passed,
+release `.sys` 871,424 bytes SHA-256
+`0ba908c4b64282dd6a01f8d146b14db59f53853ab1e7db499d44efff172f5843`, PE gate
+`passed: true`, largest stack 968 B, 0 SIMD. The real host auto-discovery
+dry-run (`python tools\stage_pascal_firmware.py --dry-run` without `--sys`)
+found `nvlti.inf_amd64_fc2271e4849237c2` and produced the 43-role container
+SHA-256 `b87793f4ab0e0a142838c6098731a6508cb748deef5e1ccc097b142eacc7a5b4`.
+No hardware, boot, certificate, or driver changes were made.

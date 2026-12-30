@@ -291,6 +291,28 @@ function Get-NvInfDriverVersion {
     return $null
 }
 
+# True for a stock NVIDIA display driver package in the DriverStore (including
+# OEM-renamed display INF leaves such as Lenovo's nvlti.inf). Never treats the
+# clean-room nvdriver_wddm.inf package as stock. When DISM supplies the INF
+# class name, the Display class plus the nv*.inf leaf decides; otherwise the
+# known stock NVIDIA display INF names are accepted.
+function Test-NvStockPackage {
+    [CmdletBinding()]
+    param(
+        [AllowNull()][AllowEmptyString()][string]$OriginalName,
+        [AllowNull()][AllowEmptyString()][string]$ClassName
+    )
+
+    if ([string]::IsNullOrWhiteSpace($OriginalName)) { return $false }
+    $leaf = Split-Path -Leaf $OriginalName
+    if ($leaf -ieq 'nvdriver_wddm.inf') { return $false }
+    if ($leaf -notmatch '^nv.*\.inf$') { return $false }
+    if (-not [string]::IsNullOrWhiteSpace($ClassName)) {
+        return $ClassName -ieq 'Display'
+    }
+    return @('nv_dispi.inf', 'nv_dispig.inf', 'nv_disp.inf', 'nv_dispsi.inf', 'nv_dispwi.inf', 'nvlti.inf') -icontains $leaf
+}
+
 # Pure decision helper for install_driver.ps1: is each present adapter on service
 # 'nvdriver_wddm' bound to the package that was just installed, or still to an older one?
 # A device is compared by published INF name when both sides are known, else by driver

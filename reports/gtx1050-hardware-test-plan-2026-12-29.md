@@ -99,7 +99,9 @@ Secure Boot/VBS/HVCI/test-signing state:
 Only with the user's explicit go-ahead; do not start it while the user is
 asleep or needs the laptop:
 
-1. Confirm BitLocker recovery key escrow/backup first.
+1. Confirm whether BitLocker is enabled (`manage-bde -status C:`). The user
+   reports it is not used on this laptop; skip the recovery-key step if
+   confirmed off, otherwise back up the recovery key first.
 2. Note originals: Secure Boot ON, VBS/HVCI ON, testsigning off. Record
    `Confirm-SecureBootUEFI`, `msinfo32` VBS/HVCI lines, `bcdedit /enum {current}`.
 3. Change only from an elevated shell with approval:
@@ -162,8 +164,12 @@ klog, and leave the host in the previous verified state.
 
 ### Phase 2 — read-only diagnostic trial values (one per boot)
 
-Create under the driver's `Parameters` key (exact path per installer); use
-`REG_DWORD 1`. Read the klog after each boot and delete the value.
+Create under the driver's service key
+`HKLM\SYSTEM\CurrentControlSet\Services\nvdriver_wddm\Trial` (preferably as a
+volatile key; exact path read by `driver_settings::trial_dword`); use
+`REG_DWORD 1`. Read the klog after each boot and delete the value. See also
+[`gtx1050-option-b-runbook-2026-12-30.md`](gtx1050-option-b-runbook-2026-12-30.md)
+for the Option B host dry-run findings and the fixed discovery/rollback tooling.
 
 1. `Trial\PreGspStageF` -> `PreGspMem` tag 1 with
    `[fb_bytes, reference_local_span, reference_division_own]`. Check `fb_bytes`

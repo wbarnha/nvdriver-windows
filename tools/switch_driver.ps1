@@ -26,11 +26,17 @@ param(
 $ErrorActionPreference = 'Stop'
 $p = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
 if (-not $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Run this from an elevated PowerShell.' }
+. (Join-Path $PSScriptRoot 'umd_registry.ps1')
 
 function Get-Packages([string[]]$originalNames) {
     # Language-independent (pnputil's labels are translated on a non-English Windows).
     Get-WindowsDriver -Online | Where-Object { $originalNames -icontains (Split-Path $_.OriginalFileName -Leaf) } |
         ForEach-Object { [pscustomobject]@{ Oem = $_.Driver; Version = $_.Version } }
+}
+function Get-StockPackages {
+    Get-WindowsDriver -Online | Where-Object {
+        Test-NvStockPackage -OriginalName $_.OriginalFileName -ClassName $_.ClassName
+    } | ForEach-Object { [pscustomobject]@{ Oem = $_.Driver; Version = $_.Version } }
 }
 function Show-Gpu {
     Get-CimInstance Win32_PnPSignedDriver | Where-Object { $_.DeviceID -like 'PCI\VEN_10DE*' -and $_.DeviceClass -eq 'DISPLAY' } |
@@ -38,7 +44,7 @@ function Show-Gpu {
 }
 
 if ($To -eq 'Stock') {
-    $stock = @(Get-Packages 'nv_dispi.inf', 'nv_dispig.inf', 'nv_disp.inf', 'nv_dispsi.inf', 'nv_dispwi.inf')
+    $stock = @(Get-StockPackages)
     if (-not $stock -and -not $Force) {
         throw 'No stock NVIDIA display package is in the driver store. Install the NVIDIA driver first, or pass -Force to fall back to the Microsoft basic display driver.'
     }

@@ -81,7 +81,7 @@ class SystemRootDefaults(unittest.TestCase):
         with mock.patch.dict(os.environ, {"SystemRoot": r"D:\Windows"}, clear=True):
             self.assertEqual(
                 stage.driver_store_glob(),
-                os.path.join(r"D:\Windows", "System32", "DriverStore", "FileRepository", "nv_dispi.inf_amd64_*"),
+                os.path.join(r"D:\Windows", "System32", "DriverStore", "FileRepository", "nv*.inf_amd64_*"),
             )
 
     def test_windir_is_used_when_systemroot_is_absent(self) -> None:
@@ -231,7 +231,22 @@ class DriverStoreDiscovery(unittest.TestCase):
             with mock.patch.dict(os.environ, {"SystemRoot": tmp}, clear=True):
                 with self.assertRaises(SystemExit) as ctx:
                     stage.locate_sys(None, None)
-        self.assertIn("nv_dispi.inf_amd64_*", str(ctx.exception.code))
+        self.assertIn("nv*.inf_amd64_*", str(ctx.exception.code))
+
+    def test_discovers_vendor_named_nvlti_package(self) -> None:
+        package = "nvlti.inf_amd64_fc2271e4849237c2"
+        source, paths, calls = self.discover({package: []})
+        self.assertEqual(source.path, paths[package])
+        self.assertEqual(calls, [paths[package]])
+
+    def test_mixed_vendor_packages_are_all_considered(self) -> None:
+        package_legacy = "nv_dispi.inf_amd64_0000000000000000"
+        package_lenovo = "nvlti.inf_amd64_ffffffffffffffff"
+        source, paths, _ = self.discover(
+            {package_legacy: [], package_lenovo: ["acr_load_image"]}
+        )
+        self.assertEqual(source.path, paths[package_legacy])
+        self.assertEqual(source.missing, [])
 
     def test_explicit_driver_store_is_authoritative(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

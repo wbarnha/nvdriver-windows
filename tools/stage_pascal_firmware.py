@@ -2,7 +2,8 @@
 """Stage Pascal (GP10x) pre-GSP firmware from the user's installed R580 nvlddmkm.sys.
 
 Reads the stock NVIDIA R580 Windows kernel driver already installed on this
-machine (DriverStore `nv_dispi.inf_amd64_*\\nvlddmkm.sys`, or `--sys PATH`),
+machine (DriverStore `nv*.inf_amd64_*\\nvlddmkm.sys`, e.g. `nv_dispi` or the
+Lenovo `nvlti` package, or `--sys PATH`),
 finds the GP10x falcon firmware records that the nvdriver Linux GP102 path
 loads (the complete GP102 set, nothing from linux-firmware), and writes them,
 still in their stored (packed) form, into one `NVRSFW01` container at
@@ -13,7 +14,7 @@ derived from the `SystemRoot` environment variable, so they follow the active
 Windows installation; the kernel loader reads the same
 `\\SystemRoot\\System32\\drivers\\pascal_gp10x.bin`. `--sys`,
 `--driver-store` and `--out` override them independently. When the DriverStore
-holds several `nv_dispi.inf_amd64_*` packages, automatic discovery uses the
+holds several `nv*.inf_amd64_*` packages, automatic discovery uses the
 newest-sorted one that carries every required role.
 
 Nothing proprietary lives in this repository or in this script: the role table
@@ -97,7 +98,7 @@ VERSION = 1
 PREFIX = 48
 RECORD = 64
 OUT_NAME = "pascal_gp10x.bin"
-DRIVER_STORE_PACKAGES = "nv_dispi.inf_amd64_*"
+DRIVER_STORE_PACKAGES = "nv*.inf_amd64_*"
 # nvlddmkm.sys of 582.78 (R580 WDDM), the build the role table was verified against.
 KNOWN_SOURCES = {
     "ae93846067fbb17327d0fc970ce23c533922e811199830d5ac469523c9ca78a3": "582.78",
@@ -579,7 +580,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     src = ap.add_mutually_exclusive_group()
     src.add_argument("--sys", help="path to an R580 nvlddmkm.sys (default: search the DriverStore)")
-    src.add_argument("--driver-store", help="DriverStore nv_dispi.inf_amd64_* folder to read nvlddmkm.sys from")
+    src.add_argument("--driver-store", help="DriverStore nv*.inf_amd64_* folder to read nvlddmkm.sys from")
     ap.add_argument("--out", help=f"container path (default: %%SystemRoot%%\\System32\\drivers\\{OUT_NAME})")
     ap.add_argument("--dry-run", action="store_true", help="select and report, but write nothing")
     args = ap.parse_args(argv)

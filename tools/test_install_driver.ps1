@@ -237,4 +237,18 @@ foreach ($case in @(
     }
 }
 
-Write-Host 'PASS install_driver bind/start, retry, package-binding and absent-GPU tests (22 cases)'
+# 23. Stock NVIDIA display package recognition includes OEM-renamed nvlti.inf and
+# rejects nvdriver_wddm.inf, non-display NVIDIA packages and empty names.
+foreach ($case in @(
+    @{ Name = 'C:\Windows\System32\DriverStore\FileRepository\nvlti.inf_amd64_fc2271e4849237c2\nvlti.inf'; Class = 'Display'; Want = $true; Label = 'stock-nvlti-display' }
+    @{ Name = 'nv_dispi.inf'; Class = 'Display'; Want = $true; Label = 'stock-nv-dispi-display' }
+    @{ Name = 'nvlti.inf'; Class = ''; Want = $true; Label = 'stock-nvlti-name-fallback' }
+    @{ Name = 'nvhda.inf'; Class = 'MEDIA'; Want = $false; Label = 'stock-reject-audio-class' }
+    @{ Name = 'nvhda.inf'; Class = ''; Want = $false; Label = 'stock-reject-audio-name' }
+    @{ Name = 'nvdriver_wddm.inf'; Class = 'Display'; Want = $false; Label = 'stock-reject-nvdriver' }
+    @{ Name = ''; Class = 'Display'; Want = $false; Label = 'stock-reject-empty' }
+)) {
+    Assert-Eq (Test-NvStockPackage -OriginalName $case.Name -ClassName $case.Class) $case.Want $case.Label
+}
+
+Write-Host 'PASS install_driver bind/start, retry, package-binding and absent-GPU tests (23 cases)'
