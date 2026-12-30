@@ -8733,6 +8733,30 @@ unsafe fn run_paging_manager(
     status
 }
 
+/// The whole-TLB invalidate of a paging operation that names no root, with
+/// the running architecture's sequence: the GB202 registers do not exist on
+/// Pascal. A failure fails the operation, as the pre-GSP `FlushTlb` does.
+///
+/// # Safety
+/// PASSIVE_LEVEL, as `DxgkDdiBuildPagingBuffer`.
+unsafe fn invalidate_all_tlbs(ctx: &mut WddmAdapterContext) -> Result<(), NtStatusRaw> {
+    if !ctx.pre_gsp.published {
+        crate::hw_exec::flush_tlb_gb202(&mut ctx.bar0_map);
+        return Ok(());
+    }
+    if ctx.removed() {
+        return Ok(());
+    }
+    let _guard = GspLockGuard::acquire(&ctx.gsp_lock);
+    if let Err(status) = crate::pascal_mmu::flush_all(&mut ctx.bar0_map)
+        && !ctx.removed()
+    {
+        klog::record(b"PreGspTlb", u64::from(status.0), 0, 0, 0);
+        return Err(NtStatus::UNSUCCESSFUL.raw());
+    }
+    Ok(())
+}
+
 #[inline(never)]
 unsafe fn dispatch_paging(
     ctx: &mut WddmAdapterContext,
@@ -8813,14 +8837,18 @@ unsafe fn dispatch_paging(
         }
         PagingOperation::MapAperture | PagingOperation::UnmapAperture => {
             // Aperture map/unmap. WDDM 2.6 does not expose MAP_APERTURE_SEGMENT2.
-            crate::hw_exec::flush_tlb_gb202(&mut ctx.bar0_map);
+            if let Err(status) = unsafe { invalidate_all_tlbs(ctx) } {
+                return status;
+            }
         }
         PagingOperation::InitContextResource => {
             // DXGK_OPERATION_INIT_CONTEXT_RESOURCE (stock 0x14194aeee)
         }
         PagingOperation::UpdateContextAllocation => {
             // DXGK_OPERATION_UPDATE_CONTEXT_ALLOCATION (stock 0x14194af08)
-            crate::hw_exec::flush_tlb_gb202(&mut ctx.bar0_map);
+            if let Err(status) = unsafe { invalidate_all_tlbs(ctx) } {
+                return status;
+            }
         }
         PagingOperation::NotifyResidency => {
             // 1419977c0 starts the builder even on the CPU-only route.

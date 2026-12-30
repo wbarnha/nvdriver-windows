@@ -2025,6 +2025,38 @@ fn pre_gsp_flush_tlb_uses_pascal_mmio_invalidate() {
 }
 
 #[test]
+fn pre_gsp_aperture_paging_invalidates_with_the_pascal_registers() {
+    use nv_win_core::gpu::MmioAccess;
+    with_adapter(|ctx| {
+        publish_pre_gsp_for_test(ctx, None, 16 << 30);
+        ctx.access.bind();
+        let bar = nv_win_abi::wddm::PciResourceBar {
+            bar_index: 0,
+            flags: 0,
+            physical_address: 0x4000_0000,
+            size: 0x0100_0000,
+        };
+        ctx.bar0_map = unsafe { MappedBar0::map(bar) }.expect("mock BAR0");
+        MmioAccess::write32(&mut ctx.bar0_map, 0x0010_0c80, 0x0020_8001);
+        // Map and unmap aperture segment, update context allocation.
+        for operation in [5, 6, 13] {
+            MmioAccess::write32(&mut ctx.bar0_map, 0x0010_0cbc, 0);
+            let mut page = PagingBytes([0; 1024]);
+            let mut data = [0u8; paging::PRIVATE_SIZE];
+            let mut system = context(ctx);
+            system.policy.class = 0;
+            system.node_ordinal = nv_win_core::wddm_state::PAGING_NODE;
+            let mut q = build_args(&mut page, &mut data, &mut system, operation);
+            assert_eq!(build_paging_callback(ctx, &mut q), 0);
+            assert_eq!(MmioAccess::read32(&ctx.bar0_map, 0x0010_0cbc), 0x8000_0003);
+            // The GB202 invalidate register does not exist on Pascal.
+            assert_eq!(MmioAccess::read32(&ctx.bar0_map, 0x00b8_30b0), 0);
+        }
+        unsafe { ctx.bar0_map.unmap() };
+    });
+}
+
+#[test]
 fn pre_gsp_flush_tlb_targets_attached_channel_root_shim_pdb() {
     use nv_win_core::gpu::legacy_hal::mmu_v2_pascal;
     use nv_win_core::gpu::MmioAccess;
