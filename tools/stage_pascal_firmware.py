@@ -15,7 +15,9 @@ Windows installation; the kernel loader reads the same
 `\\SystemRoot\\System32\\drivers\\pascal_gp10x.bin`. `--sys`,
 `--driver-store` and `--out` override them independently. When the DriverStore
 holds several `nv*.inf_amd64_*` packages, automatic discovery uses the
-newest-sorted one that carries every required role.
+newest-sorted one that carries every required role. `--verify PATH` validates
+an already-staged container against the role table (and an optional
+`--expected-sha256 HEX`) without reading any driver source.
 
 Nothing proprietary lives in this repository or in this script: the role table
 below holds only sizes, descriptor/bundle/tag identifiers and SHA-256 digests.
@@ -466,6 +468,77 @@ def pack_container(source_sha256: bytes, selected: List[Selected]) -> bytes:
     return MAGIC + struct.pack("<II", VERSION, len(selected)) + source_sha256 + bytes(table) + bytes(payload)
 
 
+class ContainerSummary(NamedTuple):
+    records: int
+    source_sha256: str
+    container_sha256: str
+    size: int
+
+
+def verify_container(
+    data: bytes,
+    roles: Optional[Tuple[Role, ...]] = None,
+    expected_sha256: Optional[str] = None,
+) -> ContainerSummary:
+    """Validate a complete NVRSFW01 container against the verified role table."""
+    if roles is None:
+        roles = ROLES
+    if len(data) < PREFIX:
+        raise ValueError("container is shorter than the 48-byte header")
+    if data[:8] != MAGIC:
+        raise ValueError(f"bad container magic {data[:8]!r} (expected {MAGIC!r})")
+    version, count = struct.unpack_from("<II", data, 8)
+    if version != VERSION:
+        raise ValueError(f"unsupported container version {version} (expected {VERSION})")
+    if count != len(roles):
+        raise ValueError(f"container has {count} records (expected {len(roles)})")
+    header = PREFIX + RECORD * count
+    if len(data) < header:
+        raise ValueError("container is shorter than its record table")
+    source_sha256 = data[16:48].hex()
+    expected_offset = header
+    for index, role in enumerate(roles):
+        base = PREFIX + RECORD * index
+        descriptor, bundle, tag, decoded, stored, flags, offset, reserved = struct.unpack_from(
+            "<8I", data, base
+        )
+        table_digest = data[base + 32 : base + 64].hex()
+        if (descriptor, bundle, tag, decoded, stored, flags) != (
+            role.descriptor,
+            role.bundle,
+            role.tag,
+            role.decoded_size,
+            role.stored_size,
+            role.flags,
+        ):
+            raise ValueError(f"record {index} ({role.name}) header does not match the verified role table")
+        if reserved != 0:
+            raise ValueError(f"record {index} ({role.name}) reserved field is {reserved:#x}, expected 0")
+        while expected_offset % 8:
+            expected_offset += 1
+        if offset != expected_offset:
+            raise ValueError(
+                f"record {index} ({role.name}) payload offset {offset:#x}, expected {expected_offset:#x}"
+            )
+        end = offset + stored
+        if end > len(data):
+            raise ValueError(f"record {index} ({role.name}) payload is truncated")
+        payload = data[offset:end]
+        if hashlib.sha256(payload).hexdigest() != role.stored_sha256:
+            raise ValueError(f"record {index} ({role.name}) payload SHA-256 does not match the verified role")
+        if table_digest != role.stored_sha256:
+            raise ValueError(f"record {index} ({role.name}) table SHA-256 does not match the verified role")
+        expected_offset = end
+    if len(data) != expected_offset:
+        raise ValueError(f"container has {len(data) - expected_offset} trailing byte(s)")
+    container_sha256 = hashlib.sha256(data).hexdigest()
+    if expected_sha256 is not None and container_sha256 != expected_sha256.strip().lower():
+        raise ValueError(
+            f"container SHA-256 {container_sha256} does not match expected {expected_sha256.strip().lower()}"
+        )
+    return ContainerSummary(count, source_sha256, container_sha256, len(data))
+
+
 def system_root() -> str:
     """The active Windows directory (%SystemRoot%), for the default paths."""
     for name in ("SystemRoot", "SYSTEMROOT", "windir"):
@@ -583,7 +656,36 @@ def main(argv: Optional[List[str]] = None) -> int:
     src.add_argument("--driver-store", help="DriverStore nv*.inf_amd64_* folder to read nvlddmkm.sys from")
     ap.add_argument("--out", help=f"container path (default: %%SystemRoot%%\\System32\\drivers\\{OUT_NAME})")
     ap.add_argument("--dry-run", action="store_true", help="select and report, but write nothing")
+    ap.add_argument("--verify", metavar="PATH", help="verify an existing NVRSFW01 container and exit")
+    ap.add_argument("--expected-sha256", metavar="HEX", help="with --verify, require this container SHA-256")
     args = ap.parse_args(argv)
+
+    if args.expected_sha256 is not None and args.verify is None:
+        ap.error("--expected-sha256 requires --verify")
+    if args.verify is not None:
+        if args.sys or args.driver_store or args.out or args.dry_run:
+            ap.error("--verify cannot be combined with --sys, --driver-store, --out or --dry-run")
+        path = Path(args.verify)
+        try:
+            data = path.read_bytes()
+        except OSError as error:
+            print(f"error: {path}: cannot read ({error.strerror or error})", file=sys.stderr)
+            return 1
+        try:
+            summary = verify_container(data, expected_sha256=args.expected_sha256)
+        except ValueError as error:
+            print(f"error: {path}: {error}", file=sys.stderr)
+            return 1
+        known = KNOWN_SOURCES.get(summary.source_sha256)
+        print(
+            f"Verified {path}: {summary.records} records, {summary.size} bytes, "
+            f"container SHA-256 {summary.container_sha256}"
+        )
+        print(
+            f"Source SHA-256 {summary.source_sha256} "
+            f"({'build ' + known if known else 'not in the verified build list'})"
+        )
+        return 0
 
     # --dry-run writes nothing, so it needs no output path (and no SystemRoot off Windows).
     out: Optional[Path] = Path(args.out) if args.out else (None if args.dry_run else default_out())

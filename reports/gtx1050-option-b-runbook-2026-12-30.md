@@ -52,17 +52,27 @@ driver, certificate, or GPU state was changed.**
 1. `tools/stage_pascal_firmware.py` auto-discovery changed from the
    `nv_dispi.inf_amd64_*` glob to `nv*.inf_amd64_*`, and packages without
    `nvlddmkm.sys` are still ignored. Discovery now finds this laptop's
-   `nvlti.inf_amd64_fc2271e4849237c2` package automatically.
-   Tests: `tests/stage-pascal-firmware/test_stage_pascal_firmware.py` 28 passed
-   (including real-driver discovery with `NV_WIN_PASCAL_SYS` and the live
-   `nvlti` auto-discovery dry-run).
+   `nvlti.inf_amd64_fc2271e4849237c2` package automatically. Added
+   `--verify PATH [--expected-sha256 HEX]` to validate an existing staged
+   `NVRSFW01` container against the 43-role table (header/version/count,
+   role fields, offsets, payload and table digests, trailing bytes) without
+   reading a driver source. Tests:
+   `tests/stage-pascal-firmware/test_stage_pascal_firmware.py` 31 tests passed
+   (including `NV_WIN_PASCAL_SYS` real-driver discovery + verification and the
+   live `nvlti` auto-discovery dry-run).
 2. `tools/switch_driver.ps1 -To Stock` now uses `Test-NvStockPackage` from
    `tools/umd_registry.ps1`: it recognizes stock NVIDIA Display-class INF leaves
    including OEM-renamed `nvlti.inf`, never treats `nvdriver_wddm.inf` as stock,
-   and rejects non-display packages. Tests: `tools/test_install_driver.ps1`
-   23 cases passed.
-3. This runbook records the Option B host-specific steps, the expected Code 43
-   install quirk, the real Trial registry path, and rollback details.
+   and rejects non-display packages.
+3. `tools/install_driver.ps1 -AllowExpectedCode43` accepts a bound GPU with
+   ProblemCode 43 as the expected Phase 1 fail-closed result: after confirming
+   the installed package is the one bound, it leaves the package staged/bound,
+   skips UMD registry wiring, prints the expected-Code-43 device detail, and
+   exits 0. Without the switch, Code 43 still throws; Code 52, degraded devices,
+   Code 14 pending-reboot, no-bound-device and mismatched-package handling are
+   unchanged. Tests: `tools/test_install_driver.ps1` 25 cases passed.
+4. This runbook records the Option B host-specific steps, the expected Code 43
+   install behavior, the real Trial registry path, and rollback details.
 
 ## Prerequisites (do not start until the user is present)
 
@@ -91,17 +101,24 @@ driver, certificate, or GPU state was changed.**
      `.sys` + `.cat`, exports `nvdriver_wddm_test.cer`.
    - verify `Get-AuthenticodeSignature` on `.sys`/`.cat` is `Valid`; confirm
      package `.sys` hash matches `target\wddm\nvdriver_wddm.sys`.
-2. Elevated shell: copy firmware:
-   `Copy-Item target\pascal-fw\pascal_gp10x.bin C:\Windows\System32\drivers\pascal_gp10x.bin`
-   and verify SHA-256 matches `B87793F4...A5B4`.
+2. Elevated shell: stage and verify firmware in place:
+   `python tools\stage_pascal_firmware.py`
+   writes `C:\Windows\System32\drivers\pascal_gp10x.bin` atomically from the
+   stock 582.78 `nvlti` package (43 roles, 408,896 B, container SHA-256
+   `b87793f4ab0e0a142838c6098731a6508cb748deef5e1ccc097b142eacc7a5b4`), then:
+   `python tools\stage_pascal_firmware.py --verify C:\Windows\System32\drivers\pascal_gp10x.bin --expected-sha256 b87793f4ab0e0a142838c6098731a6508cb748deef5e1ccc097b142eacc7a5b4`
+   (Alternatively copy `target\pascal-fw\pascal_gp10x.bin` manually and run the
+   same `--verify` command; it fails on any role, digest, offset or hash mismatch.)
 3. Elevated install Phase 1 (expected Code 43):
-   `powershell -NoProfile -ExecutionPolicy Bypass -File tools\install_driver.ps1 -PackageDir C:\Users\willi\nvdriver-package`
+   `powershell -NoProfile -ExecutionPolicy Bypass -File tools\install_driver.ps1 -PackageDir C:\Users\willi\nvdriver-package -AllowExpectedCode43`
    - imports `nvdriver_wddm_test.cer` into LocalMachine Root + TrustedPublisher,
-     `pnputil /add-driver ... /install`, waits for bind.
-   - **Expected quirk:** `install_driver.ps1` treats ProblemCode 43 as install
-     failure and throws `"bound ... did not start cleanly"` (exit 1). The package
-     remains bound to `nvdriver_wddm`; UMD registry wiring is skipped. Verify
-     Device Manager/service = `nvdriver_wddm`, ProblemCode 43, and
+     `pnputil /add-driver ... /install`, waits for bind, verifies the bound device
+     is on the package just installed, leaves the package bound, skips UMD
+     registry wiring, and exits 0 on the expected Code 43 result.
+   - Without `-AllowExpectedCode43`, ProblemCode 43 still throws
+     `"bound ... did not start cleanly"` (exit 1) while leaving the package bound
+     and UMD registry unwired; use the switch for the clean Phase 1 flow.
+   - Verify Device Manager/service = `nvdriver_wddm`, ProblemCode 43, and
      `C:\Windows\Temp\nvwin_klog.txt` has `PreGspProbe`, `PreGspCfg`,
      `PreGspFw` (43 records, source hash), `PreGspStop` code 1.
    - Do not arm `NvdriverBootGuard` for Phase 1/2: it is not registered and would
@@ -138,13 +155,17 @@ driver, certificate, or GPU state was changed.**
 ## Validation and offline evidence
 
 `tools\validate_all.ps1` with LLVM on `PATH`
-(`target\validate-after-option-b-tooling.log`): **ALL 6/6 VALIDATION GATES
-PASSED**; workspace lib 6,143 passed / 164 ignored, release miniport 525 passed,
-Python stage-Pascal tests 28 passed, `test_install_driver.ps1` 23 cases passed,
-release `.sys` 871,424 bytes SHA-256
-`0ba908c4b64282dd6a01f8d146b14db59f53853ab1e7db499d44efff172f5843`, PE gate
-`passed: true`, largest stack 968 B, 0 SIMD. The real host auto-discovery
+(`target\validate-after-option-b-phase1-tooling.log`): **ALL 6/6 VALIDATION
+GATES PASSED**; workspace lib 6,146 passed / 164 ignored, release miniport 529
+passed, Python stage-Pascal tests 31 (30 offline + 1 env-gated real-driver
+discovery test; skipped without `NV_WIN_PASCAL_SYS`), `test_install_driver.ps1`
+25 cases passed, release `.sys` 873,984 bytes SHA-256
+`0f76316713504367c3252da34148c9ef80fbed305806cc06aaa22933430cea40`, PE gate
+`passed: true`, largest stack 1000 B, 0 SIMD. The real host auto-discovery
 dry-run (`python tools\stage_pascal_firmware.py --dry-run` without `--sys`)
 found `nvlti.inf_amd64_fc2271e4849237c2` and produced the 43-role container
-SHA-256 `b87793f4ab0e0a142838c6098731a6508cb748deef5e1ccc097b142eacc7a5b4`.
+SHA-256 `b87793f4ab0e0a142838c6098731a6508cb748deef5e1ccc097b142eacc7a5b4`;
+`--verify target\pascal-fw\pascal_gp10x.bin --expected-sha256 b877...a5b4`
+verified 43 records / 408,896 bytes and source build 582.78. The real-driver
+stage-Pascal test with `NV_WIN_PASCAL_SYS` also ran all 31 tests OK.
 No hardware, boot, certificate, or driver changes were made.

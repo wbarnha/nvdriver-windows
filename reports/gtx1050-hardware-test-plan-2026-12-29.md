@@ -115,7 +115,10 @@ asleep or needs the laptop:
    - `bcdedit /set testsigning on`; reboot.
 4. Run the test-signed driver through `tools/install_driver.ps1` or
    `switch_driver.ps1`; keep stock 582.78 package names/versions so rollback
-   can restore it.
+   can restore it. Stage/verify `pascal_gp10x.bin` with
+   `tools/stage_pascal_firmware.py` + `--verify PATH --expected-sha256 ...`,
+   and use `install_driver.ps1 -AllowExpectedCode43` for the Phase 1 expected
+   fail-closed Code 43 install (UMD registry wiring is skipped).
 5. Rollback after testing (same elevated shell):
    `tools/install_driver.ps1 -Uninstall` (or `switch_driver.ps1` back to stock),
    verify Device Manager binds 582.78 with no Code 43,

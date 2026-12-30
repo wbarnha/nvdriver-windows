@@ -251,4 +251,30 @@ foreach ($case in @(
     Assert-Eq (Test-NvStockPackage -OriginalName $case.Name -ClassName $case.Class) $case.Want $case.Label
 }
 
-Write-Host 'PASS install_driver bind/start, retry, package-binding and absent-GPU tests (23 cases)'
+# 24. Expected Code 43 mode: only ProblemCode 43 becomes terminal ExpectedCode43 when allowed;
+# every other failure (Code 52, unsigned; Code 14 still RebootRequired) keeps its normal result.
+$r = Test-NvDriverInstallState -BoundDevices @($code43) -PnpExit 0 -AllowExpectedCode43
+Assert-Eq $r.Outcome 'ExpectedCode43' 'expected-code43-exit-0'
+Assert-Eq $r.Code43Devices.Count 1 'expected-code43-device-count'
+Assert-Eq $r.FailedDevices.Count 0 'expected-code43-failed-count'
+Assert-Eq (Test-NvDriverInstallState -BoundDevices @($code43) -PnpExit 3010 -AllowExpectedCode43).Outcome 'RebootRequired' 'expected-code43-exit-3010'
+Assert-Eq (Test-NvDriverInstallState -BoundDevices @($code52) -PnpExit 0 -AllowExpectedCode43).Outcome 'Failed' 'expected-code43-reject-code52'
+Assert-Eq (Test-NvDriverInstallState -BoundDevices @($degraded) -PnpExit 0 -AllowExpectedCode43).Outcome 'Failed' 'expected-code43-reject-degraded'
+$r = Test-NvDriverInstallState -BoundDevices @($okGpu, $code43) -PnpExit 0 -AllowExpectedCode43
+Assert-Eq $r.Outcome 'ExpectedCode43' 'expected-code43-mixed'
+Assert-Eq $r.StartedDevices.Count 1 'expected-code43-mixed-started'
+Assert-Eq $r.Code43Devices.Count 1 'expected-code43-mixed-code43'
+
+# 25. Wait-NvDriverBindState returns immediately on ExpectedCode43 when allowed (no retry),
+# while default mode still retries Code 43 and fails (case 10).
+$script:calls = 0
+$script:sleeps = 0
+$r = Wait-NvDriverBindState -PnpExit 0 -MaxAttempts 4 -DelaySeconds 1 -AllowExpectedCode43 -SleepAction { param($s) $script:sleeps++ } -Probe {
+    $script:calls++
+    @($code43)
+}
+Assert-Eq $r.Outcome 'ExpectedCode43' 'wait-expected-code43'
+Assert-Eq $script:calls 1 'wait-expected-code43-calls'
+Assert-Eq $script:sleeps 0 'wait-expected-code43-sleeps'
+
+Write-Host 'PASS install_driver bind/start, retry, package-binding, expected-Code43 and absent-GPU tests (25 cases)'

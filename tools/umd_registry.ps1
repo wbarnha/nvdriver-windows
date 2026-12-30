@@ -149,14 +149,18 @@ function Set-NvUmdRegistryValues {
 }
 
 # Pure decision helper for install_driver.ps1: classifies present display adapters bound to
-# service 'nvdriver_wddm' into Started, RebootRequired, NoBoundDevice, or Failed.
+# service 'nvdriver_wddm' into Started, RebootRequired, NoBoundDevice, Failed, or (only when
+# -AllowExpectedCode43 is passed) ExpectedCode43.
 # Code 14 (CM_PROB_NEED_RESTART) is treated as RebootRequired regardless of whether pnputil
 # returned 0 or 3010 so hot-switches and bootguard rollbacks do not false-fail.
+# Code 43 is the expected Phase 1 fail-closed start result for the pre-GSP Pascal path; the
+# switch keeps it terminal without accepting any other problem code.
 function Test-NvDriverInstallState {
     [CmdletBinding()]
     param(
         [AllowEmptyCollection()][AllowNull()][object[]]$BoundDevices = @(),
-        [int]$PnpExit = 0
+        [int]$PnpExit = 0,
+        [switch]$AllowExpectedCode43
     )
 
     $bound = @($BoundDevices | Where-Object { $null -ne $_ })
@@ -166,21 +170,26 @@ function Test-NvDriverInstallState {
             BoundDevices   = @()
             StartedDevices = @()
             RebootDevices  = @()
+            Code43Devices  = @()
             FailedDevices  = @()
         }
     }
 
     $started = @($bound | Where-Object { $_.Status -ieq 'OK' -and [int]$_.ProblemCode -eq 0 })
     $reboot = @($bound | Where-Object { [int]$_.ProblemCode -eq 14 }) # CM_PROB_NEED_RESTART
+    $code43 = @($bound | Where-Object { [int]$_.ProblemCode -eq 43 })
     $failed = @($bound | Where-Object {
         -not ($_.Status -ieq 'OK' -and [int]$_.ProblemCode -eq 0) -and
-        ([int]$_.ProblemCode -ne 14)
+        ([int]$_.ProblemCode -ne 14) -and
+        -not ($AllowExpectedCode43 -and [int]$_.ProblemCode -eq 43)
     })
 
     $outcome = if ($failed.Count -gt 0) {
         'Failed'
     } elseif ($reboot.Count -gt 0 -or $PnpExit -eq 3010) {
         'RebootRequired'
+    } elseif ($AllowExpectedCode43 -and $code43.Count -gt 0) {
+        'ExpectedCode43'
     } else {
         'Started'
     }
@@ -190,6 +199,7 @@ function Test-NvDriverInstallState {
         BoundDevices   = $bound
         StartedDevices = $started
         RebootDevices  = $reboot
+        Code43Devices  = $code43
         FailedDevices  = $failed
     }
 }
@@ -242,7 +252,8 @@ function Test-NvInfGpuAbsent {
 
 # Polls $Probe up to $MaxAttempts times when pnputil has just returned so transient PnP start
 # states settle before failing install_driver.ps1 / switch_driver.ps1 / bootguard.ps1.
-# Returns immediately on the first attempt when Outcome is Started or RebootRequired.
+# Returns immediately on the first attempt when Outcome is Started, RebootRequired, or (with
+# -AllowExpectedCode43) ExpectedCode43.
 function Wait-NvDriverBindState {
     [CmdletBinding()]
     param(
@@ -250,6 +261,7 @@ function Wait-NvDriverBindState {
         [int]$PnpExit = 0,
         [int]$MaxAttempts = 5,
         [int]$DelaySeconds = 1,
+        [switch]$AllowExpectedCode43,
         [scriptblock]$SleepAction = { param([int]$s) Start-Sleep -Seconds $s }
     )
 
@@ -257,8 +269,8 @@ function Wait-NvDriverBindState {
     $last = $null
     for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
         $devices = @(& $Probe)
-        $last = Test-NvDriverInstallState -BoundDevices $devices -PnpExit $PnpExit
-        if ($last.Outcome -eq 'Started' -or $last.Outcome -eq 'RebootRequired') {
+        $last = Test-NvDriverInstallState -BoundDevices $devices -PnpExit $PnpExit -AllowExpectedCode43:$AllowExpectedCode43
+        if ($last.Outcome -eq 'Started' -or $last.Outcome -eq 'RebootRequired' -or $last.Outcome -eq 'ExpectedCode43') {
             return $last
         }
         if ($attempt -lt $MaxAttempts -and $DelaySeconds -gt 0) {

@@ -24,6 +24,10 @@ param(
     # switched off): stage the package without changing display class keys. A present GPU
     # still goes through the normal bind and startup checks.
     [switch]$AllowAbsentGpu,
+    # Phase 1 pre-GSP bring-up: accept a bound GPU that reports ProblemCode 43 as the expected
+    # fail-closed result. The package stays bound, UMD registry wiring is skipped, and any other
+    # failure (including a mismatched package or unsigned Code 52) still throws.
+    [switch]$AllowExpectedCode43,
     [string]$PackageDir = ""
 )
 
@@ -280,7 +284,7 @@ if ($AllowAbsentGpu -and (Test-NvInfGpuAbsent -InfText $infText)) {
     exit 0
 }
 
-$installState = Wait-NvDriverBindState -Probe $probeBoundDevices -PnpExit $pnpExit -MaxAttempts 5 -DelaySeconds 1
+$installState = Wait-NvDriverBindState -Probe $probeBoundDevices -PnpExit $pnpExit -MaxAttempts 5 -DelaySeconds 1 -AllowExpectedCode43:$AllowExpectedCode43
 if ($installState.Outcome -eq 'NoBoundDevice' -or $installState.Outcome -eq 'Failed') {
     Write-Host ""
     Write-Host "==> Diagnostics: Win32_VideoController" -ForegroundColor Yellow
@@ -313,6 +317,12 @@ if ($binding.Outcome -eq 'Mismatched') {
     Write-Warning "Could not confirm that the GPU is bound to the package just installed ($wanted): the device's INF name and driver version could not be read."
 }
 
+if ($installState.Outcome -eq 'ExpectedCode43') {
+    $detail = ($installState.Code43Devices | ForEach-Object { "$($_.Name) [$($_.InstanceId)] Status=$($_.Status) ProblemCode=$($_.ProblemCode)" }) -join "; "
+    Write-Host "==> Expected Code 43 (Phase 1 fail-closed start): $detail" -ForegroundColor Yellow
+    Write-Host "    Package $wanted is bound; UMD registry wiring is skipped in this mode." -ForegroundColor Yellow
+}
+
 # Wire the local DriverStore UMD paths (Direct3D / Vulkan / OpenGL / OpenCL, 64- and 32-bit)
 # when stock NVIDIA user-mode libraries exist. Runs only after a present GPU bound and
 # either started cleanly or is pending reboot, so a failed install leaves class-key UMD
@@ -330,7 +340,7 @@ if (Test-Path (Join-Path $PackageDir 'nvcubins.bin')) {
         Sort-Object LastWriteTime -Descending |
         Select-Object -First 1 | ForEach-Object { Split-Path -Parent $_.FullName }
 }
-if ($hostUmdDir) {
+if ($hostUmdDir -and $installState.Outcome -ne 'ExpectedCode43') {
     $classRoot = "HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
     $subkeys = Get-ChildItem $classRoot -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -match "^\d{4}$" }
     foreach ($sk in $subkeys) {
@@ -358,6 +368,8 @@ if ($nvSmi -and $installState.Outcome -eq 'Started') {
 }
 if ($installState.Outcome -eq 'Started') {
     Write-Host "Installation complete ($($installState.StartedDevices.Count) GPU(s) started). To roll back cleanly at any time, run: .\install_driver.ps1 -Uninstall" -ForegroundColor Green
+} elseif ($installState.Outcome -eq 'ExpectedCode43') {
+    Write-Host "Phase 1 complete as expected ($($installState.Code43Devices.Count) GPU(s) bound with Code 43; UMD registry paths unchanged). To roll back cleanly at any time, run: .\install_driver.ps1 -Uninstall" -ForegroundColor Yellow
 } else {
     Write-Host "Installation staged and bound ($($installState.BoundDevices.Count) GPU(s) pending reboot; pnputil exit $pnpExit). Reboot Windows to start nvdriver_wddm. To roll back cleanly at any time, run: .\install_driver.ps1 -Uninstall" -ForegroundColor Yellow
 }

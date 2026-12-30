@@ -417,6 +417,93 @@ class SyntheticSelection(unittest.TestCase):
         self.assertEqual(selected[0].stored, PAYLOADS["x"])
 
 
+class ContainerVerification(unittest.TestCase):
+    """verify_container() and the --verify CLI on synthetic containers."""
+
+    def container(self) -> bytes:
+        pe = stage.PeImage(synthetic_pe(PAYLOADS, [[(0x11, "x"), (0x22, "y")]], ["z"]))
+        with mock.patch.object(stage, "ROLES", TEST_ROLES):
+            selected, missing = stage.select(pe)
+        self.assertEqual(missing, [])
+        return stage.pack_container(hashlib.sha256(b"source").digest(), selected)
+
+    def test_verify_accepts_valid_container_and_expected_hash(self) -> None:
+        blob = self.container()
+        digest = hashlib.sha256(blob).hexdigest()
+        summary = stage.verify_container(blob, roles=TEST_ROLES, expected_sha256=digest.upper())
+        self.assertEqual(summary.records, len(TEST_ROLES))
+        self.assertEqual(summary.size, len(blob))
+        self.assertEqual(summary.container_sha256, digest)
+        self.assertEqual(summary.source_sha256, hashlib.sha256(b"source").hexdigest())
+
+    def test_verify_rejects_malformed_or_corrupted_containers(self) -> None:
+        blob = self.container()
+
+        def mutate(change) -> bytes:
+            data = bytearray(blob)
+            change(data)
+            return bytes(data)
+
+        cases = {
+            "magic": mutate(lambda b: b.__setitem__(0, b[0] ^ 1)),
+            "version": mutate(lambda b: struct.pack_into("<I", b, 8, stage.VERSION + 1)),
+            "count": mutate(lambda b: struct.pack_into("<I", b, 12, len(TEST_ROLES) - 1)),
+            "header": mutate(lambda b: struct.pack_into("<I", b, stage.PREFIX, 0xDEAD)),
+            "reserved": mutate(lambda b: struct.pack_into("<I", b, stage.PREFIX + 28, 1)),
+            "table-digest": mutate(lambda b: b.__setitem__(stage.PREFIX + 32, b[stage.PREFIX + 32] ^ 1)),
+            "payload": mutate(lambda b: b.__setitem__(stage.PREFIX + stage.RECORD * len(TEST_ROLES), b[stage.PREFIX + stage.RECORD * len(TEST_ROLES)] ^ 1)),
+            "truncated": blob[:-1],
+            "trailing": blob + b"\0",
+        }
+        for label, data in cases.items():
+            with self.subTest(label=label):
+                with self.assertRaises(ValueError):
+                    stage.verify_container(data, roles=TEST_ROLES)
+        with self.assertRaises(ValueError):
+            stage.verify_container(blob, roles=TEST_ROLES, expected_sha256="0" * 64)
+        with self.assertRaises(ValueError):
+            stage.verify_container(blob[:20], roles=TEST_ROLES)
+
+    def test_verify_cli_prints_summary_and_rejects_bad_hash(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "pascal_gp10x.bin"
+            blob = self.container()
+            path.write_bytes(blob)
+            digest = hashlib.sha256(blob).hexdigest()
+            out = io.StringIO()
+            with mock.patch.object(stage, "ROLES", TEST_ROLES), redirect_stdout(out):
+                self.assertEqual(
+                    stage.main(["--verify", str(path), "--expected-sha256", digest]),
+                    0,
+                )
+            text = out.getvalue()
+            self.assertIn("Verified", text)
+            self.assertIn(digest, text)
+            self.assertIn("build", text)
+
+            err = io.StringIO()
+            with mock.patch.object(stage, "ROLES", TEST_ROLES), redirect_stderr(err):
+                self.assertEqual(
+                    stage.main(["--verify", str(path), "--expected-sha256", "0" * 64]),
+                    1,
+                )
+            self.assertIn("does not match expected", err.getvalue())
+
+            err = io.StringIO()
+            with redirect_stderr(err):
+                self.assertEqual(stage.main(["--verify", str(Path(tmp) / "missing.bin")]), 1)
+            self.assertIn("cannot read", err.getvalue())
+
+            with redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as ctx:
+                    stage.main(["--verify", str(path), "--sys", "nvlddmkm.sys"])
+            self.assertEqual(ctx.exception.code, 2)
+            with redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as ctx:
+                    stage.main(["--expected-sha256", digest])
+            self.assertEqual(ctx.exception.code, 2)
+
+
 @unittest.skipUnless(os.environ.get("NV_WIN_PASCAL_SYS"), "NV_WIN_PASCAL_SYS not set")
 class RealDriverDiscovery(unittest.TestCase):
     """Discovery picks the intact package over a damaged newer one; output is unchanged."""
@@ -427,6 +514,9 @@ class RealDriverDiscovery(unittest.TestCase):
             base = Path(tmp)
             explicit = base / "explicit.bin"
             self.assertEqual(run_main(["--sys", str(real), "--out", str(explicit)]), 0)
+            verified = stage.verify_container(explicit.read_bytes())
+            self.assertEqual(verified.records, len(stage.ROLES))
+            self.assertEqual(verified.source_sha256, hashlib.sha256(real.read_bytes()).hexdigest())
 
             root = base / "Windows"
             paths = make_windows_tree(root, [PACKAGE_A, PACKAGE_B])
