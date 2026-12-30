@@ -501,9 +501,11 @@ impl PreGspRuntime {
     /// When `display_present` is true (Pascal display fuse unfused), the
     /// GP106/Pascal internal display reservations (64 KiB display-instance
     /// memory plus the 4-head ISO heap) are also excluded as a conservative
-    /// top-of-VRAM range and removed from the driver VRAM heap. The NvDisplay
-    /// `0x625f04` VGA-workspace register is not derived for Pascal EVO and is
-    /// not read or reserved here.
+    /// top-of-VRAM range and removed from the driver VRAM heap. The Pascal EVO
+    /// `NV_PDISP_VGA_WORKSPACE_BASE` register at `0x619f04` (`_nv060396rm`) is
+    /// read once; its `_nv044084rm` extra bytes are added to the same top range
+    /// and logged as `PreGspVga`. An unreadable register reserves the 1 MiB
+    /// worst case and logs tag 0; fused-off display skips the read.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn prepare_owned_with_display(
@@ -564,7 +566,25 @@ impl PreGspRuntime {
             let fb_bytes = probe
                 .vram_bytes()
                 .ok_or(StageFError::Plan(wddm_plan::Error::VramUnknown))?;
-            match display_plan::pascal_evo_internal_display_range(fb_bytes) {
+            let raw_vga = nv_win_core::gpu::MmioAccess::read32(
+                &*bar0,
+                display_plan::PASCAL_EVO_VGA_WORKSPACE_BASE,
+            );
+            let vga_extra = if display_plan::vga_register_unreadable(raw_vga) {
+                crate::klog::record(
+                    b"PreGspVga",
+                    0,
+                    u64::from(raw_vga),
+                    display_plan::PASCAL_EVO_VGA_WORKSPACE_MAX_EXTRA_BYTES,
+                    0,
+                );
+                display_plan::PASCAL_EVO_VGA_WORKSPACE_MAX_EXTRA_BYTES
+            } else {
+                let extra = display_plan::pascal_evo_vga_workspace_extra_bytes(fb_bytes, raw_vga);
+                crate::klog::record(b"PreGspVga", 1, u64::from(raw_vga), extra, 0);
+                extra
+            };
+            match display_plan::pascal_evo_display_range(fb_bytes, vga_extra) {
                 Ok(range) => {
                     owner.exclude(range).map_err(StageFError::Fb)?;
                     crate::klog::record(

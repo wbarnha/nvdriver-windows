@@ -252,11 +252,13 @@ returns `STATUS_NOT_SUPPORTED` (Code 43). Everything below M0 is planned work.
   reports the firmware/previous-owner framebuffer; a BAR1-mapped framebuffer reserves
   `Pitch * Height` rounded to 64 KiB and logs `PreGspDisp`/`PreGspCons`, gated by the
   Pascal display fuse (`0x21c04`), with malformed geometry/VRAM crossings failing closed
-  (`PreGspPub` code 13). Pascal EVO internal display reservations are now derived too:
-  display-present adds 64 KiB display-instance memory plus the 4-head ISO heap
-  (`0x24_0000`) as a `0x25_0000` top-of-VRAM exclusion (`PreGspDispRes`), removed from
-  the driver heap; the NvDisplay VGA-workspace register (`0x625f04`) is not derived for
-  Pascal EVO. Stage F publication now also reads the nine silicon fuse/PMC words through
+  (`PreGspPub` code 13). Pascal EVO internal display reservations and the EVO
+  VGA-workspace register are now derived too: display-present adds 64 KiB
+  display-instance memory plus the 4-head ISO heap (`0x24_0000`) and the
+  `_nv044084rm` VGA-workspace extra from register `0x619f04` (`_nv060396rm`;
+  NvDisplay `0x625f04` remains unused for Pascal EVO) as a top-of-VRAM exclusion
+  (`PreGspVga`/`PreGspDispRes`), removed from the driver heap; an unreadable
+  register reserves the 1 MiB worst case. Stage F publication now also reads the nine silicon fuse/PMC words through
   BAR0 and completes GPU init with the 580.178.04 `_nv048788rm` SHA-1 hardware GPU UUID
   (`PreGspUuid` tag 1 `[uuid_lo, uuid_hi, 0]`), falling back to the zero placeholder
   (`PreGspUuid` tag 0, UUID/GID controls `NOT_READY`) when any read is a PRI-error or
@@ -280,10 +282,10 @@ returns `STATUS_NOT_SUPPORTED` (Code 43). Everything below M0 is planned work.
   ownership + per-channel cloned MAIN contexts, and the host-mocked `Trial\PreGspIntr` path
   exist; channels sit on runlist 0, complete from `GP_GET` polling or a decoded hardware
   interrupt wake, and submitted work is not expected to execute on silicon yet), WDDM
-  large-page allocation behaviour on silicon beyond the host-tested 2 MiB PTE encoding, the
-  Pascal EVO VGA-workspace register (display-instance/ISO reservations are now host-tested
-  exclusions alongside the VGA/display aperture, discovered WPR protected ranges and
-  BAR1-mapped POST console range; active VPR fails closed), live validation of the
+  large-page allocation behaviour on silicon beyond the host-tested 2 MiB PTE encoding,
+  live validation of the host-tested Pascal EVO display-instance/ISO + VGA-workspace
+  (`0x619f04`) reservations alongside the VGA/display aperture, discovered WPR protected
+  ranges and BAR1-mapped POST console range (active VPR fails closed), live validation of the
   host-tested fuse-derived GPU UUID wire-up, and live
   validation of the BAR1 host-aperture table owner / host-aperture DDIs and all other Stage
   F paths

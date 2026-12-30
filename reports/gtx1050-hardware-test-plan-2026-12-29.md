@@ -20,9 +20,10 @@ the recommended path is an isolated test environment.
   protected ranges (active VPR refuses discovery), host-mocked WDDM
   POST-display console framebuffer discovery via
   `DxgkCbAcquirePostDisplayOwnership` + display-fuse gating, host-mocked Pascal
-  EVO display-instance/ISO internal reservations (NvDisplay `0x625f04`
-  VGA-workspace register not derived), and host-mocked hardware fuse-derived
-  GPU UUID completion (`PreGspUuid`) from the Windows local budget);
+  EVO display-instance/ISO internal reservations plus the derived Pascal EVO
+  VGA-workspace register (`0x619f04`; NvDisplay `0x625f04` remains unused for
+  EVO), and host-mocked hardware fuse-derived GPU UUID completion
+  (`PreGspUuid`) from the Windows local budget);
   `tools\validate_all.ps1` 6/6 gates pass with LLVM on `PATH`.
   StartDevice on Pascal is still fail-closed: read-only preflight, logs
   `PreGspProbe`, `PreGspCfg`, `PreGspFw` (43-role container), `PreGspStop` code
@@ -334,9 +335,10 @@ fail closed as faulted fences); all PRAMIN/CCSR/MMIO/runlist/root-page/BAR1
 writes, the BAR1 table owner, engine discovery, the Stage E GR path, persistent
 GR ownership, per-channel GR context mapping, per-PDB TLB invalidation, 2 MiB
 large-page PTE encoding, Stage F VGA/display + WPR segment exclusions,
-POST-display console discovery and Pascal EVO display-instance/ISO reservations,
-the fuse-derived GPU UUID wire-up, the interrupt path and the host-aperture
-DDIs are host-mocked only.
+POST-display console discovery, Pascal EVO display-instance/ISO reservations
+and the EVO VGA-workspace register derivation (`0x619f04`), the fuse-derived
+GPU UUID wire-up, the interrupt path and the host-aperture DDIs are host-mocked
+only.
 Expected records: `PreGspIntr`, `PreGspIntrCfg` (with `Trial\PreGspIntr`:
 `[1, gr_bit, ce_mask | nonstall<<32, stall | rearm<<32 | vector_mask<<40]` or
 `[0, detail, 0, 0]` and `PreGspPub` code 11 fail-closed), `PreGspIntrEn`
@@ -356,14 +358,19 @@ hardware_count, mask_lo, mask_hi]` or failure `[0, 15, detail, 0]`),
 `PreGspDisp` (state 0 unreadable fuse failure, 1 callback absent, 2 display
 fused off, 3 callback result `[status|width<<32, height|pitch<<32, physical]`),
 `PreGspCons` (`[1, start, end, bytes]` for a BAR1-mapped POST console range or
-`[0, detail, 0, 0]` for no range/failure), `PreGspDispRes` (`[1, start, end,
-0x250000]` for the Pascal EVO display-instance + 4-head ISO heap top-of-VRAM
-reservation when display is fused on, or `[0, detail, 0, 0]` on failure),
-`PreGspPub` tag 1 `[fb_bytes, local_bytes, aperture_bytes]` (on a flat mock
-4 GiB board with the 256 MiB GP107 reserve, `local_bytes = 3840 MiB - 256 KiB`
-for the VGA/display aperture; real discovery also subtracts both WPR ranges and
-any BAR1-mapped POST-display console range; invalid display geometry fails with
-`PreGspPub` code 13), `PreGspUuid` (`[1, uuid_lo, uuid_hi, 0]` for the 16-byte
+`[0, detail, 0, 0]` for no range/failure), `PreGspVga` (when display is fused
+on: tag 1 `[raw_0x619f04, extra_bytes, 0]` for a readable Pascal EVO
+VGA-workspace base register, or tag 0 `[raw, 0x100000, 0]` when unreadable and
+the 1 MiB worst case is reserved; `extra_bytes` is 0 for an invalid bit 3 or
+PRI word, otherwise `fb_bytes - base` clamped to 64 KiB), `PreGspDispRes` (`[1,
+start, end, bytes]` for the combined Pascal EVO display-instance + 4-head ISO
+heap `0x250000` + `PreGspVga` extra top-of-VRAM reservation when display is
+fused on, or `[0, detail, 0, 0]` on failure; size is `0x250000` with no active
+workspace, up to `0x350000`), `PreGspPub` tag 1 `[fb_bytes, local_bytes,
+aperture_bytes]` (on a flat mock 4 GiB board with the 256 MiB GP107 reserve,
+`local_bytes = 3840 MiB - 256 KiB` for the VGA/display aperture; real discovery
+also subtracts both WPR ranges and any BAR1-mapped POST-display console range;
+invalid display geometry fails with `PreGspPub` code 13), `PreGspUuid` (`[1, uuid_lo, uuid_hi, 0]` for the 16-byte
 hardware fuse SHA-1 UUID as two little-endian `u64` halves, or `[0, 0, 0, 0]`
 when any fuse/PMC read is a PRI-error or bus-loss sentinel and the zero
 placeholder is kept so UUID/GID controls answer `NOT_READY`), `PreGspBar1`
