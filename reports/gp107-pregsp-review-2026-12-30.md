@@ -304,7 +304,9 @@ local-segment exclusions) with no conflicts. Combined validation on this tree
 
 ## Second review: seven findings
 
-Branch `fix/gp107-pregsp-review-round-2`, based on `ab0a70b`. Every result is
+Branch `fix/gp107-pregsp-review-round-2`, based on `ab0a70b` and merged with
+`5bb4a48` (Pascal VGA workspace reservation), whose range is reported and refused
+like the other excluded ranges. Every result is
 offline `[V]`. The WDDM contracts were read in Microsoft's published WDK
 documentation. No VM, driver load, registry change or GPU was involved.
 
@@ -447,19 +449,19 @@ does not have. This limits session length, and the VM run must measure it.
 ### Validation of the second review
 
 Run on Linux with Rust 1.100.1. Miniport, clippy, format and `.sys` results are for the
-final code.
+merged code.
 
 | Check | Result |
 | --- | --- |
 | `cargo fmt --check`, workspace and `kernel-wddm` | pass |
 | `cargo clippy --workspace --all-targets -- -D warnings` | pass |
-| `cargo test --workspace` | 6,465 passed, 0 failed, 164 ignored (46 targets) |
+| `cargo test --workspace` | 6,466 passed, 0 failed, 164 ignored (46 targets) |
 | `cargo test -p nv-win-core --example compare_paging` | 11 passed |
 | `cargo test --release`, `tests/miniport` | 553 passed, 0 failed (530 before) |
 | Python suites of `validate_all.ps1` (10) | 114 run, 0 failed, 3 skipped |
 | `tools/check_wddm_callbacks.py` | 104 callbacks checked, pass |
 | `tools/test_install_driver.ps1`, PowerShell 7.4.6 | 27 cases, pass |
-| Release `.sys`, cross-built with `lld-link` | 906,240 bytes, SHA-256 `04a7d55a678415e99c2b6b106c5c26ffda4a08244ecac7f086da10190e7fcb04` |
+| Release `.sys`, cross-built with `lld-link` | 906,752 bytes, SHA-256 `b31d16f05f14b3555a5f6dda6a9cc3fd591c2cd8f25b417d2a50ffe7ae8a65da` |
 | `tools/check_kernel_module.py` on that `.sys` | pass, largest stack 904 bytes (1,016 before), 0 SIMD instructions |
 
 Not run: `tools/validate_all.ps1` as one command on Windows, Windows PowerShell

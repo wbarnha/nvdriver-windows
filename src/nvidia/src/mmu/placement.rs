@@ -46,8 +46,14 @@ pub const LTC_COUNT: u32 = 0x12_006c;
 pub const FRAMEBUFFER_RANGE: u32 = 0x10_0ce0;
 /// `NV_FUSE_STATUS_OPT_DISPLAY` on GV100 (`_nv030374rm`): bit 0 set means display is fused off.
 pub const DISPLAY_FUSE: u32 = 0x2_1c04;
-/// `NV_PDISP_VGA_WORKSPACE_BASE` on NvDisplay (`_nv060397rm` / `_nv060370rm`).
+/// `NV_PDISP_VGA_WORKSPACE_BASE` on NvDisplay v03_00+ (`_nv060397rm` /
+/// `_nv060370rm`).
 pub const VGA_WORKSPACE_BASE: u32 = 0x62_5f04;
+/// `NV_PDISP_VGA_WORKSPACE_BASE` on Maxwell/Pascal EVO (`_nv060396rm` /
+/// `_nv060370rm`). The EVO register block `0x619xxx` is the NvDisplay
+/// `0x625xxx` block minus `0xC000` (paired capability readers `_nv060407rm`
+/// and `_nv060409rm`).
+pub const EVO_VGA_WORKSPACE_BASE: u32 = 0x61_9f04;
 /// Run queues: KernelFifo+190 `_nv040337rm`.
 pub const RUN_QUEUES: u32 = 2;
 /// Aperture limits `_nv039557rm` sets without a registry override when
@@ -999,7 +1005,8 @@ impl DisplayReservation {
 }
 
 /// `MemorySystem+0x1388` (`extra_bytes` of `_nv043997rm`) as computed by
-/// `_nv044084rm` from `OBJVGA+0xc0` (`_nv060370rm` over [`VGA_WORKSPACE_BASE`]).
+/// `_nv044084rm` from `OBJVGA+0xc0` (`_nv060370rm` over [`VGA_WORKSPACE_BASE`]
+/// on NvDisplay or [`EVO_VGA_WORKSPACE_BASE`] on Maxwell/Pascal EVO).
 ///
 /// When bit 3 (`VALID`) is set and the register is not a PRI error word,
 /// `_nv060370rm` forms `base = ((reg >> 8) as u64) << 16`, and `_nv044084rm`

@@ -42,12 +42,13 @@ pub const VGA_DISPLAY_RANGE: Range = Range {
 };
 /// Maximum disjoint excluded intervals tracked by [`ExcludedRanges`]:
 /// VGA/display, two WPR/VPR protected ranges, the WDDM POST console range and
-/// the internal Pascal EVO display reservation (with room for one more display
-/// range). More disjoint ranges fail closed.
+/// the internal Pascal EVO display + VGA-workspace reservation (with room for
+/// one more display range). More disjoint ranges fail closed.
 pub const MAX_EXCLUDED_RANGES: usize = 6;
 
-/// Sorted, disjoint physical VRAM ranges Windows must never use. Adding overlapping/adjacent ranges merges them, so a protected range
-/// inside the VGA aperture is never counted twice.
+/// Sorted, disjoint physical VRAM ranges Windows must never use. Adding
+/// overlapping/adjacent ranges merges them, so a protected range inside the
+/// VGA aperture is never counted twice.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExcludedRanges {
     ranges: [Range; MAX_EXCLUDED_RANGES],
