@@ -9,6 +9,7 @@ pub mod dma;
 pub mod dxgk;
 pub mod fb;
 pub mod firmware;
+pub mod gr;
 pub mod gsp_session;
 pub mod hw_exec;
 #[cfg(not(test))]
@@ -19,6 +20,7 @@ pub mod pascal_mmu;
 pub mod pci;
 pub mod pmu;
 pub mod pregsp;
+pub mod pregsp_intr;
 pub mod process_exit;
 pub mod sec2;
 pub mod stage_f;

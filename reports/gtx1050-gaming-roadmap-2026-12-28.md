@@ -72,6 +72,18 @@ returns `STATUS_NOT_SUPPORTED` (Code 43). Everything below M0 is planned work.
   zeroes its VRAM range via PRAMIN. Host tests cover discovery/recovery, aligned non-
   overlapping allocations, release/rollback and low-VRAM failure. Still Trial-gated/Code 43;
   live exclusive FB ownership and hardware verification remain open.
+- Later follow-ups (2026-12-29, `feat/gp107-pregsp`): gated Stage F publication
+  (`Trial\PreGspPublish`: POST probe, VRAM owner, 3840 MiB local segment, BAR1 host-aperture
+  owner/DDIs, Pascal channel VA/PDB/USERD/GPFIFO submission/runlist/completion poller); GP104
+  PTOP engine/FIFO discovery into `EngineInventory`; Stage E GR plan + FECS/GPCCS start /
+  PGRAPH init / golden context (`Trial\PreGspStageE`, `Trial\PreGspStageERun`); and the
+  Pascal hardware interrupt path (`Trial\PreGspIntr`, host-tested): PTOP-derived 11-route
+  table (GR0/CE0..CE8/PMU stall bit 24) on message 0, MSI/MSI-X capability selection with
+  XVE rearm only for single MSI, GR/CE non-stall + GR stall/PGRAPH/FECS host/Falcon/PMU
+  decode and acknowledge, park/rearm storm safety, synchronized enable/mask, DPC wake
+  event for the completion thread, and tracked-fence completion after an interrupt wake +
+  `GP_GET` advance. All host-mocked only; `Trial\PreGspStageERun`/`StageE`/`Publish`/
+  `PreGspIntr` are not approved on the dock.
 - Ported but not wired to StartDevice: `gp106_acr`, `gp106_wpr`, `wpr_blob`,
   `gp106_sec2_boot/control/run`, `gp106_upload`, `acr_load`, `gp104_pmu_init`,
   `gp104_sec2`, `gp106_gr_init`, `gr_fecs_start`, `gr_golden`, etc. (offline/unit-tested).
@@ -175,10 +187,24 @@ returns `STATUS_NOT_SUPPORTED` (Code 43). Everything below M0 is planned work.
   `ctx.rm_server.engines` during `PreGspPublish`, with `PreGspEng` logging; publication refuses
   if no valid GR/inventory is found). `gr_plan::plan` validates GP10x roles/FECS/GPCCS/netlist
   and lays out the GP106-family GR staging buffers (bundle 0x3000, pagepool 0x20000, attribute
-  0x207c00, 4 KiB instance, total 0x22bc00) with staging VAs below 1 TiB; kernel
+  0x207c00, 4 KiB instance, two 0x20000 hub MMU debug buffers, total 0x26c000) plus a 6-page
+  Pascal page-table block (`0x6000`) with staging VAs below 1 TiB; kernel
   `stage_e_prepare` / `Trial\PreGspStageE` (`PreGspGr`) decode the real netlist and reserve/release
-  the contiguous GR VRAM lease without engine register writes. FECS/GPCCS bootstrap/start,
-  PGRAPH init/golden-context execution and hardware interrupts are still missing.
+  the staging and page-table VRAM leases without engine register writes.
+- GP10x FECS/GPCCS start + PGRAPH init/golden-context path landed host-mocked: `pre_gsp::gr_boot`
+  cycles GR+PFIFO, programs the hub MMU debug buffers/copies, runs `gp106_gr_init::init`, starts
+  GPCCS then FECS via CPUCTL/alias, waits mailbox-0 readiness, arms the watchdog/host interrupt,
+  validates the four context sizes (`0x10/0x16/0x25/0x1a`), and runs
+  `gp104_gr_boot::create_golden` over the instance page mapped by `gr_plan::build_page_tables`.
+  Kernel `stage_e_upload`/`stage_e_bringup` build and PRAMIN-upload the instance+page tables,
+  run the sequence via `GrIo`, and always reset/restore PMC/hub state; `Trial\PreGspStageERun`
+  is reachable only through the chained Stage C+CUpload+CRun+DRun+Stage E gates and releases
+  staging leases only when cleanup succeeded (`PreGspGrRun` tags 1-4). Persistent
+  golden-context ownership for live WDDM channels does not exist yet, and the diagnostic
+  cleanup discards the golden context. The hardware interrupt path is now host-mocked behind
+  `Trial\PreGspIntr` (PTOP routes, MSI/MSI-X selection, GR/CE/PGRAPH/FECS/PMU decode, parked
+  rearm, synchronized enable/mask, DPC wake event for the completion worker); it is not
+  silicon-verified yet.
 - Pre-GSP `DxgkDdiSubmitCommand` + fence/runlist plumbing landed host-tested: published
   channels are added to runlist 0 as single-channel Pascal TSGs (`0x2270`/`0x2274`,
   `0x2284` pending poll); `SubmitCommand` writes the GPFIFO entry, rings the BAR1 USERD
@@ -188,15 +214,17 @@ returns `STATUS_NOT_SUPPORTED` (Code 43). Everything below M0 is planned work.
   immediately and failed submissions (including pushbuffer VAs above the 40-bit GP-entry
   limit) complete faulted. PRAMIN/state/runlist spinlocks serialize PASSIVE setup with
   DISPATCH submissions.
-  Remaining blockers for a real published Pascal adapter: FECS/GPCCS bootstrap/start and
-  PGRAPH init/golden-context creation over the mapped GR buffers plus hardware interrupts
-  (PTOP/FIFO engine discovery and Stage E netlist/GR buffer prepare are host-tested; channels
-  sit on runlist 0 and complete only from `GP_GET` polling, so submitted work is not expected
-  to execute on silicon yet), per-PDB targeted TLB invalidation for the WDDM channels, 2 MiB
-  pages, excluding WPR/display ranges from the Windows segment, non-zero GPU UUID, and live
-  validation of the BAR1 host-aperture table owner / host-aperture DDIs and all other Stage F
-  paths (host-mocked only so far) under the hardware test plan. `Trial\PreGspPublish` must not
-  be enabled on the dock yet.
+  Remaining blockers for a real published Pascal adapter: persistent golden-context/GR
+  ownership for a live WDDM channel and live silicon verification of interrupt delivery
+  (PTOP/FIFO engine discovery, Stage E netlist/GR buffer prepare, the host-mocked FECS/GPCCS
+  start + golden-context sequence and the host-mocked `Trial\PreGspIntr` path exist; channels
+  sit on runlist 0, complete from `GP_GET` polling or a decoded hardware interrupt wake, and
+  submitted work is not expected to execute on silicon yet), per-PDB targeted TLB invalidation
+  for the WDDM channels, 2 MiB pages, excluding WPR/display ranges from the Windows segment,
+  non-zero GPU UUID, and live validation of the BAR1 host-aperture table owner / host-aperture
+  DDIs and all other Stage F paths (host-mocked only so far) under the hardware test plan.
+  `Trial\PreGspStageERun`, `Trial\PreGspStageE`, `Trial\PreGspPublish` and
+  `Trial\PreGspIntr` must not be enabled on the dock yet.
 
 ### M4 — Compute/graphics engine + user-mode interface
 - FIFO channel/runlist, GR context, compute and 3D classes, engine discovery for WDDM.

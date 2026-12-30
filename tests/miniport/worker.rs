@@ -88,7 +88,17 @@ unsafe extern "system" fn KeWaitForMultipleObjects(
     blocks: Pvoid,
 ) -> i32 {
     assert_eq!((count, kind, reason, mode, alert), (2, 1, 0, 0, 0));
-    assert!(timeout.is_null() && blocks.is_null());
+    assert!(blocks.is_null());
+    if !timeout.is_null() {
+        // Bounded worker wait: report an already signaled event or timeout.
+        debug_assert!(unsafe { *timeout } <= 0);
+        for i in 0..2 {
+            if unsafe { KeReadStateEvent((*objects.add(i)).cast()) } != 0 {
+                return i as i32;
+            }
+        }
+        return 0x102;
+    }
     MOCK.with_borrow_mut(|m| {
         m.calls.push("wait");
         if m.wait != 0 {

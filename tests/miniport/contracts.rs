@@ -11217,3 +11217,76 @@ fn pre_gsp_destroy_keeps_the_memory_of_a_channel_it_cannot_stop() {
         unsafe { ctx.bar0_map.unmap() };
     });
 }
+
+#[test]
+fn pre_gsp_interrupt_routine_routes_message_zero_and_dpc_wakes_completion_event() {
+    use nv_win_abi::wddm::PciResourceBar;
+    use nv_win_core::gpu::gp102_nonstall::{Routing, MAX_LCE};
+    use nv_win_core::gpu::pre_gsp::intr_plan::Rearm;
+    use nv_win_core::gpu::MmioAccess;
+    with_adapter(|ctx| {
+        unsafe { ctx.pregsp_intr.open() };
+        let mut ce_bit = [u32::MAX; MAX_LCE];
+        ce_bit[0] = 5;
+        ce_bit[2] = 7;
+        ctx.pregsp_intr
+            .configure(Routing { gr_bit: 12, ce_bit }, Rearm::Msi)
+            .unwrap();
+        let bar = PciResourceBar {
+            bar_index: 0,
+            flags: 0,
+            physical_address: 0x2000_0000,
+            size: 0x0080_0000,
+        };
+        ctx.bar0_map = unsafe { MappedBar0::map(bar) }.unwrap();
+        for offset in [0x40_0124u32, 0x10_440c, 0x10_450c, 0x40_9c24] {
+            MmioAccess::write32(&mut ctx.bar0_map, offset, 0);
+        }
+        let mut trace = InterruptTrace::default();
+        set_trace(ctx, &mut trace);
+        ctx.pregsp_intr.arm();
+        unsafe { pre_gsp_intr_switch(from_mut(ctx).cast(), PreGspIntrSwitch::Enable) };
+        assert!(ctx.pregsp_intr.live());
+        assert_eq!(ctx.pregsp_intr.counter(crate::pregsp_intr::C_ENABLED), 1);
+
+        MmioAccess::write32(&mut ctx.bar0_map, 0x104, 1 << 12);
+        MmioAccess::write32(&mut ctx.bar0_map, 0x40_0120, 2);
+        let adapter = from_mut(ctx).cast();
+        assert_eq!(unsafe { dxgk_ddi_interrupt_routine(adapter, 0) }, 1);
+        assert_eq!(trace.dpcs, 1);
+        assert_eq!(ctx.pregsp_intr.counter(crate::pregsp_intr::C_WAKE), 1);
+        assert_eq!(ctx.pregsp_intr.counter(crate::pregsp_intr::C_SLOTS), 1);
+        assert_eq!(MmioAccess::read32(&ctx.bar0_map, 0x40_0120), 2);
+        assert_eq!(MmioAccess::read32(&ctx.bar0_map, 0x8_8704), 0);
+
+        invoke_dpc(ctx);
+        assert_eq!(ctx.pregsp_intr.counter(crate::pregsp_intr::C_DEFERRED), 1);
+        assert_ne!(
+            unsafe { crate::nt::KeReadStateEvent(ctx.pregsp_intr.wake_event()) },
+            0,
+            "DPC must wake the completion thread event"
+        );
+
+        // Message 1 owns no route on the single-message table.
+        MmioAccess::write32(&mut ctx.bar0_map, 0x104, 1 << 12);
+        MmioAccess::write32(&mut ctx.bar0_map, 0x40_0120, 2);
+        assert_eq!(unsafe { dxgk_ddi_interrupt_routine(adapter, 1) }, 0);
+        assert_eq!(trace.dpcs, 1);
+        assert_eq!(ctx.pregsp_intr.counter(crate::pregsp_intr::C_BAD_MSG), 1);
+
+        assert!(ctx.pregsp_intr.close());
+        unsafe { pre_gsp_intr_switch(from_mut(ctx).cast(), PreGspIntrSwitch::Mask) };
+        ctx.pregsp_intr.disarm();
+        assert!(!ctx.pregsp_intr.live());
+        assert_eq!(
+            MmioAccess::read32(&ctx.bar0_map, 0x184),
+            (1 << 12) | (1 << 5) | (1 << 7)
+        );
+        assert_eq!(
+            MmioAccess::read32(&ctx.bar0_map, 0x180),
+            (1 << 12) | (1 << 24)
+        );
+        assert_eq!(MmioAccess::read32(&ctx.bar0_map, 0x40_0124), 0);
+        unsafe { ctx.bar0_map.unmap() };
+    });
+}

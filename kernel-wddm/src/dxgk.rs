@@ -538,6 +538,9 @@ pub struct WddmAdapterContext {
     pub fb_bytes: u64,
     /// Stage F pre-GSP publication state; zeroed pool is `PreGspRuntime::EMPTY`.
     pub(crate) pre_gsp: PreGspRuntime,
+    /// Pre-GSP Pascal hardware interrupt state (zero-valid, event opened at
+    /// device start).
+    pub(crate) pregsp_intr: crate::pregsp_intr::State,
     // Reserved under state_lock across physical and virtual submission.
     gp_sequences: [u32; GP_LANES],
     // Nonpaged. Its all-zero representation denotes no outstanding builds.
@@ -2322,6 +2325,7 @@ unsafe fn release_device_info(ctx: &mut WddmAdapterContext) {
         );
     }
     ctx.pre_gsp.unpublish(&mut ctx.bar0_map);
+    ctx.pregsp_intr.reset();
     // 1400F6871/6886 and 1400F53FB/5402 withdraw the object before
     // releasing the group. Registration retirement is a later stage.
     ctx.rm_server.detach_gpu();
@@ -2492,6 +2496,7 @@ unsafe fn admit_start(
     ctx.gsp_lock.word.store(0, Ordering::Release);
     // No completion thread of this adapter exists here (checked above).
     unsafe { ctx.gsp_lock.intr.open() };
+    unsafe { ctx.pregsp_intr.open() };
     ctx.memsys_state.store(0, Ordering::Release);
     rm_pool::initialize(&mut ctx.rm_server);
     Ok(true)
@@ -2972,12 +2977,20 @@ unsafe fn start_runtime(
         // preflight status unchanged. With `Trial\PreGspStageCUpload` also present it copies
         // those buffers through the PRAMIN window (framebuffer writes only, `PreGspUpload`);
         // no WPR1/engine register is written and no Falcon is started.
-        if unsafe { driver_settings::trial_dword("PreGspStageC") }.is_some() {
-            let upload = unsafe { driver_settings::trial_dword("PreGspStageCUpload") }.is_some();
-            let run_sec2 =
-                upload && unsafe { driver_settings::trial_dword("PreGspStageCRun") }.is_some();
-            let run_pmu =
-                run_sec2 && unsafe { driver_settings::trial_dword("PreGspStageDRun") }.is_some();
+        let stage_c = unsafe { driver_settings::trial_dword("PreGspStageC") }.is_some();
+        let upload =
+            stage_c && unsafe { driver_settings::trial_dword("PreGspStageCUpload") }.is_some();
+        let run_sec2 =
+            upload && unsafe { driver_settings::trial_dword("PreGspStageCRun") }.is_some();
+        let run_pmu =
+            run_sec2 && unsafe { driver_settings::trial_dword("PreGspStageDRun") }.is_some();
+        let stage_e = unsafe { driver_settings::trial_dword("PreGspStageE") }.is_some();
+        // The engine-writing Stage E run is reachable only when every prerequisite
+        // on the verified SEC2 -> PMU -> GR chain is explicitly enabled.
+        let run_gr = stage_e
+            && run_pmu
+            && unsafe { driver_settings::trial_dword("PreGspStageERun") }.is_some();
+        if stage_c {
             unsafe {
                 crate::pregsp::run_stage_c_entry(
                     &identity,
@@ -2985,6 +2998,7 @@ unsafe fn start_runtime(
                     upload,
                     run_sec2,
                     run_pmu,
+                    run_gr,
                 )
             };
         }
@@ -2996,8 +3010,10 @@ unsafe fn start_runtime(
         }
         // Diagnostic-only Stage E GR plan: validates the GP10x GR roles and
         // FECS/GPCCS records, decodes the netlist and reserves the GR staging
-        // VRAM range; no engine register write or GR start.
-        if unsafe { driver_settings::trial_dword("PreGspStageE") }.is_some() {
+        // VRAM range plus its page-table block; no engine register write or GR
+        // start. When the full chained run gate is present, the engine-writing
+        // run already happened inside `run_stage_c_entry`.
+        if stage_e && !run_gr {
             unsafe { crate::pregsp::run_stage_e_entry(&identity, &mut ctx.bar0_map) };
         }
         // Diagnostic-only read-only Stage F scaffolding: logs the VRAM/BAR1 based
@@ -3465,6 +3481,12 @@ unsafe fn stop_runtime_for(ctx_ptr: *mut WddmAdapterContext, kind: StopKind) -> 
         unsafe {
             intr_switch(ctx_ptr, IntrSwitch::Mask);
             (*ctx_ptr).gsp_lock.intr.disarm();
+        }
+    }
+    if unsafe { (*ctx_ptr).pregsp_intr.close() } {
+        unsafe {
+            pre_gsp_intr_switch(ctx_ptr, PreGspIntrSwitch::Mask);
+            (*ctx_ptr).pregsp_intr.disarm();
         }
     }
     if status != 0 {
@@ -4129,6 +4151,28 @@ unsafe fn pre_gsp_publish(
             return NtStatus::NOT_SUPPORTED.raw();
         }
     };
+    // Pre-GSP hardware interrupt path is opt-in (`Trial\PreGspIntr`) on top
+    // of publication. It builds the PTOP-derived route table before any
+    // adapter state is published; a missing GR route or malformed table
+    // refuses publication (fail closed).
+    if unsafe { driver_settings::trial_dword("PreGspIntr") }.is_some() {
+        let rearm = crate::pregsp_intr::rearm_for(&ctx.pci_snapshot.config);
+        if let Err(detail) = ctx.pregsp_intr.configure(engine_plan.routing, rearm) {
+            klog::record(b"PreGspIntrCfg", 0, u64::from(detail), 0, 0);
+            klog::record(b"PreGspPub", 0, 11, u64::from(detail), 0);
+            return NtStatus::NOT_SUPPORTED.raw();
+        }
+        klog::record(
+            b"PreGspIntrCfg",
+            1,
+            u64::from(engine_plan.routing.gr_bit),
+            u64::from(ctx.pregsp_intr.ce_mask())
+                | (u64::from(ctx.pregsp_intr.nonstall_mask()) << 32),
+            u64::from(ctx.pregsp_intr.stall_mask())
+                | (u64::from(rearm.code()) << 32)
+                | (u64::from(ctx.pregsp_intr.vector_mask()) << 40),
+        );
+    }
     let (plan, owner) = match crate::stage_f::PreGspRuntime::prepare_owned(
         &mut ctx.bar0_map,
         ctx.bar1_size,
@@ -5762,6 +5806,72 @@ unsafe fn intr_switch(ptr: *mut WddmAdapterContext, op: IntrSwitch) {
     }
 }
 
+/// One change of the pre-GSP Pascal hardware interrupt enables.
+#[derive(Clone, Copy)]
+enum PreGspIntrSwitch {
+    Enable,
+    Rearm,
+    Mask,
+}
+
+struct PreGspIntrSync {
+    state: *const crate::pregsp_intr::State,
+    bar: crate::pci::RawBar0,
+    op: PreGspIntrSwitch,
+}
+
+/// DIRQL, under the interrupt lock (or PASSIVE_LEVEL when there is no
+/// interrupt object to serialize with). Registers and atomics only.
+unsafe extern "system" fn sync_pre_gsp_intr_switch(context: Pvoid) -> u8 {
+    if context.is_null() {
+        return 0;
+    }
+    let s = unsafe { &mut *context.cast::<PreGspIntrSync>() };
+    let state = unsafe { &*s.state };
+    let mut io = crate::pregsp_intr::RawBar0Io::new(s.bar);
+    match s.op {
+        PreGspIntrSwitch::Enable => {
+            state.enable_hw(&mut io);
+        }
+        PreGspIntrSwitch::Rearm => {
+            let _ = state.rearm_hw(&mut io);
+        }
+        PreGspIntrSwitch::Mask => state.mask_hw(&mut io),
+    }
+    1
+}
+
+/// Runs one change of the pre-GSP interrupt enables serialized with the
+/// interrupt routine (`DxgkCbSynchronizeExecution`, message 0). PASSIVE_LEVEL.
+#[inline(never)]
+unsafe fn pre_gsp_intr_switch(ptr: *mut WddmAdapterContext, op: PreGspIntrSwitch) {
+    let mut packet = unsafe {
+        PreGspIntrSync {
+            state: &raw const (*ptr).pregsp_intr,
+            bar: crate::pci::RawBar0::of(&raw const (*ptr).bar0_map),
+            op,
+        }
+    };
+    let (sync, handle) = unsafe {
+        (
+            (&raw const (*ptr).dxgk_interface.dxgk_cb_synchronize_execution).read(),
+            (&raw const (*ptr).dxgk_interface.device_handle).read(),
+        )
+    };
+    let context: Pvoid = core::ptr::from_mut(&mut packet).cast();
+    let mut ran = 0u8;
+    let status = match sync {
+        Some(sync) => unsafe { sync(handle, sync_pre_gsp_intr_switch, context, 0, &mut ran) },
+        None => NtStatus::UNSUCCESSFUL.raw(),
+    };
+    if ran == 0 {
+        if !matches!(op, PreGspIntrSwitch::Rearm) {
+            klog::record(b"PreIntrNoS", op as u64, u64::from(status as u32), 0, 0);
+        }
+        unsafe { sync_pre_gsp_intr_switch(context) };
+    }
+}
+
 /// Dedicated PASSIVE_LEVEL kernel thread that polls asynchronous GPU channel semaphores
 /// and notifies `dxgkrnl` via `DxgkCbNotifyInterrupt(DXGK_INTERRUPT_DMA_COMPLETED)` as soon
 /// as hardware completes each submission. Keeps `DxgkDdiSubmitCommandVirtual` non-blocking
@@ -6486,7 +6596,11 @@ unsafe fn service_pre_gsp_completions(ctx: &mut WddmAdapterContext) -> bool {
 }
 
 /// Pre-GSP completion worker: at PASSIVE_LEVEL, polls `GP_GET` through PRAMIN
-/// while the adapter is published and delivers completed fences.
+/// while the adapter is published and delivers completed fences. With
+/// `Trial\PreGspIntr` it first enables the Pascal interrupts through the
+/// synchronized switch and then waits on the adapter's wake event (armed by
+/// `DxgkDdiDpcRoutine`), keeping 100 us/1 ms bounded waits only as a lost-edge
+/// fallback.
 unsafe extern "system" fn pre_gsp_completion_poller(start_ctx: Pvoid) {
     if start_ctx.is_null() {
         unsafe { PsTerminateSystemThread(0) };
@@ -6500,15 +6614,70 @@ unsafe extern "system" fn pre_gsp_completion_poller(start_ctx: Pvoid) {
         return;
     }
     while !unsafe { (*ptr).poller.stopping() } {
-        let mut pending = false;
-        if unsafe { (*ptr).access.bound() } {
-            let ctx = unsafe { &mut *ptr };
-            pending = unsafe { service_pre_gsp_completions(ctx) };
+        if !unsafe { (*ptr).access.bound() } {
+            let interval = -10_000i64;
+            unsafe { KeDelayExecutionThread(0, 0, &interval) };
+            continue;
         }
-        // 100ns units, negative = relative: 100 us while fences are pending,
-        // 1 ms when the queue is empty.
-        let interval = if pending { -1_000i64 } else { -10_000i64 };
-        unsafe { KeDelayExecutionThread(0, 0, &interval) };
+        let (intr_enabled, wake) = {
+            let state = unsafe { &(*ptr).pregsp_intr };
+            if state.ready() && !state.armed() && !state.closed() {
+                state.arm();
+                unsafe { pre_gsp_intr_switch(ptr, PreGspIntrSwitch::Enable) };
+                if state.live() {
+                    klog::record(
+                        b"PreGspIntrEn",
+                        1,
+                        u64::from(state.nonstall_mask()),
+                        u64::from(state.stall_mask()),
+                        u64::from(state.rearm_mode().code()),
+                    );
+                } else if !state.closed() {
+                    klog::record(b"PreGspIntrEn", 0, u64::from(state.enable_error()), 0, 0);
+                }
+            }
+            let intr_enabled = state.live();
+            if intr_enabled && state.parked() != 0 {
+                unsafe { pre_gsp_intr_switch(ptr, PreGspIntrSwitch::Rearm) };
+            }
+            if let Some(log) = state.take_log() {
+                klog::record(
+                    b"PreGspIntrTop",
+                    u64::from(log.flags),
+                    u64::from(log.slots) | (u64::from(log.stuck) << 32),
+                    u64::from(log.pgraph) | (u64::from(log.pgraph_after) << 32),
+                    u64::from(log.parked) | (u64::from(log.foreign) << 32),
+                );
+                if (log.fecs_host
+                    | log.fecs_falcon
+                    | log.gpccs_falcon
+                    | log.pmu_status
+                    | log.pmu_pending)
+                    != 0
+                {
+                    klog::record(
+                        b"PreGspIntrSrc",
+                        u64::from(log.fecs_host),
+                        u64::from(log.fecs_falcon) | (u64::from(log.gpccs_falcon) << 32),
+                        u64::from(log.pmu_status),
+                        u64::from(log.pmu_pending),
+                    );
+                }
+            }
+            (intr_enabled, state.wake_event())
+        };
+        let pending = unsafe { service_pre_gsp_completions(&mut *ptr) };
+        if intr_enabled && !unsafe { (*ptr).poller.stopping() } {
+            // Wakes on a hardware interrupt through the DPC; the short timeout
+            // preserves the existing 100 us/1 ms fallback for a lost edge.
+            let timeout = if pending { 1_000i64 } else { 10_000i64 };
+            let _ = unsafe { (*ptr).poller.wait_stop_or_wake_timeout(wake, timeout) };
+        } else {
+            // 100ns units, negative = relative: 100 us while fences are
+            // pending, 1 ms when the queue is empty.
+            let interval = if pending { -1_000i64 } else { -10_000i64 };
+            unsafe { KeDelayExecutionThread(0, 0, &interval) };
+        }
     }
     unsafe { PsTerminateSystemThread(0) };
 }
@@ -10464,7 +10633,7 @@ unsafe extern "system" fn dxgk_ddi_escape(
 /// DIRQL. 621.47 1400bddd0 -> 140e4bed0 -> 1400e6340.
 unsafe extern "system" fn dxgk_ddi_interrupt_routine(
     miniport_device_context: Pvoid,
-    _message_number: u32,
+    message_number: u32,
 ) -> u8 {
     // The synchronous high pass owns record publication. A second
     // consumer here could notify the same record twice or deadlock a
@@ -10478,29 +10647,48 @@ unsafe extern "system" fn dxgk_ddi_interrupt_routine(
     // This adapter's state only: live from its thread's enable until the
     // mask, both made under the lock this routine runs under.
     let state = unsafe { &(*adapter).gsp_lock.intr };
-    if !state.live() {
+    if state.live() {
+        let mut bar = unsafe { crate::pci::RawBar0::of(&raw const (*adapter).bar0_map) };
+        let (notify, queue, handle) = unsafe {
+            (
+                (&raw const (*adapter).dxgk_interface.dxgk_cb_notify_interrupt).read(),
+                (&raw const (*adapter).dxgk_interface.dxgk_cb_queue_dpc).read(),
+                (&raw const (*adapter).dxgk_interface.device_handle).read(),
+            )
+        };
+        let announce = |node| {
+            if let Some(notify) = notify {
+                let mut packet = monitored_fence_packet(node);
+                unsafe {
+                    notify(handle, &mut packet);
+                    (*adapter).dpc.published();
+                }
+            }
+        };
+        if !state.service(&mut bar, announce) {
+            return 0;
+        }
+        if let Some(queue) = queue {
+            unsafe { queue(handle) };
+        }
+        return 1;
+    }
+    let pre = unsafe { &(*adapter).pregsp_intr };
+    if !pre.live() {
         return 0;
     }
-    let mut bar = unsafe { crate::pci::RawBar0::of(&raw const (*adapter).bar0_map) };
-    let (notify, queue, handle) = unsafe {
+    let bar = unsafe { crate::pci::RawBar0::of(&raw const (*adapter).bar0_map) };
+    let mut io = crate::pregsp_intr::RawBar0Io::new(bar);
+    let action = pre.service(&mut io, message_number);
+    if action == nv_win_core::gpu::gp102_nonstall::IrqResult::None {
+        return 0;
+    }
+    let (queue, handle) = unsafe {
         (
-            (&raw const (*adapter).dxgk_interface.dxgk_cb_notify_interrupt).read(),
             (&raw const (*adapter).dxgk_interface.dxgk_cb_queue_dpc).read(),
             (&raw const (*adapter).dxgk_interface.device_handle).read(),
         )
     };
-    let announce = |node| {
-        if let Some(notify) = notify {
-            let mut packet = monitored_fence_packet(node);
-            unsafe {
-                notify(handle, &mut packet);
-                (*adapter).dpc.published();
-            }
-        }
-    };
-    if !state.service(&mut bar, announce) {
-        return 0;
-    }
     if let Some(queue) = queue {
         unsafe { queue(handle) };
     }
@@ -10516,6 +10704,7 @@ unsafe extern "system" fn dxgk_ddi_dpc_routine(miniport_device_context: Pvoid) {
     // lock only for adapter-owned data at DISPATCH_LEVEL.
     let adapter = miniport_device_context.cast::<WddmAdapterContext>();
     unsafe { (*adapter).gsp_lock.intr.deferred() };
+    unsafe { (*adapter).pregsp_intr.deferred() };
     let (dpc, access, lock, iface) = unsafe {
         (
             &(*adapter).dpc,

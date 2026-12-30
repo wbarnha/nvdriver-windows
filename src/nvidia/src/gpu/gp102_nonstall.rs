@@ -215,8 +215,15 @@ impl Routing {
         if failed {
             return Err(PtopError::Bar0Failed);
         }
+        Self::from_words(&words, ce_present)
+    }
+
+    /// Decodes GR and present LCE PMC interrupt bits from an already-read
+    /// `NV_PTOP_DEVICE_INFO` snapshot. Same chain validation and `INST_ID`
+    /// rules as [`Self::from_ptop`].
+    pub fn from_words(words: &[u32; 64], ce_present: u32) -> Result<Self, PtopError> {
         let mut r = Self::NONE;
-        for chain in PtopChains::new(&words) {
+        for chain in PtopChains::new(words) {
             let Ok(chain) = chain else {
                 return Err(PtopError::IncompleteChain);
             };

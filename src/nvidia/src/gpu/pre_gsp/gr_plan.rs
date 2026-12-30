@@ -12,14 +12,32 @@ use crate::gpu::firmware_unpack::{self, Limits, Workspace};
 use crate::gpu::gp104_gr_boot::{NetlistError, NetlistInitLists};
 use crate::gpu::gr_global_buffers::{self, GP106_FAMILY};
 use crate::gpu::gr_golden::GlobalCtxBuffers;
+use crate::gpu::legacy_hal::mmu_v2_pascal::{
+    self, Aperture as PdeAperture, PdeMultiParams, PdeSingleParams,
+};
 use crate::gpu::lsf_image::Signature;
+use crate::le::idx;
+use crate::mmu::ramin::{self, Aperture as RaminAperture, BaseFeatures, RootDescriptor, Target};
+use crate::mmu::v2_map::VA_LIMIT;
+use crate::mmu::{self, Aperture as PteAperture, Architecture, Protection, Pte};
 
 /// Pascal GR instance-block page (FECS bind operand).
 pub const GR_INSTANCE_BYTES: u64 = 0x1000;
+/// One Pascal small-page leaf table entry / 4 KiB mapping page.
+pub const GR_PAGE_BYTES: u64 = 0x1000;
+/// One dual PDE0 slot / small-page table spans 2 MiB.
+pub const GR_PTE_SPAN: u64 = 0x20_0000;
+/// Size of each hub MMU debug buffer (`gp100_secure_boot::memory::MMU_BUFFER_BYTES`).
+pub const GR_MMU_BUFFER_BYTES: u32 = 0x2_0000;
+/// Root, PDE2, PDE1 and dual PDE0 pages that precede the small PTE pages.
+pub const GR_PAGE_TABLE_HEADER_PAGES: u64 = 4;
 /// Private GPU virtual base for the pre-GSP GR staging buffers (top 64 GiB of
 /// the 40-bit GP-entry segment, disjoint from the channel window at
 /// `0xFF_E000_0000..0x1_0000_0000`).
 pub const GR_STAGING_VA_BASE: u64 = 0x0000_00f0_0000_0000;
+/// Pascal physical video-memory address ceiling (`1 << 37`).
+const VRAM_LIMIT: u64 = 1 << 37;
+const VA_LIMIT_40: u64 = 1 << 40;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -29,6 +47,7 @@ pub enum Error {
     Unpack(firmware_unpack::Kind),
     Netlist(NetlistError),
     Buffer,
+    PageTable,
 }
 
 fn record<'a>(pack: &Pack<'a>, role: Gp102Role) -> Result<Record<'a>, Error> {
@@ -42,8 +61,11 @@ pub fn netlist_scratch_bytes(pack: &Pack<'_>) -> Result<usize, Error> {
 }
 
 /// Geometry of the pre-GSP GP10x GR staging buffers: a 4 KiB instance block
-/// followed by the three global context buffers in one contiguous VRAM range,
-/// with each buffer's GPU virtual address inside [`GR_STAGING_VA_BASE`].
+/// followed by the three global context buffers and the two hub MMU debug
+/// buffers in one contiguous VRAM range, with each buffer's GPU virtual
+/// address inside [`GR_STAGING_VA_BASE`]. The separate [`Self::page_table_bytes`]
+/// block holds the Pascal PDE3/PDE2/PDE1/PDE0 and small PTE pages mapping the
+/// range at [`GR_STAGING_VA_BASE`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GrPlan {
     pub instance_bytes: u64,
@@ -53,6 +75,8 @@ pub struct GrPlan {
     pub pagepool_bytes: u32,
     pub attrib_offset: u64,
     pub attrib_bytes: u32,
+    pub mmu_write_offset: u64,
+    pub mmu_read_offset: u64,
     pub total_bytes: u64,
     pub netlist_bytes: usize,
 }
@@ -66,12 +90,27 @@ impl GrPlan {
         pagepool_bytes: 0,
         attrib_offset: 0,
         attrib_bytes: 0,
+        mmu_write_offset: 0,
+        mmu_read_offset: 0,
         total_bytes: 0,
         netlist_bytes: 0,
     };
 
     pub const fn is_empty(&self) -> bool {
         self.total_bytes == 0
+    }
+
+    /// Number of 2 MiB small-page leaf tables needed for `total_bytes`.
+    pub fn page_table_pages(&self) -> Option<u64> {
+        page_table_pages(self.total_bytes)
+    }
+
+    /// Bytes of the VRAM page-table block (root/PDE2/PDE1/dual PDE0 plus one
+    /// small PTE page per 2 MiB span). `None` when the range cannot be mapped.
+    pub fn page_table_bytes(&self) -> Option<u64> {
+        self.page_table_pages()?
+            .checked_add(GR_PAGE_TABLE_HEADER_PAGES)?
+            .checked_mul(GR_PAGE_BYTES)
     }
 
     /// GPU virtual addresses and sizes for `gr_golden::create_golden_diag_gp10x`.
@@ -84,6 +123,14 @@ impl GrPlan {
             attrib_cb_size: self.attrib_bytes,
         }
     }
+}
+
+fn page_table_pages(total_bytes: u64) -> Option<u64> {
+    if total_bytes == 0 || total_bytes > VRAM_LIMIT {
+        return None;
+    }
+    let span = total_bytes.checked_add(GR_PTE_SPAN - 1)? / GR_PTE_SPAN;
+    (span != 0 && span <= 256).then_some(span)
 }
 
 const fn align_up(value: u64, alignment: u64) -> Option<u64> {
@@ -136,17 +183,28 @@ pub fn plan(pack: &Pack<'_>, chip_id: u32) -> Result<GrPlan, Error> {
         0x1000,
     )
     .ok_or(Error::Buffer)?;
-    let total_bytes = attrib_offset
-        .checked_add(u64::from(attrib_bytes))
+    let mmu_write_offset = align_up(
+        attrib_offset
+            .checked_add(u64::from(attrib_bytes))
+            .ok_or(Error::Buffer)?,
+        GR_PAGE_BYTES,
+    )
+    .ok_or(Error::Buffer)?;
+    let mmu_read_offset = mmu_write_offset
+        .checked_add(u64::from(GR_MMU_BUFFER_BYTES))
+        .ok_or(Error::Buffer)?;
+    let total_bytes = mmu_read_offset
+        .checked_add(u64::from(GR_MMU_BUFFER_BYTES))
         .ok_or(Error::Buffer)?;
     if total_bytes > 1u64 << 37
+        || total_bytes & (GR_PAGE_BYTES - 1) != 0
         || GR_STAGING_VA_BASE
             .checked_add(total_bytes)
-            .is_none_or(|end| end > 1u64 << 40)
+            .is_none_or(|end| end > VA_LIMIT_40)
     {
         return Err(Error::Buffer);
     }
-    Ok(GrPlan {
+    let plan = GrPlan {
         instance_bytes: GR_INSTANCE_BYTES,
         bundle_offset,
         bundle_bytes,
@@ -154,9 +212,163 @@ pub fn plan(pack: &Pack<'_>, chip_id: u32) -> Result<GrPlan, Error> {
         pagepool_bytes,
         attrib_offset,
         attrib_bytes,
+        mmu_write_offset,
+        mmu_read_offset,
         total_bytes,
         netlist_bytes,
-    })
+    };
+    plan.page_table_bytes().ok_or(Error::Buffer)?;
+    Ok(plan)
+}
+
+/// Builds the 4 KiB GR instance block page (`instance_page`, PDB at `+0x200`
+/// and the 49-bit VA limit at `+0x208`) and the Pascal page-table block
+/// (`tables`) that maps `staging_fb..staging_fb+total_bytes` at
+/// [`GR_STAGING_VA_BASE`]. Both output buffers are written only after every
+/// geometry check passes. The table block contains, in order: root PDE3, PDE2,
+/// PDE1, dual PDE0 (small-table halves only), then one 4 KiB small PTE page per
+/// 2 MiB span.
+#[allow(clippy::too_many_arguments)]
+pub fn build_page_tables(
+    instance_fb: u64,
+    staging_fb: u64,
+    tables_fb: u64,
+    total_bytes: u64,
+    instance_page: &mut [u8],
+    tables: &mut [u8],
+) -> Result<(), Error> {
+    if instance_page.len() != GR_PAGE_BYTES as usize {
+        return Err(Error::Buffer);
+    }
+    let pte_pages = page_table_pages(total_bytes).ok_or(Error::PageTable)?;
+    let table_bytes = (GR_PAGE_TABLE_HEADER_PAGES + pte_pages)
+        .checked_mul(GR_PAGE_BYTES)
+        .ok_or(Error::PageTable)?;
+    if tables.len() as u64 != table_bytes {
+        return Err(Error::Buffer);
+    }
+    let instance_end = instance_fb
+        .checked_add(GR_INSTANCE_BYTES)
+        .ok_or(Error::PageTable)?;
+    let staging_end = staging_fb
+        .checked_add(total_bytes)
+        .ok_or(Error::PageTable)?;
+    let tables_end = tables_fb.checked_add(table_bytes).ok_or(Error::PageTable)?;
+    if instance_fb == 0
+        || staging_fb == 0
+        || tables_fb == 0
+        || (instance_fb | staging_fb | tables_fb) & (GR_PAGE_BYTES - 1) != 0
+        || instance_end > VRAM_LIMIT
+        || staging_end > VRAM_LIMIT
+        || tables_end > VRAM_LIMIT
+        || GR_STAGING_VA_BASE
+            .checked_add(total_bytes)
+            .is_none_or(|end| end > VA_LIMIT_40)
+    {
+        return Err(Error::PageTable);
+    }
+    // The instance page may coincide with the start of the staging lease (as
+    // the pre-GSP plan lays it out), but the page-table pages must not overlap
+    // either the instance or the staging buffers.
+    if (tables_fb < instance_end && instance_fb < tables_end)
+        || (tables_fb < staging_end && staging_fb < tables_end)
+    {
+        return Err(Error::PageTable);
+    }
+    let walk = mmu_v2_pascal::walk_va(GR_STAGING_VA_BASE).map_err(|_| Error::PageTable)?;
+    if walk.pte_4k != 0 || walk.pde0 as u64 + pte_pages > 256 {
+        return Err(Error::PageTable);
+    }
+    let root_fb = tables_fb;
+    let pd2_fb = root_fb + GR_PAGE_BYTES;
+    let pd1_fb = pd2_fb + GR_PAGE_BYTES;
+    let pd0_fb = pd1_fb + GR_PAGE_BYTES;
+    let pte_base_fb = pd0_fb + GR_PAGE_BYTES;
+    let pdb = ramin::encode_pdb(
+        Some(RootDescriptor {
+            dma_address: root_fb,
+            aperture: RaminAperture::Video,
+            volatile: false,
+        }),
+        Target::Base,
+        false,
+        BaseFeatures {
+            version2: true,
+            big_page_64k: true,
+        },
+    )
+    .map_err(|_| Error::PageTable)?;
+    if pdb.low.offset != 0x200 || pdb.high.offset != 0x204 {
+        return Err(Error::PageTable);
+    }
+
+    idx::zero(instance_page);
+    idx::zero(tables);
+    idx::put_u32(instance_page, pdb.low.offset as usize, pdb.low.value);
+    idx::put_u32(instance_page, pdb.high.offset as usize, pdb.high.value);
+    idx::put_u64(instance_page, 0x208, VA_LIMIT - 1);
+
+    let single = |addr: u64| -> u64 {
+        mmu_v2_pascal::encode_pde_single(PdeSingleParams {
+            aperture: PdeAperture::VideoMemory,
+            volatile: false,
+            addr,
+        })
+    };
+    idx::put_u64(tables, (walk.pde3 as usize) * 8, single(pd2_fb));
+    idx::put_u64(
+        tables,
+        GR_PAGE_BYTES as usize + (walk.pde2 as usize) * 8,
+        single(pd1_fb),
+    );
+    idx::put_u64(
+        tables,
+        2 * GR_PAGE_BYTES as usize + (walk.pde1 as usize) * 8,
+        single(pd0_fb),
+    );
+    let pages = total_bytes.div_ceil(GR_PAGE_BYTES);
+    for index in 0..pte_pages {
+        let pte_fb = pte_base_fb + index * GR_PAGE_BYTES;
+        let pair = mmu_v2_pascal::encode_pde_multi(PdeMultiParams {
+            aperture_big: PdeAperture::Invalid,
+            vol_big: false,
+            addr_big: 0,
+            aperture_small: PdeAperture::VideoMemory,
+            vol_small: false,
+            addr_small: pte_fb,
+        });
+        let slot = walk.pde0 as u64 + index;
+        let at = 3 * GR_PAGE_BYTES as usize + (slot as usize) * 16;
+        idx::put_u64(tables, at, pair[0]);
+        idx::put_u64(tables, at + 8, pair[1]);
+        let first_page = index * 512;
+        let last_page = ((index + 1) * 512).min(pages);
+        for page in first_page..last_page {
+            let phys = staging_fb
+                .checked_add(page * GR_PAGE_BYTES)
+                .ok_or(Error::PageTable)?;
+            let pte = mmu::encode_pte(
+                Architecture::Pascal,
+                Pte {
+                    address: phys,
+                    aperture: PteAperture::Video,
+                    protection: Protection::ReadWriteAtomic,
+                    cached: true,
+                    access_counters_disabled: false,
+                },
+                GR_PAGE_BYTES,
+            )
+            .map_err(|_| Error::PageTable)?;
+            let pte_page = 4 + index;
+            let entry = (page - first_page) * 8;
+            idx::put_u64(
+                tables,
+                (pte_page * GR_PAGE_BYTES) as usize + entry as usize,
+                pte,
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Checks the FECS (`falcon_id 2`) and GPCCS (`falcon_id 3`) bootloader,
@@ -302,7 +514,10 @@ mod tests {
         assert_eq!(plan.bundle_offset, 0x1000);
         assert_eq!(plan.pagepool_offset, 0x4000);
         assert_eq!(plan.attrib_offset, 0x2_4000);
-        assert_eq!(plan.total_bytes, 0x22_bc00);
+        assert_eq!(plan.mmu_write_offset, 0x22c000);
+        assert_eq!(plan.mmu_read_offset, 0x24c000);
+        assert_eq!(plan.total_bytes, 0x26c000);
+        assert_eq!(plan.page_table_bytes(), Some(0x6000));
         assert_eq!(plan.netlist_bytes, 90_504);
         let cb = plan.global_ctx_buffers();
         assert_eq!(cb.bundle_cb_va, GR_STAGING_VA_BASE + 0x1000);
@@ -314,5 +529,106 @@ mod tests {
         assert_eq!(cb.pagepool_va & 0xff, 0);
         assert_eq!(cb.attrib_cb_va & 0xfff, 0);
         assert!(GR_STAGING_VA_BASE + plan.total_bytes <= 1u64 << 40);
+    }
+
+    #[test]
+    fn page_tables_map_the_gr_staging_range_and_write_the_instance_pdb() {
+        const INSTANCE: u64 = 0x1_0000;
+        const STAGING: u64 = 0x20_0000;
+        const TABLES: u64 = 0x80_0000;
+        let mut instance = [0xa5u8; GR_PAGE_BYTES as usize];
+        let mut tables = vec![0xa5u8; 0x6000];
+        build_page_tables(
+            INSTANCE,
+            STAGING,
+            TABLES,
+            0x26c000,
+            &mut instance,
+            &mut tables,
+        )
+        .unwrap();
+        let word =
+            |bytes: &[u8], at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+        // PDB low: root page in the video aperture with VER2 + 64K, no 0x30.
+        assert_eq!(word(&instance, 0x200), 0x0000_0000_0080_0c00);
+        assert_eq!(
+            u32::from_le_bytes(instance[0x204..0x208].try_into().unwrap()),
+            0
+        );
+        assert_eq!(word(&instance, 0x208), VA_LIMIT - 1);
+        assert!(instance[..0x200].iter().all(|&byte| byte == 0));
+        assert!(instance[0x210..].iter().all(|&byte| byte == 0));
+
+        // PDE3[0] -> PDE2, PDE2[3] -> PDE1, PDE1[384] -> PDE0.
+        assert_eq!(word(&tables, 0), 0x8_0102);
+        assert_eq!(word(&tables, 0x1000 + 3 * 8), 0x8_0202);
+        assert_eq!(word(&tables, 0x2000 + 384 * 8), 0x8_0302);
+        // PDE0 slots 0 and 1 use only the small-table half.
+        assert_eq!(word(&tables, 0x3000), 0);
+        assert_eq!(word(&tables, 0x3008), 0x8_0402);
+        assert_eq!(word(&tables, 0x3010), 0);
+        assert_eq!(word(&tables, 0x3018), 0x8_0502);
+        for slot in 2..256usize {
+            let at = 0x3000 + slot * 16;
+            assert_eq!(word(&tables, at), 0);
+            assert_eq!(word(&tables, at + 8), 0);
+        }
+
+        let pages = 0x26c000usize.div_ceil(0x1000);
+        for page in 0..pages {
+            let table = page / 512;
+            let entry = page % 512;
+            let pte = word(&tables, (4 + table) * 0x1000 + entry * 8);
+            let decoded = mmu::decode_pte(Architecture::Pascal, pte, GR_PAGE_BYTES).unwrap();
+            assert_eq!(decoded.address, STAGING + page as u64 * GR_PAGE_BYTES);
+            assert_eq!(decoded.aperture, PteAperture::Video);
+            assert_eq!(decoded.protection, Protection::ReadWriteAtomic);
+            assert!(decoded.cached);
+        }
+        // Entries past the mapped range stay invalid.
+        for page in pages..2 * 512 {
+            let table = page / 512;
+            let entry = page % 512;
+            assert_eq!(word(&tables, (4 + table) * 0x1000 + entry * 8), 0);
+        }
+
+        // Reject bad geometry without touching either output buffer.
+        let mut untouched_instance = [0x5au8; GR_PAGE_BYTES as usize];
+        let mut untouched_tables = vec![0x5au8; 0x6000];
+        assert_eq!(
+            build_page_tables(
+                INSTANCE + 0x800,
+                STAGING,
+                TABLES,
+                0x26c000,
+                &mut untouched_instance,
+                &mut untouched_tables
+            ),
+            Err(Error::PageTable)
+        );
+        assert_eq!(
+            build_page_tables(
+                INSTANCE,
+                STAGING,
+                TABLES,
+                0x26c000,
+                &mut untouched_instance,
+                &mut untouched_tables[..0x5000]
+            ),
+            Err(Error::Buffer)
+        );
+        assert_eq!(
+            build_page_tables(
+                INSTANCE,
+                STAGING,
+                STAGING + 0x1000,
+                0x26c000,
+                &mut untouched_instance,
+                &mut untouched_tables
+            ),
+            Err(Error::PageTable)
+        );
+        assert!(untouched_instance.iter().all(|&byte| byte == 0x5a));
+        assert!(untouched_tables.iter().all(|&byte| byte == 0x5a));
     }
 }
