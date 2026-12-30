@@ -12203,12 +12203,22 @@ fn pre_gsp_submit(
     fence: u32,
     bytes: u32,
 ) {
+    pre_gsp_submit_on(ctx, raw, 3, fence, bytes);
+}
+
+fn pre_gsp_submit_on(
+    ctx: &mut WddmAdapterContext,
+    raw: *mut WddmContextWrapper,
+    node: u32,
+    fence: u32,
+    bytes: u32,
+) {
     let mut args: DxgkArgSubmitCommand = unsafe { core::mem::zeroed() };
     args.h_context = raw.cast();
     args.dma_buffer_virtual_address = 0x20000;
     args.dma_buffer_submission_end_offset = bytes;
     args.submission_fence_id = fence;
-    args.node_ordinal = 3;
+    args.node_ordinal = node;
     assert_eq!(
         unsafe { dxgk_ddi_submit_command(from_mut(ctx).cast(), &args) },
         0
@@ -12618,10 +12628,12 @@ fn pre_gsp_timeout_reset_requires_quiescence_not_an_empty_notification_queue() {
     use nv_win_core::gpu::MmioAccess;
     with_adapter(|ctx| {
         let raw = pre_gsp_running_context(ctx);
+        let mut trace = InterruptTrace::default();
+        set_trace(ctx, &mut trace);
         // Queue empty, but the channel still has an un-fetched GPFIFO entry
         // and an advancing producer index: has_pending() alone is not proof.
         pre_gsp_submit(ctx, raw, 11, 16);
-        ctx.pre_gsp.discard_pending_notifications();
+        ctx.pre_gsp.ack_completions(&[1]);
         assert_eq!(ctx.pre_gsp.pending_count(), 0);
         let free = ctx.pre_gsp.owner_free_ranges().to_vec();
         assert_eq!(
@@ -12655,12 +12667,12 @@ fn pre_gsp_timeout_reset_discards_software_only_notifications() {
         assert_eq!(unsafe { reset_from_timeout(from_mut(ctx).cast()) }, 0);
         assert_eq!(ctx.pre_gsp.pending_count(), 0);
         assert!(trace.packets.is_empty());
-        // No completion is fabricated for the discarded fence; the lane is
-        // back to its last delivered completion so preemption is not stuck.
-        assert_eq!(ctx.lanes[3 * 8].completed.load(Ordering::Acquire), 0);
-        assert_eq!(ctx.lanes[3 * 8].submitted.load(Ordering::Acquire), 0);
+        // No completion is notified for the discarded fence. After an adapter
+        // reset Windows takes the last submitted fence as the last completed
+        // one, so the driver's lane must say the same.
+        assert_eq!(pre_gsp_lane(ctx, 3), (11, 11));
         pre_gsp_preempt(ctx, 77);
-        assert_eq!(trace.packets, [[2, 77, 0, 3, 0, 0]]);
+        assert_eq!(trace.packets, [[2, 77, 11, 3, 0, 0]]);
         unsafe { ctx.bar0_map.unmap() };
     });
 }
@@ -12670,6 +12682,8 @@ fn pre_gsp_timeout_reset_refuses_busy_ccsr_and_busy_or_unreadable_gr() {
     use nv_win_core::gpu::MmioAccess;
     with_adapter(|ctx| {
         let _raw = pre_gsp_running_context(ctx);
+        let mut trace = InterruptTrace::default();
+        set_trace(ctx, &mut trace);
         // CCSR reports the channel busy/loaded; it cannot be proved stopped.
         MmioAccess::write32(&mut ctx.bar0_map, 0x0080_000c, 0x1100_0001);
         assert_eq!(
@@ -12705,29 +12719,269 @@ fn pre_gsp_timeout_reset_refuses_busy_ccsr_and_busy_or_unreadable_gr() {
     });
 }
 
+/// The submitted and completed fence of `node`.
+fn pre_gsp_lane(ctx: &WddmAdapterContext, node: usize) -> (u32, u32) {
+    let lane = &ctx.lanes[node * 8];
+    (
+        lane.submitted.load(Ordering::Acquire),
+        lane.completed.load(Ordering::Acquire),
+    )
+}
+
+fn pre_gsp_engine_status(ctx: &mut WddmAdapterContext, node: u32, old: u32) -> u32 {
+    let mut words = [node, 0, old];
+    assert_eq!(
+        unsafe { dxgk_ddi_query_engine_status(from_mut(ctx).cast(), words.as_mut_ptr().cast()) },
+        0
+    );
+    words[2]
+}
+
+/// The status and the third word, which starts as a canary.
+fn pre_gsp_reset_engine(ctx: &mut WddmAdapterContext, node: u32) -> (NtStatusRaw, u32) {
+    let mut words = [node, 0, 0xdead_beef];
+    let status = unsafe { dxgk_ddi_reset_engine(from_mut(ctx).cast(), words.as_mut_ptr().cast()) };
+    (status, words[2])
+}
+
+/// Contexts 0x55 on node 3 and 0x66 on node 4, each with its own channel.
+fn pre_gsp_two_nodes(
+    ctx: &mut WddmAdapterContext,
+    trace: &mut InterruptTrace,
+) -> [*mut WddmContextWrapper; 2] {
+    let raw = pre_gsp_running_context(ctx);
+    nv_win_core::gpu::MmioAccess::write32(&mut ctx.bar0_map, 0x0080_0014, 1);
+    let other = pre_gsp_second_context(ctx, 0x66, 4, 0x4444_4000);
+    set_trace(ctx, trace);
+    [raw, other]
+}
+
+const PRE_GSP_REFUSED: (NtStatusRaw, u32) = (NtStatus::UNSUCCESSFUL.raw(), 0xdead_beef);
+
 #[test]
-fn pre_gsp_query_engine_status_tracks_register_readability() {
+fn pre_gsp_query_engine_status_needs_readable_registers_and_progress() {
     use nv_win_core::gpu::MmioAccess;
     with_adapter(|ctx| {
-        let _raw = pre_gsp_running_context(ctx);
-        let mut words = [3u32, 0, 0xffff_fffe];
-        assert_eq!(
-            unsafe {
-                dxgk_ddi_query_engine_status(from_mut(ctx).cast(), words.as_mut_ptr().cast())
-            },
-            0
-        );
-        assert_eq!(words[2], 0xffff_ffff);
+        let raw = pre_gsp_running_context(ctx);
+        let mut trace = InterruptTrace::default();
+        set_trace(ctx, &mut trace);
+        // Idle and readable.
+        assert_eq!(pre_gsp_engine_status(ctx, 3, 0xffff_fffe), 0xffff_ffff);
+
+        // 10 MHz clock, 2 s limit. Work that does not move for the limit makes
+        // its own node unresponsive and no other.
+        crate::host::set_ticks(1_000);
+        pre_gsp_submit(ctx, raw, 11, 16);
+        pre_gsp_submit(ctx, raw, 12, 16);
+        crate::host::set_ticks(1_000 + 19_999_999);
+        assert_eq!(pre_gsp_engine_status(ctx, 3, 0), 1);
+        crate::host::set_ticks(1_000 + 20_000_000);
+        assert_eq!(pre_gsp_engine_status(ctx, 3, 0xffff_ffff), 0xffff_fffe);
+        assert_eq!(pre_gsp_engine_status(ctx, 4, 0), 1);
+        // One of the two finishes: the limit starts again.
+        pre_gsp_consume(ctx, 1);
+        assert!(unsafe { service_pre_gsp_completions(ctx) });
+        assert_eq!(pre_gsp_engine_status(ctx, 3, 0), 1);
+        crate::host::set_ticks(1_000 + 40_000_000);
+        assert_eq!(pre_gsp_engine_status(ctx, 3, 1), 0);
+        pre_gsp_consume(ctx, 2);
+        assert!(!unsafe { service_pre_gsp_completions(ctx) });
+        assert_eq!(pre_gsp_engine_status(ctx, 3, 0), 1);
 
         MmioAccess::write32(&mut ctx.bar0_map, 0x0000_0200, 0xbadf_1100);
-        let mut words = [3u32, 0, 0xffff_ffff];
+        assert_eq!(pre_gsp_engine_status(ctx, 3, 0xffff_ffff), 0xffff_fffe);
+        unsafe { ctx.bar0_map.unmap() };
+    });
+}
+
+#[test]
+fn pre_gsp_engine_reset_of_busy_work_changes_nothing() {
+    use nv_win_core::gpu::MmioAccess;
+    // Unfetched work, a busy channel, a busy GR, and unreadable registers.
+    for (consumed, register, value) in [
+        (1, 0, 0),
+        (2, 0x0080_000c, 0x1100_0001),
+        (2, 0x0080_000c, u32::MAX),
+        (2, 0x0000_0200, 0xbadf_1100),
+    ] {
+        with_adapter(|ctx| {
+            let mut trace = InterruptTrace::default();
+            let [raw, other] = pre_gsp_two_nodes(ctx, &mut trace);
+            // Completed 11, pending 12.
+            pre_gsp_submit(ctx, raw, 11, 16);
+            pre_gsp_consume(ctx, 1);
+            assert!(!unsafe { service_pre_gsp_completions(ctx) });
+            pre_gsp_submit(ctx, raw, 12, 16);
+            pre_gsp_submit_on(ctx, other, 4, 21, 16);
+            pre_gsp_consume(ctx, consumed);
+            if register != 0 {
+                MmioAccess::write32(&mut ctx.bar0_map, register, value);
+            }
+            let slots = ctx.pre_gsp.roots().to_vec();
+            let runlist = ctx.pre_gsp.runlist_entries();
+            let packets = trace.packets.clone();
+            assert_eq!(pre_gsp_reset_engine(ctx, 3), PRE_GSP_REFUSED);
+            assert_eq!(ctx.pre_gsp.roots(), slots);
+            assert_eq!(ctx.pre_gsp.runlist_entries(), runlist);
+            assert_eq!(ctx.pre_gsp.pending_count(), 2);
+            assert_eq!(pre_gsp_lane(ctx, 3), (12, 11));
+            assert_eq!(pre_gsp_lane(ctx, 4), (21, 0));
+            assert_eq!(trace.packets, packets);
+            unsafe { ctx.bar0_map.unmap() };
+        });
+    }
+}
+
+#[test]
+fn pre_gsp_engine_reset_ends_only_its_own_node() {
+    with_adapter(|ctx| {
+        let mut trace = InterruptTrace::default();
+        let [raw, other] = pre_gsp_two_nodes(ctx, &mut trace);
+        pre_gsp_submit(ctx, raw, 11, 16);
+        pre_gsp_consume(ctx, 1);
+        assert!(!unsafe { service_pre_gsp_completions(ctx) });
+        assert_eq!(trace.packets, [[1, 11, 3, 0, 0, 0]]);
+
+        // Nothing queued: the last completed fence.
+        assert_eq!(pre_gsp_reset_engine(ctx, 3), (0, 11));
+
+        // The hardware queue of node 3 is empty; two notifications and a
+        // preemption wait. Node 4 has hardware work and a preemption.
+        pre_gsp_submit(ctx, raw, 12, 16);
+        pre_gsp_submit(ctx, raw, 13, 0);
+        pre_gsp_preempt(ctx, 77);
+        pre_gsp_consume(ctx, 2);
+        pre_gsp_submit_on(ctx, other, 4, 21, 16);
+        submit_preempt(ctx, 4, 78);
+        let slots = ctx.pre_gsp.roots().to_vec();
+        assert_eq!(pre_gsp_reset_engine(ctx, 3), (0, 13));
+        assert_eq!(pre_gsp_lane(ctx, 3), (13, 13));
+        assert_eq!(pre_gsp_lane(ctx, 4), (21, 0));
+        assert_eq!(ctx.pre_gsp.roots(), slots);
+        assert_eq!(ctx.pre_gsp.pending_count(), 1);
+
+        // Nothing of node 3 is notified afterwards. It takes work at once,
+        // and node 4 finishes and acknowledges its preemption.
+        assert!(unsafe { service_pre_gsp_completions(ctx) });
+        assert_eq!(trace.packets.len(), 1);
+        pre_gsp_submit(ctx, raw, 14, 16);
+        pre_gsp_consume(ctx, 3);
+        let slot = ctx.pre_gsp.root_for_handle(0x66).unwrap();
+        let reg = 0x0070_0000 + ((slot.userd_fb + 0x88) & 0xffff) as u32;
+        nv_win_core::gpu::MmioAccess::write32(&mut ctx.bar0_map, reg, 1);
+        assert!(!unsafe { service_pre_gsp_completions(ctx) });
         assert_eq!(
-            unsafe {
-                dxgk_ddi_query_engine_status(from_mut(ctx).cast(), words.as_mut_ptr().cast())
-            },
-            0
+            trace.packets[1..],
+            [
+                [1, 21, 4, 0, 0, 0],
+                [1, 14, 3, 0, 0, 0],
+                [2, 78, 21, 4, 0, 0]
+            ]
         );
-        assert_eq!(words[2], 0xffff_fffe);
+        unsafe { ctx.bar0_map.unmap() };
+    });
+}
+
+#[test]
+fn pre_gsp_adapter_reset_after_a_refused_engine_reset_ends_every_node() {
+    // Also across the fence wrap.
+    for first in [11u32, u32::MAX] {
+        with_adapter(|ctx| {
+            let mut trace = InterruptTrace::default();
+            let [raw, other] = pre_gsp_two_nodes(ctx, &mut trace);
+            pre_gsp_submit(ctx, raw, first, 16);
+            pre_gsp_consume(ctx, 1);
+            assert!(!unsafe { service_pre_gsp_completions(ctx) });
+            let next = first.wrapping_add(1);
+            pre_gsp_submit(ctx, raw, next, 16);
+            pre_gsp_submit_on(ctx, other, 4, 21, 0);
+            pre_gsp_preempt(ctx, 77);
+            assert_eq!(pre_gsp_reset_engine(ctx, 3), PRE_GSP_REFUSED);
+            // The GPU still owes the work: no success, nothing ended.
+            assert_eq!(
+                unsafe { reset_from_timeout(from_mut(ctx).cast()) },
+                NtStatus::UNSUCCESSFUL.raw()
+            );
+            assert_eq!(pre_gsp_lane(ctx, 3), (next, first));
+            assert_eq!(pre_gsp_lane(ctx, 4), (21, 0));
+
+            pre_gsp_consume(ctx, 2);
+            let packets = trace.packets.clone();
+            assert_eq!(unsafe { reset_from_timeout(from_mut(ctx).cast()) }, 0);
+            // Last completed is last submitted, on each node by itself.
+            assert_eq!(pre_gsp_lane(ctx, 3), (next, next));
+            assert_eq!(pre_gsp_lane(ctx, 4), (21, 21));
+            assert_eq!(pre_gsp_lane(ctx, 5), (0, 0));
+            assert_eq!(ctx.pre_gsp.pending_count(), 0);
+            assert!(!unsafe { service_pre_gsp_completions(ctx) });
+            assert_eq!(trace.packets, packets);
+
+            // A new root makes the context run again, with later fences.
+            pre_gsp_set_root(ctx, raw, 0x2222_2000);
+            pre_gsp_consume(ctx, 0);
+            pre_gsp_submit(ctx, raw, next.wrapping_add(1), 16);
+            pre_gsp_consume(ctx, 1);
+            assert!(!unsafe { service_pre_gsp_completions(ctx) });
+            assert_eq!(
+                trace.packets.last(),
+                Some(&[1, next.wrapping_add(1), 3, 0, 0, 0])
+            );
+            unsafe { ctx.bar0_map.unmap() };
+        });
+    }
+}
+
+#[test]
+fn pre_gsp_completion_batch_collected_before_a_reset_is_dropped() {
+    for adapter_wide in [false, true] {
+        with_adapter(|ctx| {
+            let mut trace = InterruptTrace::default();
+            let [raw, other] = pre_gsp_two_nodes(ctx, &mut trace);
+            pre_gsp_submit(ctx, raw, 11, 0);
+            pre_gsp_submit_on(ctx, other, 4, 21, 0);
+            // The worker has collected both and is about to synchronize.
+            let mut batch = [crate::stage_f::CompletedFence::EMPTY; PRE_GSP_NOTIFY_BATCH];
+            let epoch = ctx.pre_gsp.reset_epoch().load(Ordering::Acquire);
+            let count = ctx
+                .pre_gsp
+                .poll_completions(&mut ctx.bar0_map, &mut batch)
+                .unwrap();
+            assert_eq!(count, 2);
+            if adapter_wide {
+                assert_eq!(unsafe { reset_from_timeout(from_mut(ctx).cast()) }, 0);
+            } else {
+                assert_eq!(pre_gsp_reset_engine(ctx, 3), (0, 11));
+            }
+            assert!(!unsafe { deliver_pre_gsp_completions(ctx, &batch[..count], epoch) });
+            assert!(trace.packets.is_empty());
+            // The next pass reports what the reset left: node 4 of an engine
+            // reset, nothing of an adapter reset.
+            assert!(!unsafe { service_pre_gsp_completions(ctx) });
+            let left: &[[u32; 6]] = if adapter_wide {
+                &[]
+            } else {
+                &[[1, 21, 4, 0, 0, 0]]
+            };
+            assert_eq!(trace.packets, left);
+            unsafe { ctx.bar0_map.unmap() };
+        });
+    }
+}
+
+#[test]
+fn pre_gsp_reset_without_synchronization_fails_and_ends_nothing() {
+    with_adapter(|ctx| {
+        let mut trace = InterruptTrace::default();
+        let [raw, _] = pre_gsp_two_nodes(ctx, &mut trace);
+        pre_gsp_submit(ctx, raw, 11, 0);
+        trace.fail_sync = true;
+        assert_eq!(pre_gsp_reset_engine(ctx, 3), PRE_GSP_REFUSED);
+        assert_eq!(
+            unsafe { reset_from_timeout(from_mut(ctx).cast()) },
+            NtStatus::UNSUCCESSFUL.raw()
+        );
+        assert_eq!(pre_gsp_lane(ctx, 3), (11, 0));
+        assert_eq!(ctx.pre_gsp.pending_count(), 1);
         unsafe { ctx.bar0_map.unmap() };
     });
 }

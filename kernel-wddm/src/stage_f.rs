@@ -17,6 +17,7 @@
 use crate::fb::{FbAllocation, FbError, FbOwner};
 use crate::pascal_mmu::{Bar1Window, ChannelPages, USERD_POOL_BYTES};
 use crate::pci::MappedBar0;
+use core::sync::atomic::AtomicU32;
 use nv_win_abi::NvStatus;
 use nv_win_core::fifo::pascal_channel::{
     self, GPFIFO_BYTES, GPFIFO_ENTRIES, USERD_BYTES, USERD_SLOTS,
@@ -33,8 +34,13 @@ use nv_win_core::mmu::pascal_wddm::{
 };
 use nv_win_core::mmu::vram::Range;
 use nv_win_core::rmapi::HW_QUEUE_PACKET_CAP;
+use nv_win_core::scheduler::query;
 use nv_win_core::segments::HostAperture;
 use nv_win_core::wddm_state::{scheduler_node, SCHEDULER_NODES};
+
+fn performance_ticks() -> u64 {
+    unsafe { crate::nt::KeQueryPerformanceCounter(core::ptr::null_mut()) as u64 }
+}
 
 const MAX_ROOTS: usize = 8;
 /// Maximum per-root channel table sets retained or quarantined by the driver.
@@ -166,6 +172,8 @@ pub(crate) struct RootSlot {
     /// New software submissions are admitted. Set only at the end of a complete
     /// SetRootPageTable and withdrawn before a shutdown touches the hardware.
     pub accepting: bool,
+    /// Scheduler nodes whose work this channel has been given.
+    pub nodes: u32,
     pub channel: u16,
     pub handle: u32,
     pub entries: u32,
@@ -198,6 +206,7 @@ impl RootSlot {
         bound: false,
         enabled: false,
         accepting: false,
+        nodes: 0,
         channel: 0,
         handle: 0,
         entries: 0,
@@ -267,6 +276,8 @@ pub(crate) struct PendingFence {
     pub engine: u32,
     pub channel: u16,
     pub slot: u16,
+    /// Performance counter at admission.
+    pub ticks: u64,
 }
 
 impl PendingFence {
@@ -277,8 +288,12 @@ impl PendingFence {
         engine: 0,
         channel: 0,
         slot: 0,
+        ticks: 0,
     };
 }
+
+/// The newest recorded fence of each scheduler node, taken at a reset.
+pub(crate) type NewestFences = [Option<u32>; SCHEDULER_NODES as usize];
 
 /// Outcome of one atomic pre-GSP submission admission. Every variant that
 /// returns `Ok` has already reserved a completion slot; `Faulted` carries the
@@ -385,6 +400,11 @@ pub(crate) struct PreGspRuntime {
     pending: [PendingFence; PRE_GSP_RECORDS],
     pending_len: u16,
     next_seq: u32,
+    /// Performance counter at the last hardware completion of each node.
+    progress: [u64; SCHEDULER_NODES as usize],
+    /// Changes inside the synchronized callback of every reset. A completion
+    /// batch collected before the reset carries the old value and is dropped.
+    reset_epoch: AtomicU32,
 }
 
 impl Default for PreGspRuntime {
@@ -416,6 +436,8 @@ impl PreGspRuntime {
         pending: [PendingFence::EMPTY; PRE_GSP_RECORDS],
         pending_len: 0,
         next_seq: 0,
+        progress: [0; SCHEDULER_NODES as usize],
+        reset_epoch: AtomicU32::new(0),
     };
 
     #[allow(dead_code)]
@@ -649,6 +671,7 @@ impl PreGspRuntime {
         self.runlist_entries = 0;
         self.pending_len = 0;
         self.next_seq = 0;
+        self.progress = [0; SCHEDULER_NODES as usize];
         let result = (|| -> Result<(), StageFError> {
             let userd_pool_fb = self.allocate_vram(USERD_POOL_BYTES, 0x1000)?.address();
             let bar1_fb = self
@@ -670,6 +693,7 @@ impl PreGspRuntime {
                 bound: false,
                 enabled: false,
                 accepting: false,
+                nodes: 0,
                 channel: 0,
                 handle: 0,
                 entries: 0,
@@ -789,6 +813,7 @@ impl PreGspRuntime {
         self.runlist_entries = 0;
         self.pending_len = 0;
         self.next_seq = 0;
+        self.progress = [0; SCHEDULER_NODES as usize];
         Ok(())
     }
 
@@ -814,6 +839,7 @@ impl PreGspRuntime {
         self.runlist_entries = 0;
         self.pending_len = 0;
         self.next_seq = 0;
+        self.progress = [0; SCHEDULER_NODES as usize];
     }
 
     /// Persistent driver VRAM owner, valid only while published.
@@ -930,23 +956,24 @@ impl PreGspRuntime {
                 return false;
             }
         }
-        for slot in &self.roots[..usize::from(self.root_count)] {
-            if !slot.used {
-                continue;
-            }
-            let userd =
-                slot.userd_fb + u64::from(nv_win_core::gpu::legacy_hal::fifo::USERD_GP_GET_OFFSET);
-            let Ok(gp_get) = crate::pascal_mmu::read_u32(bar0, userd) else {
-                return false;
-            };
-            if gp_get >= GPFIFO_ENTRIES || gp_get != slot.put {
-                return false;
-            }
-            if !self.channel_idle(bar0, slot.channel) {
-                return false;
-            }
-        }
-        self.gr_quiescent(bar0)
+        self.channels_idle_locked(bar0, u32::MAX) && self.gr_quiescent(bar0)
+    }
+
+    /// Every bound channel that was given work of `nodes` has fetched its
+    /// whole ring and is idle in CCSR. An unbound channel fetches nothing.
+    /// `u32::MAX` includes the channels that were given none.
+    fn channels_idle_locked(&self, bar0: &mut MappedBar0, nodes: u32) -> bool {
+        self.roots[..usize::from(self.root_count)]
+            .iter()
+            .filter(|slot| {
+                slot.used && slot.bound && (nodes == u32::MAX || slot.nodes & nodes != 0)
+            })
+            .all(|slot| {
+                let userd = slot.userd_fb
+                    + u64::from(nv_win_core::gpu::legacy_hal::fifo::USERD_GP_GET_OFFSET);
+                crate::pascal_mmu::read_u32(bar0, userd) == Ok(slot.put)
+                    && self.channel_idle(bar0, slot.channel)
+            })
     }
 
     /// Checks the discovered graphics engine state without writing any
@@ -976,6 +1003,92 @@ impl PreGspRuntime {
         }
         let pending = MmioAccess::read32(bar0, 0x0040_060c);
         readable(pending) && pending & 1 == 0
+    }
+
+    /// Progress of the oldest hardware work of `node` that is not finished,
+    /// for DxgkDdiQueryEngineStatus. `None` if a register needed to judge it
+    /// is unreadable.
+    pub(crate) fn node_progress(
+        &mut self,
+        bar0: &mut MappedBar0,
+        node: usize,
+    ) -> Option<query::Progress> {
+        if !self.engine_status_readable(bar0) {
+            return None;
+        }
+        let _guard = unsafe { (&*(&raw const self.lock)).lock_raise_to_dpc() };
+        let mut issue_ticks = None;
+        for record in &self.pending[..usize::from(self.pending_len)] {
+            if record.channel >= USERD_SLOTS as u16
+                || scheduler_node(record.node, record.engine) != Some(node)
+            {
+                continue;
+            }
+            let userd = self.userd_pool_fb
+                + u64::from(record.channel) * USERD_BYTES
+                + u64::from(nv_win_core::gpu::legacy_hal::fifo::USERD_GP_GET_OFFSET);
+            let gp_get = crate::pascal_mmu::read_u32(bar0, userd)
+                .ok()
+                .filter(|&value| value < GPFIFO_ENTRIES)?;
+            if gp_get == u32::from(record.slot) {
+                issue_ticks = Some(record.ticks);
+                break;
+            }
+        }
+        Some(query::Progress {
+            submitted: u32::from(issue_ticks.is_some()),
+            processed: 0,
+            issue_ticks,
+            completion_ticks: self.progress[node],
+            limit_ms: query::timeout_ms(false, false, false),
+        })
+    }
+
+    pub(crate) fn reset_epoch(&self) -> &AtomicU32 {
+        &self.reset_epoch
+    }
+
+    /// Per-engine recovery of one node. No Pascal engine reset sequence is
+    /// verified, so this succeeds only if the node has nothing left to
+    /// reset: its channels have fetched everything and are idle, and so is
+    /// GR. Then only software notifications remain, `commit` settles them with
+    /// the node's newest recorded fence, and they are dropped. Other nodes,
+    /// their channels and their records are not touched. On `false` nothing
+    /// has changed.
+    pub(crate) fn reset_node(
+        &mut self,
+        bar0: &mut MappedBar0,
+        node: usize,
+        commit: impl FnOnce(&NewestFences) -> bool,
+    ) -> bool {
+        let _guard = unsafe { (&*(&raw const self.lock)).lock_raise_to_dpc() };
+        if !self.published
+            || !self.channels_idle_locked(bar0, 1 << node)
+            || !self.gr_quiescent(bar0)
+            || !commit(&self.newest_fences_locked())
+        {
+            return false;
+        }
+        let mut write = 0usize;
+        for read in 0..usize::from(self.pending_len) {
+            let record = self.pending[read];
+            if scheduler_node(record.node, record.engine) != Some(node) {
+                self.pending[write] = record;
+                write += 1;
+            }
+        }
+        self.pending_len = write as u16;
+        true
+    }
+
+    fn newest_fences_locked(&self) -> NewestFences {
+        let mut newest = [None; SCHEDULER_NODES as usize];
+        for record in &self.pending[..usize::from(self.pending_len)] {
+            if let Some(node) = scheduler_node(record.node, record.engine) {
+                newest[node] = Some(record.fence);
+            }
+        }
+        newest
     }
 
     /// True while the pre-GSP hardware status registers needed to judge
@@ -1013,11 +1126,16 @@ impl PreGspRuntime {
         true
     }
 
-    /// Stops every bound channel for timeout recovery and clears queued
-    /// notifications only after hardware quiescence is verified. If a channel
-    /// cannot be proved stopped the caller must fail the reset conservatively;
-    /// memory and metadata stay intact.
-    pub(crate) fn quiesce_for_reset(&mut self, bar0: &mut MappedBar0) -> bool {
+    /// Adapter-wide recovery. Stops every bound channel after hardware
+    /// quiescence is verified. `commit` then settles the scheduler with the
+    /// newest recorded fence of every node, and all records are dropped. If a
+    /// channel cannot be proved stopped the caller must fail the reset
+    /// conservatively; memory and metadata stay intact.
+    pub(crate) fn quiesce_for_reset(
+        &mut self,
+        bar0: &mut MappedBar0,
+        commit: impl FnOnce(&NewestFences) -> bool,
+    ) -> bool {
         if !self.hardware_quiescent(bar0) {
             return false;
         }
@@ -1036,16 +1154,12 @@ impl PreGspRuntime {
         if !self.hardware_quiescent(bar0) {
             return false;
         }
-        self.discard_pending_notifications();
-        true
-    }
-
-    /// Drops software-queued completion notifications after the OS reset has
-    /// taken ownership of the scheduler state. Hardware-complete fences are
-    /// never advanced to a fabricated value.
-    pub(crate) fn discard_pending_notifications(&mut self) {
         let _guard = unsafe { (&*(&raw const self.lock)).lock_raise_to_dpc() };
+        if !commit(&self.newest_fences_locked()) {
+            return false;
+        }
         self.pending_len = 0;
+        true
     }
 
     #[allow(dead_code)]
@@ -1373,6 +1487,7 @@ impl PreGspRuntime {
             bound: false,
             enabled: false,
             accepting: false,
+            nodes: 0,
             channel,
             handle,
             entries: 0,
@@ -2362,6 +2477,7 @@ impl PreGspRuntime {
             engine: engine_ord,
             channel: NO_WAIT_CHANNEL,
             slot: 0,
+            ticks: performance_ticks(),
         };
         let outcome = if length_bytes == 0 {
             SubmissionOutcome::CompleteImmediately
@@ -2373,7 +2489,10 @@ impl PreGspRuntime {
                 None => Err(StageFError::Submit(1)),
                 Some(index) => self
                     .submit_gpfifo_locked(bar0, handle, pushbuffer_va, length_bytes, false)
-                    .map(|submission| (self.roots[index].channel, submission)),
+                    .map(|submission| {
+                        self.roots[index].nodes |= 1 << node_ord;
+                        (self.roots[index].channel, submission)
+                    }),
             };
             match issued {
                 Ok((channel, submission)) => {
@@ -2409,6 +2528,7 @@ impl PreGspRuntime {
             engine: engine_ord,
             channel: FAULT_CHANNEL,
             slot: 0,
+            ticks: performance_ticks(),
         });
         Ok(())
     }
@@ -2507,6 +2627,10 @@ impl PreGspRuntime {
             if !seqs.contains(&record.seq) {
                 self.pending[write] = record;
                 write += 1;
+            } else if record.channel < USERD_SLOTS as u16
+                && let Some(node) = scheduler_node(record.node, record.engine)
+            {
+                self.progress[node] = performance_ticks();
             }
         }
         self.pending_len = write as u16;

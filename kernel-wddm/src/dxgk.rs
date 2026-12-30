@@ -4099,12 +4099,17 @@ unsafe extern "system" fn dxgk_ddi_query_engine_status(
         };
         let ctx = miniport_device_context.cast::<WddmAdapterContext>();
         if unsafe { (&raw const (*ctx).pre_gsp.published).read() } {
-            let readable = unsafe {
+            // Unfinished work must have moved within the TDR limit; an
+            // unreadable register is never progress.
+            let mut hz = 0;
+            let progress = unsafe {
                 (&mut *(&raw mut (*ctx).pre_gsp))
-                    .engine_status_readable(&mut *(&raw mut (*ctx).bar0_map))
+                    .node_progress(&mut *(&raw mut (*ctx).bar0_map), i / 8)
             };
+            let now = unsafe { crate::nt::KeQueryPerformanceCounter(&mut hz) };
             let old = unsafe { *w.add(2) };
-            unsafe { *w.add(2) = (old & !1) | u32::from(readable) };
+            let status = progress.map_or(old & !1, |progress| progress.status(old, now, hz));
+            unsafe { *w.add(2) = status };
             return NtStatus::SUCCESS.raw();
         }
         let mut hz = 0;
@@ -4179,6 +4184,79 @@ fn pending_channel_dma(hw: Option<&HwExecManager>, pair: Option<(u32, u32)>) -> 
     })
 }
 
+struct PreGspResetSync<'a> {
+    epoch: &'a AtomicU32,
+    lanes: &'a [SchedulerLane; GP_LANES],
+    newest: &'a crate::stage_f::NewestFences,
+    /// One node of a per-engine reset, or every node.
+    node: Option<usize>,
+    /// The last fence of `node` that the reset ended.
+    aborted: u32,
+    done: bool,
+}
+
+/// DIRQL. Settles the lanes of a pre-GSP reset. Completion and preemption
+/// notifications run in the same synchronized position, so each is either
+/// entirely before this or finds its batch or its request withdrawn.
+unsafe extern "system" fn sync_pre_gsp_reset(data: Pvoid) -> u8 {
+    let Some(p) = (unsafe { data.cast::<PreGspResetSync<'_>>().as_mut() }) else {
+        return 0;
+    };
+    p.epoch.fetch_add(1, Ordering::AcqRel);
+    for (node, newest) in p.newest.iter().enumerate() {
+        if p.node.is_some_and(|only| only != node) {
+            continue;
+        }
+        let lane = &p.lanes[node * 8];
+        // A record can be ahead of the lane for a moment: the submission
+        // commits it first.
+        if let Some(fence) = *newest {
+            crate::stage_f::advance_fence(&lane.submitted, fence);
+        }
+        // Windows does the same on its side: after an engine reset the last
+        // completed fence is the returned one, after an adapter reset it is
+        // the last submitted one of every node. This is scheduler bookkeeping,
+        // not a hardware completion, and nothing is notified.
+        let ended = lane.submitted.load(Ordering::Acquire);
+        lane.completed.store(ended, Ordering::Release);
+        lane.preemption.reset_engine();
+        p.aborted = ended;
+    }
+    p.done = true;
+    1
+}
+
+/// Runs [`sync_pre_gsp_reset`]; the last fence ended, or `None` if the
+/// callback did not run.
+unsafe fn commit_pre_gsp_reset(
+    interface: &DxgkInterface,
+    epoch: &AtomicU32,
+    lanes: &[SchedulerLane; GP_LANES],
+    newest: &crate::stage_f::NewestFences,
+    node: Option<usize>,
+) -> Option<u32> {
+    let sync = interface.dxgk_cb_synchronize_execution?;
+    let mut payload = PreGspResetSync {
+        epoch,
+        lanes,
+        newest,
+        node,
+        aborted: 0,
+        done: false,
+    };
+    let mut returned = 0u8;
+    unsafe {
+        sync(
+            interface.device_handle,
+            sync_pre_gsp_reset,
+            core::ptr::from_mut(&mut payload).cast(),
+            0,
+            &mut returned,
+        )
+    };
+    payload.done.then_some(payload.aborted)
+}
+
 /// PASSIVE_LEVEL. 140e55ed0. DXGKARG_RESETENGINE words 0 and 1
 /// select the lane. Word 2 is an output only after a true callback.
 unsafe extern "system" fn dxgk_ddi_reset_engine(
@@ -4207,17 +4285,20 @@ unsafe extern "system" fn dxgk_ddi_reset_engine(
     };
     // 140e7c23e waits for the adapter mutex; an owner is waited for.
     if ctx.pre_gsp.published {
-        if !ctx.pre_gsp.quiesce_for_reset(&mut ctx.bar0_map) {
+        // A refusal changes nothing: Windows goes on to the adapter-wide
+        // reset with every node as it was.
+        let (epoch, lanes) = (ctx.pre_gsp.reset_epoch().as_ptr(), &ctx.lanes);
+        let mut aborted = None;
+        let reset = ctx.pre_gsp.reset_node(&mut ctx.bar0_map, i / 8, |newest| {
+            let epoch = unsafe { AtomicU32::from_ptr(epoch) };
+            aborted = unsafe { commit_pre_gsp_reset(iface, epoch, lanes, newest, Some(i / 8)) };
+            aborted.is_some()
+        });
+        let Some(fence) = aborted.filter(|_| reset) else {
             return NtStatus::UNSUCCESSFUL.raw();
-        }
-        // No verified per-engine Pascal reset sequence exists pre-GSP.
-        // Quiescence stopped every channel and dropped their queued
-        // notifications, so no lane may wait on a discarded fence for a
-        // later preemption acknowledgement.
-        for lane in &ctx.lanes {
-            let completed = lane.completed.load(Ordering::Acquire);
-            lane.submitted.store(completed, Ordering::Release);
-        }
+        };
+        unsafe { *w.add(2) = fence };
+        return NtStatus::SUCCESS.raw();
     }
     let _owner = unsafe { GspLockGuard::acquire_passive(&ctx.gsp_lock) };
     let device_busy = pending_channel_dma(unsafe { ctx.hw_exec.as_ref() }, Some((node, engine)));
@@ -6846,6 +6927,9 @@ struct PreGspNotify {
     interface: *const DxgkInterface,
     dpc: *const scheduler::dpc::Delivery,
     lanes: *const [SchedulerLane; GP_LANES],
+    reset_epoch: *const AtomicU32,
+    /// The value of `reset_epoch` before these records were collected.
+    epoch: u32,
     records: [crate::stage_f::CompletedFence; PRE_GSP_NOTIFY_BATCH],
     count: usize,
     /// Set once the packets of this batch have been handed to Dxgkrnl.
@@ -6861,6 +6945,10 @@ unsafe extern "system" fn sync_pre_gsp_notify(data: Pvoid) -> u8 {
     let iface = unsafe { &*s.interface };
     let dpc = unsafe { &*s.dpc };
     let lanes = unsafe { &*s.lanes };
+    // A reset has ended these fences in the meantime.
+    if unsafe { &*s.reset_epoch }.load(Ordering::Acquire) != s.epoch {
+        return 0;
+    }
     let (Some(notify), Some(queue)) = (iface.dxgk_cb_notify_interrupt, iface.dxgk_cb_queue_dpc)
     else {
         return 0;
@@ -6899,6 +6987,7 @@ unsafe extern "system" fn sync_pre_gsp_notify(data: Pvoid) -> u8 {
 unsafe fn deliver_pre_gsp_completions(
     ctx: &WddmAdapterContext,
     records: &[crate::stage_f::CompletedFence],
+    epoch: u32,
 ) -> bool {
     let Some(sync) = ctx.dxgk_interface.dxgk_cb_synchronize_execution else {
         return false;
@@ -6910,6 +6999,8 @@ unsafe fn deliver_pre_gsp_completions(
         interface: &ctx.dxgk_interface,
         dpc: &ctx.dpc,
         lanes: &ctx.lanes,
+        reset_epoch: ctx.pre_gsp.reset_epoch(),
+        epoch,
         records: [crate::stage_f::CompletedFence::EMPTY; PRE_GSP_NOTIFY_BATCH],
         count: records.len(),
         delivered: false,
@@ -6938,6 +7029,7 @@ unsafe fn deliver_pre_gsp_completions(
 unsafe fn service_pre_gsp_completions(ctx: &mut WddmAdapterContext) -> bool {
     let mut batch = [crate::stage_f::CompletedFence::EMPTY; PRE_GSP_NOTIFY_BATCH];
     loop {
+        let epoch = ctx.pre_gsp.reset_epoch().load(Ordering::Acquire);
         let count = match ctx.pre_gsp.poll_completions(&mut ctx.bar0_map, &mut batch) {
             Ok(0) => break,
             Ok(count) => count,
@@ -6945,7 +7037,7 @@ unsafe fn service_pre_gsp_completions(ctx: &mut WddmAdapterContext) -> bool {
         };
         // A refused callback notified nothing: every record stays queued and
         // the next pass reports it again.
-        if !unsafe { deliver_pre_gsp_completions(ctx, &batch[..count]) } {
+        if !unsafe { deliver_pre_gsp_completions(ctx, &batch[..count], epoch) } {
             break;
         }
         let mut seqs = [0u32; PRE_GSP_NOTIFY_BATCH];
@@ -11520,7 +11612,12 @@ unsafe fn reset_from_timeout(miniport_device_context: Pvoid) -> NtStatusRaw {
         // verified CCSR/GR state and stopping every bound channel. Software
         // only notifications (zero-length/faulted) do not by themselves block
         // recovery; unverifiable hardware work keeps the conservative refusal.
-        if !ctx.pre_gsp.quiesce_for_reset(&mut ctx.bar0_map) {
+        let (epoch, lanes) = (ctx.pre_gsp.reset_epoch().as_ptr(), &ctx.lanes);
+        let iface = &ctx.dxgk_interface;
+        if !ctx.pre_gsp.quiesce_for_reset(&mut ctx.bar0_map, |newest| {
+            let epoch = unsafe { AtomicU32::from_ptr(epoch) };
+            unsafe { commit_pre_gsp_reset(iface, epoch, lanes, newest, None) }.is_some()
+        }) {
             klog::record(b"RstTmoWhy", 5, 0, 0, 0);
             return NtStatus::UNSUCCESSFUL.raw();
         }
@@ -11585,7 +11682,8 @@ unsafe fn reset_from_timeout(miniport_device_context: Pvoid) -> NtStatusRaw {
         records.discard();
         lane.queued.store(0, Ordering::Release);
         lane.tracked.store(false, Ordering::Release);
-        // Pre-GSP fences are not in `tracking`, and none is pending here.
+        // Pre-GSP fences are not in `tracking`; `commit_pre_gsp_reset` has
+        // already ended them at the last submitted one.
         let issued = if ctx.pre_gsp.published {
             lane.completed.load(Ordering::Acquire)
         } else {
