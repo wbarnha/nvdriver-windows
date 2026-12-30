@@ -219,8 +219,9 @@ impl SegmentFormat {
 /// Provisional Pascal segment budgets for the future publication path.
 ///
 /// The local size is the address extent below the driver reserve, in whole
-/// pages, and includes the excluded ranges reported as invalid; the coherent aperture uses the existing default (8 GiB) until the stock
-/// Pascal value is measured. Flags follow the 621 discrete descriptor layout.
+/// pages, and includes the excluded ranges reported as invalid; the coherent
+/// aperture uses the existing default (8 GiB) until the stock Pascal value is
+/// measured. Flags follow the 621 discrete descriptor layout.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SegmentPlan {
     pub aperture_bytes: u64,
@@ -421,6 +422,7 @@ impl PublicationPlan {
 /// BAR1 size, system memory, optional BAR1 host aperture, the driver's VRAM
 /// reserve and any discovered WPR/VPR or display ranges Windows must not use.
 /// No hardware is touched.
+#[inline(never)]
 pub fn publication(
     probe: &PreGspStateProbe,
     bar1_bytes: u64,

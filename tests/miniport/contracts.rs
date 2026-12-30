@@ -926,7 +926,8 @@ fn publish_with_post_framebuffer(ctx: &mut WddmAdapterContext) {
         physical_address: BAR1_PA + 0x0100_0000,
     };
     let host = nv_win_core::mmu::pascal_wddm::bar1_host_aperture(BAR1_PA, BAR1_SIZE);
-    let (plan, owner) = crate::stage_f::PreGspRuntime::prepare_owned_with_display(
+    let mut plan = wddm_plan::PublicationPlan::EMPTY;
+    let owner = crate::stage_f::PreGspRuntime::prepare_owned_with_display(
         &mut ctx.bar0_map,
         BAR1_SIZE,
         16 << 30,
@@ -935,9 +936,10 @@ fn publish_with_post_framebuffer(ctx: &mut WddmAdapterContext) {
         BAR1_PA,
         Some(&info),
         true,
+        &mut plan,
     )
     .unwrap();
-    ctx.pre_gsp.activate(plan, owner).unwrap();
+    ctx.pre_gsp.activate(&plan, owner).unwrap();
     ctx.pre_gsp
         .bind_bar1(&mut ctx.bar0_map, BAR1_PA, BAR1_SIZE)
         .unwrap();
@@ -1219,7 +1221,7 @@ fn publish_pre_gsp_for_test(
     )
     .expect("posted 4 GiB card plans publication");
     unsafe { regs.unmap() };
-    ctx.pre_gsp.activate(plan, owner).unwrap();
+    ctx.pre_gsp.activate(&plan, owner).unwrap();
 }
 
 #[test]
@@ -5600,7 +5602,8 @@ fn pre_gsp_stage_f_excludes_post_display_console_range_and_fails_closed() {
         physical_address: BAR1_PA + 0x0100_0000,
     };
     let internal = nv_win_core::gpu::pre_gsp::display_plan::pascal_evo_internal_display_bytes();
-    let (plan, _owner) = PreGspRuntime::prepare_owned_with_display(
+    let mut plan = wddm_plan::PublicationPlan::EMPTY;
+    let _owner = PreGspRuntime::prepare_owned_with_display(
         &mut mapped,
         BAR1_BYTES,
         16 << 30,
@@ -5609,6 +5612,7 @@ fn pre_gsp_stage_f_excludes_post_display_console_range_and_fails_closed() {
         BAR1_PA,
         Some(&info),
         true,
+        &mut plan,
     )
     .unwrap();
     assert_eq!(
@@ -5649,6 +5653,7 @@ fn pre_gsp_stage_f_excludes_post_display_console_range_and_fails_closed() {
             BAR1_PA,
             Some(&system),
             true,
+            &mut wddm_plan::PublicationPlan::default(),
         ),
         Err(crate::stage_f::StageFError::Display(3))
     ));
@@ -5666,6 +5671,7 @@ fn pre_gsp_stage_f_excludes_post_display_console_range_and_fails_closed() {
                 BAR1_PA,
                 Some(&info),
                 true,
+                &mut wddm_plan::PublicationPlan::default(),
             ),
             Err(crate::stage_f::StageFError::Display(7))
         ));
@@ -5674,7 +5680,8 @@ fn pre_gsp_stage_f_excludes_post_display_console_range_and_fails_closed() {
 
     // No POST display: the Pascal EVO internal display range is still kept.
     let none = PostDisplayInfo::default();
-    let (plan, _owner) = PreGspRuntime::prepare_owned_with_display(
+    let mut plan = wddm_plan::PublicationPlan::EMPTY;
+    let _owner = PreGspRuntime::prepare_owned_with_display(
         &mut mapped,
         BAR1_BYTES,
         16 << 30,
@@ -5683,6 +5690,7 @@ fn pre_gsp_stage_f_excludes_post_display_console_range_and_fails_closed() {
         BAR1_PA,
         Some(&none),
         true,
+        &mut plan,
     )
     .unwrap();
     assert_eq!(
@@ -5691,7 +5699,8 @@ fn pre_gsp_stage_f_excludes_post_display_console_range_and_fails_closed() {
     );
 
     // Fused-off/headless display: no internal display reservation.
-    let (plan, _owner) = PreGspRuntime::prepare_owned_with_display(
+    let mut plan = wddm_plan::PublicationPlan::EMPTY;
+    let _owner = PreGspRuntime::prepare_owned_with_display(
         &mut mapped,
         BAR1_BYTES,
         16 << 30,
@@ -5700,6 +5709,7 @@ fn pre_gsp_stage_f_excludes_post_display_console_range_and_fails_closed() {
         BAR1_PA,
         Some(&none),
         false,
+        &mut plan,
     )
     .unwrap();
     assert_eq!(plan.memory.excluded_bytes, wddm_plan::VGA_DISPLAY_BYTES);
@@ -5716,6 +5726,7 @@ fn pre_gsp_stage_f_excludes_post_display_console_range_and_fails_closed() {
             BAR1_PA,
             Some(&bad),
             true,
+            &mut wddm_plan::PublicationPlan::default(),
         ),
         Err(crate::stage_f::StageFError::Display(1))
     ));
@@ -5732,6 +5743,7 @@ fn pre_gsp_stage_f_excludes_post_display_console_range_and_fails_closed() {
             BAR1_PA,
             Some(&info),
             true,
+            &mut wddm_plan::PublicationPlan::default(),
         ),
         Err(crate::stage_f::StageFError::Display(4))
     ));

@@ -811,7 +811,7 @@ fn gr_own_prepare_reserves_combined_lease_and_uploads_tables() {
     )
     .unwrap();
     let mut runtime = crate::stage_f::PreGspRuntime::default();
-    runtime.activate(plan, owner).unwrap();
+    runtime.activate(&plan, owner).unwrap();
     let free_before = std::vec::Vec::from(runtime.owner_free_ranges());
     host::use_distinct_phys(true);
     let mut prepared = gr_own_prepare(&pack, 0x137, &mut runtime).expect("persistent GR prepare");

@@ -4467,6 +4467,30 @@ unsafe fn pre_gsp_post_display(
     Ok(true)
 }
 
+/// Builds the publication plan and hands it and the VRAM owner to
+/// `ctx.pre_gsp`. Out of line: both are large, and their copies must not stay
+/// on the StartDevice stack for the rest of the publication.
+#[inline(never)]
+fn pre_gsp_activate(
+    ctx: &mut WddmAdapterContext,
+    host: Option<segments::HostAperture>,
+    display_present: bool,
+) -> Result<(), crate::stage_f::StageFError> {
+    let mut plan = nv_win_core::gpu::pre_gsp::wddm_plan::PublicationPlan::EMPTY;
+    let owner = crate::stage_f::PreGspRuntime::prepare_owned_with_display(
+        &mut ctx.bar0_map,
+        ctx.bar1_size,
+        ctx.rm_server.system_memory_bytes,
+        host,
+        nv_win_core::gpu::pre_gsp::wddm_plan::GP107_RESERVED_BYTES,
+        ctx.bar1_pa,
+        Some(&ctx.post_display.geometry()),
+        display_present,
+        &mut plan,
+    )?;
+    ctx.pre_gsp.activate(&plan, owner)
+}
+
 /// Stage F pre-GSP publication attempt, gated by `Trial\PreGspPublish`.
 /// Builds the plan from the read-only probe and reversible VRAM owner, applies
 /// the Pascal identity/VRAM/RM values and zero interrupt vector map, activates
@@ -4480,7 +4504,6 @@ unsafe fn pre_gsp_publish(
     if identity.arch_family != ArchFamily::Pascal {
         return NtStatus::NOT_SUPPORTED.raw();
     }
-    let reserved = nv_win_core::gpu::pre_gsp::wddm_plan::GP107_RESERVED_BYTES;
     // The pre-GSP Pascal BAR1 owner publishes `[0, aperture)` of BAR1 as the
     // local segment CPU host aperture; the GSP `ctx.bar1` owner is unbound.
     let host = nv_win_core::mmu::pascal_wddm::bar1_host_aperture(ctx.bar1_pa, ctx.bar1_size);
@@ -4539,28 +4562,17 @@ unsafe fn pre_gsp_publish(
             return NtStatus::NOT_SUPPORTED.raw();
         }
     };
-    let (plan, owner) = match crate::stage_f::PreGspRuntime::prepare_owned_with_display(
-        &mut ctx.bar0_map,
-        ctx.bar1_size,
-        ctx.rm_server.system_memory_bytes,
-        host,
-        reserved,
-        ctx.bar1_pa,
-        Some(&ctx.post_display.geometry()),
-        display_present,
-    ) {
-        Ok(value) => value,
-        Err(error) => {
-            klog::record(
-                b"PreGspPub",
-                0,
-                u64::from(error.code()),
-                u64::from(error.detail()),
-                0,
-            );
-            return NtStatus::NOT_SUPPORTED.raw();
-        }
-    };
+    if let Err(error) = pre_gsp_activate(ctx, host, display_present) {
+        klog::record(
+            b"PreGspPub",
+            0,
+            u64::from(error.code()),
+            u64::from(error.detail()),
+            0,
+        );
+        return NtStatus::NOT_SUPPORTED.raw();
+    }
+    let fb_bytes = ctx.pre_gsp.plan.memory.fb_bytes;
     // Read-only VBIOS probes as on the normal start path.
     ctx.adapter.probe_vbios_version(&ctx.bar0_map);
     ctx.rm_server
@@ -4577,8 +4589,8 @@ unsafe fn pre_gsp_publish(
     );
     // Pre-GSP identity/VRAM/RM values consumed by query_adapter_info.
     ctx.adapter.identity = Some(*identity);
-    ctx.rm_server.set_vram_total(plan.memory.fb_bytes);
-    ctx.fb_bytes = plan.memory.fb_bytes;
+    ctx.rm_server.set_vram_total(fb_bytes);
+    ctx.fb_bytes = fb_bytes;
     ctx.reservation_extra = 0;
     ctx.preemption_caps = nv_win_core::rmapi::native_preemption_for_model(
         *identity,
@@ -4598,16 +4610,6 @@ unsafe fn pre_gsp_publish(
         u64::from(host.is_some()),
         u64::from(masks.len() as u32),
     );
-    if let Err(error) = ctx.pre_gsp.activate(plan, owner) {
-        klog::record(
-            b"PreGspPub",
-            0,
-            u64::from(error.code()),
-            u64::from(error.detail()),
-            0,
-        );
-        return NtStatus::NOT_SUPPORTED.raw();
-    }
     if let Err(error) = ctx
         .pre_gsp
         .bind_bar1(&mut ctx.bar0_map, ctx.bar1_pa, ctx.bar1_size)
@@ -4664,17 +4666,17 @@ unsafe fn pre_gsp_publish(
         klog::record(
             b"PreGspVram",
             shim,
-            plan.segments.local_bytes,
-            plan.memory.fb_bytes,
+            ctx.pre_gsp.plan.segments.local_bytes,
+            fb_bytes,
             ctx.pre_gsp.owner_bytes(),
         );
     }
     klog::record(
         b"PreGspPub",
         1,
-        plan.memory.fb_bytes,
-        plan.segments.local_bytes,
-        plan.segments.aperture_bytes,
+        fb_bytes,
+        ctx.pre_gsp.plan.segments.local_bytes,
+        ctx.pre_gsp.plan.segments.aperture_bytes,
     );
     complete_pre_gsp_gpu_init(&mut ctx.rm_server, &ctx.bar0_map);
     NtStatus::SUCCESS.raw()

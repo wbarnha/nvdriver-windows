@@ -114,7 +114,7 @@ fn plan_from_probe_builds_gp107_publication_and_rejects_bad_inputs() {
         Err(StageFError::NotPublished)
     ));
     assert_eq!(
-        runtime.activate(plan, FbOwner::empty()),
+        runtime.activate(&plan, FbOwner::empty()),
         Err(StageFError::NotPublished)
     );
     assert!(runtime.is_empty());
@@ -148,7 +148,7 @@ fn activate_retains_owner_and_reserves_only_the_driver_vram_window() {
     let local = plan.segments.local_bytes;
     assert_eq!(local, 3840 << 20);
     let mut runtime = PreGspRuntime::default();
-    runtime.activate(plan, owner).unwrap();
+    runtime.activate(&plan, owner).unwrap();
     assert!(runtime.published);
     assert_eq!(runtime.owner_bytes(), 4 << 30);
     let system = runtime.roots()[0];
@@ -264,7 +264,7 @@ fn activate_retains_owner_and_reserves_only_the_driver_vram_window() {
     assert_eq!(no_reserve.segments.host_aperture, None);
     let mut rejected = PreGspRuntime::default();
     assert_eq!(
-        rejected.activate(no_reserve, owner),
+        rejected.activate(&no_reserve, owner),
         Err(StageFError::Reserve)
     );
     assert!(rejected.is_empty());
@@ -369,7 +369,7 @@ fn channel_root_tables_share_per_root_and_bar1_userd_drives_submission() {
     .unwrap();
     let local = plan.segments.local_bytes;
     let mut runtime = PreGspRuntime::default();
-    runtime.activate(plan, owner).unwrap();
+    runtime.activate(&plan, owner).unwrap();
     mapped.write32(0x0010_0c80, 0x0020_8001).unwrap();
     assert_ne!(runtime.runlist_fb(), 0);
     let pr = |address: u64| 0x0070_0000u32 + (address & 0xffff) as u32;
@@ -718,7 +718,7 @@ fn bar1_host_aperture_owner_maps_unmaps_and_invalidates_big_pages() {
     let local = plan.segments.local_bytes;
     assert_eq!(plan.segments.host_aperture, Some(host));
     let mut runtime = PreGspRuntime::default();
-    runtime.activate(plan, owner).unwrap();
+    runtime.activate(&plan, owner).unwrap();
     let bar1 = runtime.bar1_plan();
     assert_eq!(bar1.span, BAR1_SIZE);
     assert_eq!(bar1.aperture_bytes, 224 << 20);
@@ -888,7 +888,7 @@ fn pre_gsp_interrupt_wake_completes_tracked_fence_after_gp_get_advances() {
     )
     .unwrap();
     let mut runtime = PreGspRuntime::default();
-    runtime.activate(plan, owner).unwrap();
+    runtime.activate(&plan, owner).unwrap();
     nv_win_core::gpu::MmioAccess::write32(&mut mapped, 0x0010_0c80, 0x0020_8001);
     let tables = runtime
         .attach_root(&mut mapped, 0, 0x1234_5000, 512)
@@ -1027,7 +1027,7 @@ fn gr_owner_retain_and_unpublish_restore_mmu_state_and_release_lease() {
     )
     .unwrap();
     let mut runtime = PreGspRuntime::default();
-    runtime.activate(plan, owner).unwrap();
+    runtime.activate(&plan, owner).unwrap();
     let gr_plan = GrPlan {
         instance_bytes: 0x1000,
         bundle_offset: 0x1000,
@@ -1122,7 +1122,7 @@ fn gr_owner_retain_rejects_bad_lease_without_changing_ownership() {
     )
     .unwrap();
     let mut runtime = PreGspRuntime::default();
-    runtime.activate(plan, owner).unwrap();
+    runtime.activate(&plan, owner).unwrap();
     let free_before = runtime.owner_free_ranges().to_vec();
     let vram = runtime.allocate_vram(0x1000, 0x1000).unwrap();
     let gr_plan = GrPlan {
@@ -1187,7 +1187,7 @@ fn gr_owned_channel_clones_maps_and_releases_its_main_context() {
     )
     .unwrap();
     let mut runtime = PreGspRuntime::default();
-    runtime.activate(plan, owner).unwrap();
+    runtime.activate(&plan, owner).unwrap();
     let gr_plan = GrPlan {
         instance_bytes: 0x1000,
         bundle_offset: 0x1000,
@@ -1381,7 +1381,7 @@ fn flush_tlb_root_prefers_attached_channel_pdbs_and_falls_back_globally() {
     )
     .unwrap();
     let mut runtime = PreGspRuntime::default();
-    runtime.activate(plan, owner).unwrap();
+    runtime.activate(&plan, owner).unwrap();
 
     let a = runtime.ensure_channel(false, 0x42).unwrap();
     let b = runtime.ensure_channel(false, 0x43).unwrap();
@@ -1485,7 +1485,7 @@ fn published_runtime(bar_size: u64) -> (PreGspRuntime, MappedBar0) {
     )
     .expect("posted 4 GiB card plans publication");
     let mut runtime = PreGspRuntime::default();
-    runtime.activate(plan, owner).unwrap();
+    runtime.activate(&plan, owner).unwrap();
     mapped.write32(0x0010_0c80, 0x0020_8001).unwrap();
     (runtime, mapped)
 }

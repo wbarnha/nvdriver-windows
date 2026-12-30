@@ -494,7 +494,8 @@ impl PreGspRuntime {
         host: Option<HostAperture>,
         reserved_bytes: u64,
     ) -> Result<(PublicationPlan, FbOwner), StageFError> {
-        Self::prepare_owned_with_display(
+        let mut plan = PublicationPlan::EMPTY;
+        let owner = Self::prepare_owned_with_display(
             bar0,
             bar1_bytes,
             system_memory_bytes,
@@ -503,7 +504,9 @@ impl PreGspRuntime {
             0,
             None,
             false,
-        )
+            &mut plan,
+        )?;
+        Ok((plan, owner))
     }
 
     /// As [`Self::prepare_owned`], additionally converting a WDDM POST-display
@@ -517,7 +520,8 @@ impl PreGspRuntime {
     /// memory plus the 4-head ISO heap) are also excluded as a conservative
     /// top-of-VRAM range and removed from the driver VRAM heap. The NvDisplay
     /// `0x625f04` VGA-workspace register is not derived for Pascal EVO and is
-    /// not read or reserved here.
+    /// not read or reserved here. `plan` is written only on success, in place:
+    /// it is too large to be copied through a return value on a kernel stack.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn prepare_owned_with_display(
@@ -529,7 +533,8 @@ impl PreGspRuntime {
         bar1_physical: u64,
         post_display: Option<&PostDisplayInfo>,
         display_present: bool,
-    ) -> Result<(PublicationPlan, FbOwner), StageFError> {
+        plan: &mut PublicationPlan,
+    ) -> Result<FbOwner, StageFError> {
         let probe = PreGspStateProbe::read(&*bar0);
         if probe.posted() != Some(true) {
             return Err(StageFError::NotPosted);
@@ -608,16 +613,19 @@ impl PreGspRuntime {
                 }
             }
         }
-        let plan = wddm_plan::publication(
+        // Matched, not `map_err(..)?`: that would hold a second copy of the plan.
+        match wddm_plan::publication(
             &probe,
             bar1_bytes,
             system_memory_bytes,
             host,
             reserved_bytes,
             &excluded[..count],
-        )
-        .map_err(StageFError::Plan)?;
-        Ok((plan, owner))
+        ) {
+            Ok(built) => *plan = built,
+            Err(error) => return Err(StageFError::Plan(error)),
+        }
+        Ok(owner)
     }
 
     /// Plan-only helper used by diagnostics/tests; the owner is dropped.
@@ -641,7 +649,7 @@ impl PreGspRuntime {
     #[inline(never)]
     pub(crate) fn activate(
         &mut self,
-        plan: PublicationPlan,
+        plan: &PublicationPlan,
         owner: FbOwner,
     ) -> Result<(), StageFError> {
         if self.published
@@ -658,7 +666,7 @@ impl PreGspRuntime {
             self.runlist_lock.init();
         }
         self.published = true;
-        self.plan = plan;
+        self.plan = *plan;
         self.owner = owner;
         self.gr = GrOwner::EMPTY;
         self.root_count = 0;
