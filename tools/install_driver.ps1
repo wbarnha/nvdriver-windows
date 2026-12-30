@@ -347,11 +347,11 @@ if (Test-Path (Join-Path $PackageDir 'nvcubins.bin')) {
         Select-Object -First 1 | ForEach-Object { Split-Path -Parent $_.FullName }
 }
 if ($hostUmdDir) {
-    foreach ($row in Set-NvAdapterUmdPaths -InstallState $installState -Binding $binding -UmdDir $hostUmdDir) {
+    foreach ($row in Set-NvAdapterUmdPaths -InstallState $installState -Binding $binding -UmdDir $hostUmdDir -PublishedInf $publishedInf) {
         Write-Host "==> Wired local DriverStore UMD paths on $($row.Key) from $hostUmdDir" -ForegroundColor Cyan
         Write-Host ("    " + ($row.Names -join ", "))
     }
-    if ($installState.Outcome -ne 'ExpectedCode43' -and -not (Test-NvUmdWiringAllowed -InstallState $installState -Binding $binding)) {
+    if ($installState.Outcome -ne 'ExpectedCode43' -and -not (Test-NvUmdWiringAllowed -InstallState $installState -Binding $binding -PublishedInf $publishedInf)) {
         Write-Warning "UMD registry paths were left unchanged: no GPU is known to be on the package just installed. Restart Windows if a restart is pending, then run this installer again."
     }
 }

@@ -375,41 +375,99 @@ function Test-NvDriverPackageBinding {
 
 # Whether install_driver.ps1 may write UMD paths to the display class keys. Applications then
 # load the UMDs against the adapter, so every bound GPU must have started or wait only for a
-# restart, and at least one must be known to be on the package just installed.
+# restart, at least one must be known to be on the package just installed, and every matched
+# device must carry a non-empty instance id and INF name for exact destination resolution.
 function Test-NvUmdWiringAllowed {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $true)]$InstallState,
-        [Parameter(Mandatory = $true)]$Binding
+        [Parameter(Mandatory = $true)]$Binding,
+        [AllowNull()][AllowEmptyString()][string]$PublishedInf = ''
     )
 
-    return (@('Started', 'RebootRequired') -contains $InstallState.Outcome) -and
-        @($InstallState.Code43Devices).Count -eq 0 -and
-        @($InstallState.FailedDevices).Count -eq 0 -and
-        @($Binding.MatchedDevices).Count -gt 0
+    if (-not (@('Started', 'RebootRequired') -contains $InstallState.Outcome)) { return $false }
+    if (@($InstallState.Code43Devices).Count -ne 0) { return $false }
+    if (@($InstallState.FailedDevices).Count -ne 0) { return $false }
+    $matched = @($Binding.MatchedDevices | Where-Object { $null -ne $_ })
+    if ($matched.Count -eq 0) { return $false }
+    foreach ($dev in $matched) {
+        if ([string]::IsNullOrWhiteSpace("$($dev.InstanceId)")) { return $false }
+        $inf = "$($dev.InfName)".Trim()
+        if ([string]::IsNullOrWhiteSpace($inf)) { return $false }
+        if (-not [string]::IsNullOrWhiteSpace($PublishedInf) -and
+            $inf -ine $PublishedInf.Trim()) { return $false }
+    }
+    return $true
 }
 
-# The only path from install_driver.ps1 to the registry: writes the UMD contract to the class
-# key of every nvdriver adapter, or to none when Test-NvUmdWiringAllowed refuses. Returns one
-# row (Key, Names) per key written.
+# The only path from install_driver.ps1 to the registry. Each matched device instance is
+# resolved to its exact display-adapter class key through its Enum\<InstanceId>\Driver value
+# ("{display-class-guid}\NNNN"), and every intended destination is verified to name the
+# installed package INF and nvdriver identity before any key is modified. Unrelated,
+# mismatched, unidentified or stale adapter keys are never touched. Returns one row
+# (Key, Path, Names) per key written.
 function Set-NvAdapterUmdPaths {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $true)]$InstallState,
         [Parameter(Mandatory = $true)]$Binding,
-        [Parameter(Mandatory = $true)][string]$UmdDir
+        [Parameter(Mandatory = $true)][string]$UmdDir,
+        [AllowNull()][AllowEmptyString()][string]$PublishedInf = ''
     )
 
-    if (-not (Test-NvUmdWiringAllowed -InstallState $InstallState -Binding $Binding)) { return }
-    $classRoot = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}'
-    $subkeys = Get-ChildItem $classRoot -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -match '^\d{4}$' }
-    foreach ($sk in $subkeys) {
-        $props = Get-ItemProperty $sk.PSPath -ErrorAction SilentlyContinue
-        if ($props.InfPath -and ($props.DriverDesc -match 'nvdriver' -or $props.ProviderName -match 'nvdriver')) {
-            # Direct3D, Vulkan, OpenGL and OpenCL for 64- and 32-bit clients, all from the
-            # same package; stale paths left on the key by an earlier package are removed.
-            $wired = Set-NvUmdRegistryValues -KeyPath $sk.PSPath -UmdDir $UmdDir
-            [pscustomobject]@{ Key = $sk.PSChildName; Names = @($wired | ForEach-Object Name) }
+    if (-not (Test-NvUmdWiringAllowed -InstallState $InstallState -Binding $Binding -PublishedInf $PublishedInf)) { return }
+    $expectedInfs = @()
+    if (-not [string]::IsNullOrWhiteSpace($PublishedInf)) { $expectedInfs += $PublishedInf.Trim() }
+    foreach ($dev in @($Binding.MatchedDevices | Where-Object { $null -ne $_ })) {
+        $inf = "$($dev.InfName)".Trim()
+        if ($inf -and ($expectedInfs -notcontains $inf)) { $expectedInfs += $inf }
+    }
+    if ($expectedInfs.Count -eq 0) {
+        Write-Warning 'UMD registry paths were left unchanged: the installed package INF is unknown.'
+        return
+    }
+    $displayClassGuid = '{4d36e968-e325-11ce-bfc1-08002be10318}'
+    $enumRoot = 'HKLM:\SYSTEM\CurrentControlSet\Enum'
+    $classRoot = "HKLM:\SYSTEM\CurrentControlSet\Control\Class\$displayClassGuid"
+    $targets = @()
+    foreach ($dev in @($Binding.MatchedDevices | Where-Object { $null -ne $_ })) {
+        $instance = "$($dev.InstanceId)".Trim()
+        if ([string]::IsNullOrWhiteSpace($instance)) {
+            Write-Warning 'UMD registry paths were left unchanged: a matched device has no instance id.'
+            return
         }
+        $enumPath = "$enumRoot\$instance"
+        $driver = $null
+        try { $driver = (Get-ItemProperty -LiteralPath $enumPath -Name Driver -ErrorAction Stop).Driver } catch { $driver = $null }
+        if ([string]::IsNullOrWhiteSpace("$driver") -or
+            "$driver" -notmatch '^\{4d36e968-e325-11ce-bfc1-08002be10318\}\\(\d{4})$') {
+            Write-Warning "UMD registry paths were left unchanged: no display-adapter class key mapping for $instance."
+            return
+        }
+        $subkey = $Matches[1]
+        $classPath = "$classRoot\$subkey"
+        $props = $null
+        try { $props = Get-ItemProperty -LiteralPath $classPath -ErrorAction Stop } catch { $props = $null }
+        if ($null -eq $props) {
+            Write-Warning "UMD registry paths were left unchanged: display-adapter class key $subkey is missing."
+            return
+        }
+        $infPath = "$($props.InfPath)".Trim()
+        if ([string]::IsNullOrWhiteSpace($infPath) -or ($expectedInfs -notcontains $infPath)) {
+            Write-Warning "UMD registry paths were left unchanged: display-adapter class key $subkey is not on the installed package."
+            return
+        }
+        if ("$($props.ProviderName) $($props.DriverDesc)" -notmatch '(?i)nvdriver') {
+            Write-Warning "UMD registry paths were left unchanged: display-adapter class key $subkey is not an nvdriver adapter."
+            return
+        }
+        if ($targets -notcontains $classPath) { $targets += $classPath }
+    }
+    foreach ($classPath in $targets) {
+        # Direct3D, Vulkan, OpenGL and OpenCL for 64- and 32-bit clients, all from the
+        # same package; stale paths left on the key by an earlier package are removed.
+        $wired = Set-NvUmdRegistryValues -KeyPath $classPath -UmdDir $UmdDir
+        $subkey = ($classPath -split '\\')[-1]
+        [pscustomobject]@{ Key = $subkey; Path = $classPath; Names = @($wired | ForEach-Object Name) }
     }
 }

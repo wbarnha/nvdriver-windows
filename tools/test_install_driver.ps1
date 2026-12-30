@@ -280,20 +280,36 @@ Assert-Eq $r.Outcome 'ExpectedCode43' 'wait-expected-code43'
 Assert-Eq $script:calls 1 'wait-expected-code43-calls'
 Assert-Eq $script:sleeps 0 'wait-expected-code43-sleeps'
 
-# 26. UMD paths are written only for GPUs that started or wait for a restart, on the package
-# just installed. The registry is mocked: what would be written is recorded, nothing is.
+# 26. UMD paths are written only for positively identified GPUs on the package just installed,
+# each matched device instance resolves through Enum\<InstanceId>\Driver to its exact display
+# class key, and every intended destination is validated before any write. The registry is
+# mocked: what would be written is recorded, nothing is.
 & {
-    function Get-ChildItem {
-        [CmdletBinding()] param([Parameter(Position = 0)]$Path)
-        [pscustomobject]@{ PSChildName = '0000'; PSPath = 'mock:\0000' }
-        [pscustomobject]@{ PSChildName = '0001'; PSPath = 'mock:\0001' }
-        [pscustomobject]@{ PSChildName = 'Properties'; PSPath = 'mock:\Properties' }
-    }
+    $displayGuid = '{4d36e968-e325-11ce-bfc1-08002be10318}'
+    $script:testEnumRoot = 'HKLM:\SYSTEM\CurrentControlSet\Enum\'
+    $script:testClassRoot = "HKLM:\SYSTEM\CurrentControlSet\Control\Class\$displayGuid\"
+    $script:enumMap = @{}
+    $script:classMap = @{}
     function Get-ItemProperty {
-        [CmdletBinding()] param([Parameter(Position = 0)]$Path)
-        # Key 0001 belongs to another vendor's adapter.
-        $provider = if ($Path -eq 'mock:\0001') { 'Other vendor' } else { 'nvdriver' }
-        [pscustomobject]@{ InfPath = 'oem12.inf'; DriverDesc = 'GPU'; ProviderName = $provider }
+        [CmdletBinding()] param(
+            [Parameter(Mandatory = $true)][string]$LiteralPath,
+            [string]$Name
+        )
+        if ($LiteralPath.StartsWith($script:testEnumRoot)) {
+            $id = $LiteralPath.Substring($script:testEnumRoot.Length)
+            if ($script:enumMap.ContainsKey($id)) {
+                return [pscustomobject]@{ Driver = $script:enumMap[$id] }
+            }
+            return $null
+        }
+        if ($LiteralPath.StartsWith($script:testClassRoot)) {
+            $sub = $LiteralPath.Substring($script:testClassRoot.Length)
+            if ($script:classMap.ContainsKey($sub)) {
+                return [pscustomobject]$script:classMap[$sub]
+            }
+            return $null
+        }
+        return $null
     }
     $writes = [System.Collections.ArrayList]::new()
     function Set-NvUmdRegistryValues {
@@ -305,42 +321,104 @@ Assert-Eq $script:sleeps 0 'wait-expected-code43-sleeps'
     function Remove-ItemProperty { [void]$writes.Add('Remove-ItemProperty') }
 
     function New-WiringGpu {
-        param([int]$Code = 0, [string]$Inf = 'oem12.inf', [string]$Status = '')
+        param([int]$Code = 0, [string]$Inf = 'oem12.inf', [string]$Status = '', [string]$Instance = 'A')
         if (-not $Status) { $Status = if ($Code) { 'Error' } else { 'OK' } }
-        [pscustomobject]@{ Name = 'NVIDIA GPU'; InstanceId = "PCI\VEN_10DE&DEV_1C8D\$Code$Inf"; Status = $Status
+        [pscustomobject]@{ Name = 'NVIDIA GPU'; InstanceId = "PCI\VEN_10DE&DEV_1C8D\$Instance"; Status = $Status
                            ProblemCode = $Code; InfName = $Inf; DriverVersion = '' }
+    }
+    function New-NvClass {
+        param([string]$Inf = 'oem12.inf', [string]$Provider = 'nvdriver-windows (Open Source)', [string]$Desc = 'NVIDIA GPU (nvdriver-windows)')
+        @{ InfPath = $Inf; ProviderName = $Provider; DriverDesc = $Desc }
     }
     $ok = New-WiringGpu
     $c43 = New-WiringGpu -Code 43
     $c14 = New-WiringGpu -Code 14
+    $class0000 = "$($script:testClassRoot)0000"
+    $class0001 = "$($script:testClassRoot)0001"
+    $class0003 = "$($script:testClassRoot)0003"
     foreach ($case in @(
-        @{ Label = 'healthy'; Gpus = @($ok); Exit = 0; Outcome = 'Started'; Restart = $false; Wired = $true }
-        @{ Label = 'healthy-3010'; Gpus = @($ok); Exit = 3010; Outcome = 'RebootRequired'; Restart = $true; Wired = $true }
-        @{ Label = 'code14'; Gpus = @($c14); Exit = 0; Outcome = 'RebootRequired'; Restart = $true; Wired = $true }
-        @{ Label = 'code43'; Gpus = @($c43); Exit = 0; Outcome = 'ExpectedCode43'; Restart = $false; Wired = $false }
-        @{ Label = 'code43-3010'; Gpus = @($c43); Exit = 3010; Outcome = 'ExpectedCode43'; Restart = $true; Wired = $false }
-        @{ Label = 'code43-code14'; Gpus = @($c43, $c14); Exit = 0; Outcome = 'ExpectedCode43'; Restart = $true; Wired = $false }
-        @{ Label = 'mixed'; Gpus = @($ok, $c43); Exit = 0; Outcome = 'ExpectedCode43'; Restart = $false; Wired = $false }
-        @{ Label = 'mixed-3010'; Gpus = @($ok, $c43); Exit = 3010; Outcome = 'ExpectedCode43'; Restart = $true; Wired = $false }
-        @{ Label = 'code52'; Gpus = @(New-WiringGpu -Code 52); Exit = 0; Outcome = 'Failed'; Restart = $false; Wired = $false }
-        @{ Label = 'code43-code52-3010'; Gpus = @($c43, (New-WiringGpu -Code 52)); Exit = 3010; Outcome = 'Failed'; Restart = $true; Wired = $false }
-        @{ Label = 'code10'; Gpus = @(New-WiringGpu -Code 10); Exit = 3010; Outcome = 'Failed'; Restart = $true; Wired = $false }
-        @{ Label = 'degraded'; Gpus = @(New-WiringGpu -Status 'Degraded'); Exit = 3010; Outcome = 'Failed'; Restart = $true; Wired = $false }
-        @{ Label = 'none'; Gpus = @(); Exit = 3010; Outcome = 'NoBoundDevice'; Restart = $true; Wired = $false }
-        @{ Label = 'other-package-3010'; Gpus = @(New-WiringGpu -Inf 'oem11.inf'); Exit = 3010; Outcome = 'RebootRequired'; Restart = $true; Wired = $false }
-        @{ Label = 'unknown-package'; Gpus = @(New-WiringGpu -Inf ' '); Exit = 0; Outcome = 'Started'; Restart = $false; Wired = $false }
-        @{ Label = 'code43-other-package-3010'; Gpus = @(New-WiringGpu -Code 43 -Inf 'oem11.inf'); Exit = 3010; Outcome = 'ExpectedCode43'; Restart = $true; Wired = $false }
-        @{ Label = 'code43-unknown-package'; Gpus = @(New-WiringGpu -Code 43 -Inf ' '); Exit = 0; Outcome = 'ExpectedCode43'; Restart = $false; Wired = $false }
+        @{ Label = 'healthy'; Gpus = @($ok); Exit = 0; Outcome = 'Started'; Restart = $false
+           Enum = @{ 'PCI\VEN_10DE&DEV_1C8D\A' = "$displayGuid\0000" }; Class = @{ '0000' = (New-NvClass) }; Wired = @($class0000) }
+        @{ Label = 'healthy-3010'; Gpus = @($ok); Exit = 3010; Outcome = 'RebootRequired'; Restart = $true
+           Enum = @{ 'PCI\VEN_10DE&DEV_1C8D\A' = "$displayGuid\0000" }; Class = @{ '0000' = (New-NvClass) }; Wired = @($class0000) }
+        @{ Label = 'code14'; Gpus = @($c14); Exit = 0; Outcome = 'RebootRequired'; Restart = $true
+           Enum = @{ 'PCI\VEN_10DE&DEV_1C8D\A' = "$displayGuid\0000" }; Class = @{ '0000' = (New-NvClass) }; Wired = @($class0000) }
+        @{ Label = 'code43'; Gpus = @($c43); Exit = 0; Outcome = 'ExpectedCode43'; Restart = $false
+           Enum = @{ 'PCI\VEN_10DE&DEV_1C8D\A' = "$displayGuid\0000" }; Class = @{ '0000' = (New-NvClass) }; Wired = @() }
+        @{ Label = 'code43-3010'; Gpus = @($c43); Exit = 3010; Outcome = 'ExpectedCode43'; Restart = $true
+           Enum = @{ 'PCI\VEN_10DE&DEV_1C8D\A' = "$displayGuid\0000" }; Class = @{ '0000' = (New-NvClass) }; Wired = @() }
+        @{ Label = 'code43-code14'; Gpus = @($c43, $c14); Exit = 0; Outcome = 'ExpectedCode43'; Restart = $true
+           Enum = @{}; Class = @{}; Wired = @() }
+        @{ Label = 'mixed'; Gpus = @($ok, $c43); Exit = 0; Outcome = 'ExpectedCode43'; Restart = $false
+           Enum = @{}; Class = @{}; Wired = @() }
+        @{ Label = 'mixed-3010'; Gpus = @($ok, $c43); Exit = 3010; Outcome = 'ExpectedCode43'; Restart = $true
+           Enum = @{}; Class = @{}; Wired = @() }
+        @{ Label = 'code52'; Gpus = @(New-WiringGpu -Code 52); Exit = 0; Outcome = 'Failed'; Restart = $false
+           Enum = @{}; Class = @{}; Wired = @() }
+        @{ Label = 'code43-code52-3010'; Gpus = @($c43, (New-WiringGpu -Code 52)); Exit = 3010; Outcome = 'Failed'; Restart = $true
+           Enum = @{}; Class = @{}; Wired = @() }
+        @{ Label = 'code10'; Gpus = @(New-WiringGpu -Code 10); Exit = 3010; Outcome = 'Failed'; Restart = $true
+           Enum = @{}; Class = @{}; Wired = @() }
+        @{ Label = 'degraded'; Gpus = @(New-WiringGpu -Status 'Degraded'); Exit = 3010; Outcome = 'Failed'; Restart = $true
+           Enum = @{}; Class = @{}; Wired = @() }
+        @{ Label = 'none'; Gpus = @(); Exit = 3010; Outcome = 'NoBoundDevice'; Restart = $true
+           Enum = @{}; Class = @{}; Wired = @() }
+        @{ Label = 'other-package-3010'; Gpus = @(New-WiringGpu -Inf 'oem11.inf'); Exit = 3010; Outcome = 'RebootRequired'; Restart = $true
+           Enum = @{ 'PCI\VEN_10DE&DEV_1C8D\A' = "$displayGuid\0001" }; Class = @{ '0001' = (New-NvClass -Inf 'oem11.inf') }; Wired = @() }
+        @{ Label = 'unknown-package'; Gpus = @(New-WiringGpu -Inf ' '); Exit = 0; Outcome = 'Started'; Restart = $false
+           Enum = @{}; Class = @{}; Wired = @() }
+        @{ Label = 'code43-other-package-3010'; Gpus = @(New-WiringGpu -Code 43 -Inf 'oem11.inf'); Exit = 3010; Outcome = 'ExpectedCode43'; Restart = $true
+           Enum = @{}; Class = @{}; Wired = @() }
+        @{ Label = 'code43-unknown-package'; Gpus = @(New-WiringGpu -Code 43 -Inf ' '); Exit = 0; Outcome = 'ExpectedCode43'; Restart = $false
+           Enum = @{}; Class = @{}; Wired = @() }
+        # Multiple valid matching GPUs: each instance maps to its own exact class key.
+        @{ Label = 'two-matching-gpus'; Gpus = @((New-WiringGpu -Instance 'A'), (New-WiringGpu -Instance 'B')); Exit = 0; Outcome = 'Started'; Restart = $false
+           Enum = @{ 'PCI\VEN_10DE&DEV_1C8D\A' = "$displayGuid\0000"; 'PCI\VEN_10DE&DEV_1C8D\B' = "$displayGuid\0001" }
+           Class = @{ '0000' = (New-NvClass); '0001' = (New-NvClass) }; Wired = @($class0000, $class0001) }
+        # Two GPUs on different nvdriver versions: only the matched package's adapter is wired.
+        @{ Label = 'two-versions'; Gpus = @((New-WiringGpu -Instance 'A'), (New-WiringGpu -Instance 'B' -Inf 'oem11.inf')); Exit = 0; Outcome = 'Started'; Restart = $false
+           Enum = @{ 'PCI\VEN_10DE&DEV_1C8D\A' = "$displayGuid\0000"; 'PCI\VEN_10DE&DEV_1C8D\B' = "$displayGuid\0001" }
+           Class = @{ '0000' = (New-NvClass); '0001' = (New-NvClass -Inf 'oem11.inf') }; Wired = @($class0000) }
+        # One matching GPU and one mismatched GPU: the unrelated nvdriver class key stays untouched.
+        @{ Label = 'one-matching-one-mismatched'; Gpus = @((New-WiringGpu -Instance 'A'), (New-WiringGpu -Instance 'B' -Inf 'oem11.inf')); Exit = 0; Outcome = 'Started'; Restart = $false
+           Enum = @{ 'PCI\VEN_10DE&DEV_1C8D\A' = "$displayGuid\0000"; 'PCI\VEN_10DE&DEV_1C8D\B' = "$displayGuid\0001" }
+           Class = @{ '0000' = (New-NvClass); '0001' = (New-NvClass -Inf 'oem11.inf') }; Wired = @($class0000) }
+        # Stale class key plus a valid one: validation of all intended destinations fails, so
+        # neither key is modified.
+        @{ Label = 'stale-class-key'; Gpus = @((New-WiringGpu -Instance 'A'), (New-WiringGpu -Instance 'B')); Exit = 0; Outcome = 'Started'; Restart = $false; Allowed = $true
+           Enum = @{ 'PCI\VEN_10DE&DEV_1C8D\A' = "$displayGuid\0000"; 'PCI\VEN_10DE&DEV_1C8D\B' = "$displayGuid\0003" }
+           Class = @{ '0000' = (New-NvClass); '0003' = (New-NvClass -Inf 'oem10.inf') }; Wired = @() }
+        # Missing device registry mapping for one matched GPU blocks all writes.
+        @{ Label = 'missing-device-mapping'; Gpus = @((New-WiringGpu -Instance 'A'), (New-WiringGpu -Instance 'B')); Exit = 0; Outcome = 'Started'; Restart = $false; Allowed = $true
+           Enum = @{ 'PCI\VEN_10DE&DEV_1C8D\A' = "$displayGuid\0000" }
+           Class = @{ '0000' = (New-NvClass) }; Wired = @() }
+        # Missing class key behind the mapping blocks all writes.
+        @{ Label = 'missing-class-key'; Gpus = @((New-WiringGpu -Instance 'A'), (New-WiringGpu -Instance 'B')); Exit = 0; Outcome = 'Started'; Restart = $false; Allowed = $true
+           Enum = @{ 'PCI\VEN_10DE&DEV_1C8D\A' = "$displayGuid\0000"; 'PCI\VEN_10DE&DEV_1C8D\B' = "$displayGuid\0003" }
+           Class = @{ '0000' = (New-NvClass) }; Wired = @() }
+        # A class key naming the installed INF but another vendor is not an nvdriver adapter.
+        @{ Label = 'foreign-provider'; Gpus = @((New-WiringGpu -Instance 'A')); Exit = 0; Outcome = 'Started'; Restart = $false; Allowed = $true
+           Enum = @{ 'PCI\VEN_10DE&DEV_1C8D\A' = "$displayGuid\0000" }
+           Class = @{ '0000' = (New-NvClass -Provider 'Other vendor' -Desc 'Other GPU') }; Wired = @() }
+        # Unknown package identity: matched by version only, with no INF name to resolve.
+        @{ Label = 'version-only-unknown-inf'; Gpus = @((New-WiringGpu -Instance 'A' -Inf ' ')); Exit = 0; Outcome = 'Started'; Restart = $false
+           PublishedInf = ''; Class = @{ '0000' = (New-NvClass) }; Enum = @{ 'PCI\VEN_10DE&DEV_1C8D\A' = "$displayGuid\0000" }; Wired = @() }
     )) {
         $writes.Clear()
+        $published = if ($case.ContainsKey('PublishedInf')) { $case.PublishedInf } else { 'oem12.inf' }
+        $script:enumMap = $case.Enum
+        $script:classMap = $case.Class
         $state = Test-NvDriverInstallState -BoundDevices $case.Gpus -PnpExit $case.Exit -AllowExpectedCode43
-        $binding = Test-NvDriverPackageBinding -BoundDevices $case.Gpus -PublishedInf 'oem12.inf' -PackageVersion ''
+        $binding = Test-NvDriverPackageBinding -BoundDevices $case.Gpus -PublishedInf $published -PackageVersion ''
         Assert-Eq $state.Outcome $case.Outcome "wiring-$($case.Label)-outcome"
         Assert-Eq $state.RestartPending $case.Restart "wiring-$($case.Label)-restart"
-        $rows = @(Set-NvAdapterUmdPaths -InstallState $state -Binding $binding -UmdDir 'mock:\umd')
-        $want = if ($case.Wired) { 'mock:\0000' } else { '' }
+        $allowed = Test-NvUmdWiringAllowed -InstallState $state -Binding $binding -PublishedInf $published
+        $expectAllowed = if ($case.ContainsKey('Allowed')) { $case.Allowed } else { $case.Wired.Count -gt 0 }
+        Assert-Eq $allowed $expectAllowed "wiring-$($case.Label)-allowed"
+        $rows = @(Set-NvAdapterUmdPaths -InstallState $state -Binding $binding -UmdDir 'mock:\umd' -PublishedInf $published)
+        $want = $case.Wired -join ','
         Assert-Eq ($writes -join ',') $want "wiring-$($case.Label)-writes"
-        Assert-Eq $rows.Count ([int]$case.Wired) "wiring-$($case.Label)-rows"
+        Assert-Eq $rows.Count $case.Wired.Count "wiring-$($case.Label)-rows"
     }
 }
 
