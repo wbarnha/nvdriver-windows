@@ -550,6 +550,16 @@ fn reserved_region_matches_stock_chain_for_display_and_vga_extra() {
     assert_eq!(display.pre_init.size, 0x27000);
     assert_eq!((display.base, display.size), (0x17ffd0000, 0x30000));
 
+    // Pascal EVO display prefix 0x8000 (_nv037476rm): BAR blocks shift down;
+    // hidden window 0x20000 -> pre-init 0x1f000 -> 0x20000 aligned.
+    let evo = reserved_region(six_gib, 0x1000, 0x8000, 0).unwrap();
+    assert_eq!(evo.pre_init.bar1_instance, 0x8000);
+    assert_eq!(evo.pre_init.bar2_instance, 0x9000);
+    assert_eq!(evo.pre_init.page_directory, 0xa000);
+    assert_eq!(evo.pre_init.page_tables, 0xe000);
+    assert_eq!(evo.pre_init.size, 0x1f000);
+    assert_eq!((evo.base, evo.size), (0x17ffe0000, 0x20000));
+
     // VGA-workspace extra 0x40000 is added after 64 KiB alignment and the
     // result is aligned again: 0x30000 + 0x40000 = 0x70000.
     let vga = reserved_region(six_gib, 0x1000, 0x10000, 0x4_0000).unwrap();
