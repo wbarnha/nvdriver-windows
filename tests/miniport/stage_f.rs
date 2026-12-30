@@ -503,39 +503,34 @@ fn channel_root_tables_share_per_root_and_bar1_userd_drives_submission() {
         Err(StageFError::Submit(3))
     );
 
-    // Fence tracking: consume the two raw entries (GP_GET = 2), then a tracked
-    // submission at slot 2 stays pending until GP_GET advances past it.
+    // Hardware execution completion is unavailable pre-GSP: a non-zero-length
+    // WDDM submission faults without touching the ring or doorbell.
     nv_win_core::gpu::MmioAccess::write32(&mut mapped, pr(system.userd_fb + 0x88), 2);
-    let SubmissionOutcome::Submitted(tracked) = runtime
-        .submit_command_atomic(&mut mapped, 0, 0x4000, 16, 21, 1, 0)
-        .unwrap()
-    else {
-        panic!("not issued");
-    };
-    assert_eq!(tracked.gpfifo_offset, 16);
-    assert_eq!(tracked.put, 3);
-    assert_eq!(tracked.entry, [0x4000, 0x1100]);
+    let doorbell_before = runtime.bar1_window_word(pascal_channel::userd_put_offset(0).unwrap());
+    let put_before = runtime.root_for_handle(0).unwrap().put;
+    assert!(matches!(
+        runtime
+            .submit_command_atomic(&mut mapped, 0, 0x4000, 16, 21, 1, 0)
+            .unwrap(),
+        SubmissionOutcome::Faulted(StageFError::Submit(7))
+    ));
+    assert_eq!(runtime.root_for_handle(0).unwrap().put, put_before);
+    assert_eq!(
+        runtime.bar1_window_word(pascal_channel::userd_put_offset(0).unwrap()),
+        doorbell_before
+    );
     assert_eq!(runtime.pending_count(), 1);
     let mut batch = [CompletedFence::EMPTY; 4];
-    assert_eq!(
-        runtime.poll_completions(&mut mapped, &mut batch).unwrap(),
-        0
-    );
-    nv_win_core::gpu::MmioAccess::write32(&mut mapped, pr(system.userd_fb + 0x88), 3);
     assert_eq!(
         runtime.poll_completions(&mut mapped, &mut batch).unwrap(),
         1
     );
     assert_eq!(batch[0].fence, 21);
     assert_eq!((batch[0].node, batch[0].engine), (1, 0));
-    assert!(!batch[0].faulted && batch[0].channel == 0);
+    assert!(batch[0].faulted && batch[0].channel == FAULT_CHANNEL);
     let seq = [batch[0].seq];
     runtime.ack_completions(&seq);
     assert_eq!(runtime.pending_count(), 0);
-    assert_eq!(
-        runtime.poll_completions(&mut mapped, &mut batch).unwrap(),
-        0
-    );
 
     // Zero-length submission completes immediately without a GPFIFO entry.
     assert!(matches!(
@@ -566,7 +561,7 @@ fn channel_root_tables_share_per_root_and_bar1_userd_drives_submission() {
     runtime.ack_completions(&seq);
     assert!(matches!(
         runtime.submit_command_atomic(&mut mapped, 0x99, 0x5000, 16, 24, 0, 0),
-        Ok(SubmissionOutcome::Faulted(StageFError::Submit(1)))
+        Ok(SubmissionOutcome::Faulted(StageFError::Submit(7)))
     ));
     assert_eq!(
         runtime.poll_completions(&mut mapped, &mut batch).unwrap(),
@@ -862,7 +857,7 @@ fn bar1_host_aperture_owner_maps_unmaps_and_invalidates_big_pages() {
 }
 
 #[test]
-fn pre_gsp_interrupt_wake_completes_tracked_fence_after_gp_get_advances() {
+fn pre_gsp_interrupt_wake_does_not_retire_hardware_fence_on_gp_get() {
     use nv_win_abi::wddm::PciResourceBar;
     use nv_win_core::gpu::gp102_nonstall::{IrqResult, Routing, MAX_LCE};
     use nv_win_core::gpu::pre_gsp::intr_plan::Rearm;
@@ -903,14 +898,9 @@ fn pre_gsp_interrupt_wake_completes_tracked_fence_after_gp_get_advances() {
         .bind_bar1(&mut mapped, 0x5000_0000, 256 << 20)
         .unwrap();
 
-    // Submit one tracked fence; GP_GET still equals its slot, so it is pending.
-    let SubmissionOutcome::Submitted(tracked) = runtime
-        .submit_command_atomic(&mut mapped, 0, 0x4000, 16, 21, 1, 0)
-        .unwrap()
-    else {
-        panic!("not issued");
-    };
-    assert_eq!((tracked.gpfifo_offset, tracked.put), (0, 1));
+    // Queue one hardware-backed record on channel 0/slot 0. GP_GET still
+    // equals its slot, so it is pending.
+    assert!(runtime.inject_hardware_record(21, 1, 0, 0, 0));
     assert_eq!(runtime.pending_count(), 1);
     let mut batch = [CompletedFence::EMPTY; 4];
     assert_eq!(
@@ -950,20 +940,31 @@ fn pre_gsp_interrupt_wake_completes_tracked_fence_after_gp_get_advances() {
         "DPC wake event must be signaled"
     );
 
-    // Woken worker reads GP_GET through PRAMIN; hardware advanced past slot 0.
+    // Woken worker sees GP_GET advanced past slot 0. GP_GET proves command
+    // consumption, not execution completion, so the hardware fence must not
+    // be retired; software-only work on another node still completes.
     let pr = |address: u64| 0x0070_0000u32 + (address & 0xffff) as u32;
     nv_win_core::gpu::MmioAccess::write32(&mut mapped, pr(system.userd_fb + 0x88), 1);
     assert_eq!(
         runtime.poll_completions(&mut mapped, &mut batch).unwrap(),
-        1,
-        "fence completes after the interrupt wake and GP_GET advance"
+        0,
+        "GP_GET advancement must not retire a hardware-backed fence"
     );
-    assert_eq!(batch[0].fence, 21);
-    assert_eq!((batch[0].node, batch[0].engine), (1, 0));
-    assert!(!batch[0].faulted && batch[0].channel == 0);
+    assert_eq!(runtime.pending_count(), 1);
+    assert!(matches!(
+        runtime.submit_command_atomic(&mut mapped, 0, 0, 0, 22, 2, 0),
+        Ok(SubmissionOutcome::CompleteImmediately)
+    ));
+    assert_eq!(
+        runtime.poll_completions(&mut mapped, &mut batch).unwrap(),
+        1
+    );
+    assert_eq!(batch[0].fence, 22);
+    assert_eq!((batch[0].node, batch[0].engine), (2, 0));
+    assert!(!batch[0].faulted);
     let seq = [batch[0].seq];
     runtime.ack_completions(&seq);
-    assert_eq!(runtime.pending_count(), 0);
+    assert_eq!(runtime.pending_count(), 1);
     assert_eq!(
         runtime.poll_completions(&mut mapped, &mut batch).unwrap(),
         0
@@ -1563,6 +1564,28 @@ fn unpublish_refuses_a_busy_ccsr_channel_and_surprise_removal_abandons() {
 }
 
 #[test]
+fn unpublish_retains_outstanding_hardware_fence_until_channel_stops() {
+    use nv_win_core::gpu::MmioAccess;
+    let (mut runtime, mut mapped) = runtime_with_bound_system_channel(0x1234_5000);
+    assert!(runtime.inject_hardware_record(11, 1, 0, 0, 0));
+    let free = runtime.owner_free_ranges().to_vec();
+    // The channel is busy, so teardown cannot prove hardware references are
+    // gone: memory, binding and the pending hardware fence are retained.
+    MmioAccess::write32(&mut mapped, 0x0080_0004, 0x1100_0001);
+    assert_eq!(runtime.unpublish(&mut mapped), Err(StageFError::Root(6)));
+    assert!(runtime.published);
+    assert_eq!(runtime.pending_count(), 1);
+    assert_eq!(runtime.owner_free_ranges(), &free[..]);
+    assert!(runtime.root_for_handle(0).unwrap().bound);
+    // Once the channel stops, teardown completes and drops the record.
+    MmioAccess::write32(&mut mapped, 0x0080_0004, 0);
+    runtime.unpublish(&mut mapped).unwrap();
+    assert!(runtime.is_empty());
+    assert_eq!(runtime.pending_count(), 0);
+    unsafe { mapped.unmap() };
+}
+
+#[test]
 fn root_moves_never_touch_old_wddm_roots_and_reuse_fresh_tables() {
     crate::host::keep_io_pages();
     let (mut runtime, mut mapped) = published_runtime(0x0100_0000);
@@ -1793,6 +1816,127 @@ fn completion_records_are_ordered_unique_and_never_overwritten() {
         (0..PRE_GSP_RECORDS as u32).collect::<std::vec::Vec<_>>()
     );
     assert_eq!(runtime.pending_count(), 0);
+    runtime.unpublish(&mut mapped).unwrap();
+    unsafe { mapped.unmap() };
+}
+
+#[test]
+fn hardware_fences_never_retire_on_gp_get_and_block_only_their_node() {
+    use nv_win_core::gpu::MmioAccess;
+    let (mut runtime, mut mapped) = runtime_with_bound_system_channel(0x1234_5000);
+    runtime.open_submissions(0).unwrap();
+    let pr = |address: u64| 0x0070_0000u32 + (address & 0xffff) as u32;
+    let system = runtime.root_for_handle(0).unwrap();
+    // One GPFIFO entry was consumed in the ring so GP_GET can advance to 1.
+    runtime
+        .submit_gpfifo(&mut mapped, 0, 0x1000, 16, false)
+        .unwrap();
+    assert!(runtime.inject_hardware_record(10, 1, 0, 0, 0));
+    assert!(runtime.inject_hardware_record(30, 3, 0, 0, 0));
+    assert!(matches!(
+        runtime
+            .submit_command_atomic(&mut mapped, 0, 0, 0, 11, 1, 0)
+            .unwrap(),
+        SubmissionOutcome::CompleteImmediately
+    ));
+    assert!(matches!(
+        runtime
+            .submit_command_atomic(&mut mapped, 0, 0, 0, 20, 2, 0)
+            .unwrap(),
+        SubmissionOutcome::CompleteImmediately
+    ));
+    assert!(matches!(
+        runtime
+            .submit_command_atomic(&mut mapped, 0, 0, 0, 31, 3, 0)
+            .unwrap(),
+        SubmissionOutcome::CompleteImmediately
+    ));
+
+    let mut batch = [CompletedFence::EMPTY; 8];
+    // GP_GET advanced past slot 0: nodes 1 and 3 stay blocked by their
+    // hardware records (and hold back their later software records), while
+    // node 2's software-only fence completes in order.
+    MmioAccess::write32(&mut mapped, pr(system.userd_fb + 0x88), 1);
+    assert_eq!(
+        runtime.poll_completions(&mut mapped, &mut batch).unwrap(),
+        1
+    );
+    assert_eq!(batch[0].fence, 20);
+    assert_eq!((batch[0].node, batch[0].engine), (2, 0));
+    assert!(!batch[0].faulted);
+    // Polling again before ack reports the same single record, not duplicates.
+    let mut again = [CompletedFence::EMPTY; 8];
+    assert_eq!(
+        runtime.poll_completions(&mut mapped, &mut again).unwrap(),
+        1
+    );
+    assert_eq!(again[0], batch[0]);
+    runtime.ack_completions(&[batch[0].seq]);
+    assert_eq!(
+        runtime.poll_completions(&mut mapped, &mut batch).unwrap(),
+        0
+    );
+
+    // Unreadable GP_GET state also completes nothing.
+    MmioAccess::write32(&mut mapped, pr(system.userd_fb + 0x88), u32::MAX);
+    assert_eq!(
+        runtime.poll_completions(&mut mapped, &mut batch).unwrap(),
+        0
+    );
+    assert_eq!(runtime.pending_count(), 4);
+
+    // Multiple pending hardware submissions and reset with outstanding
+    // execution: GP_GET advanced and GR busy is not quiescent; nothing is
+    // dropped. Once GR is quiescent the reset settles and drops the records.
+    assert!(runtime.inject_hardware_record(12, 1, 0, 0, 0));
+    MmioAccess::write32(&mut mapped, pr(system.userd_fb + 0x88), 1);
+    MmioAccess::write32(&mut mapped, 0x0000_0200, 1 << 12);
+    MmioAccess::write32(&mut mapped, 0x0040_0700, 0);
+    MmioAccess::write32(&mut mapped, 0x0040_9b00, 0x8000_0000);
+    MmioAccess::write32(&mut mapped, 0x0040_060c, 1);
+    assert!(!runtime.quiesce_for_reset(&mut mapped, |_| true));
+    assert_eq!(runtime.pending_count(), 5);
+    assert_eq!(
+        runtime.poll_completions(&mut mapped, &mut batch).unwrap(),
+        0
+    );
+    MmioAccess::write32(&mut mapped, 0x0040_060c, 0);
+    assert!(runtime.quiesce_for_reset(&mut mapped, |_| true));
+    assert_eq!(runtime.pending_count(), 0);
+    runtime.unpublish(&mut mapped).unwrap();
+    unsafe { mapped.unmap() };
+}
+
+#[test]
+fn gpfifo_ring_wraparound_preserves_entries_and_rejects_full_ring() {
+    use nv_win_core::gpu::MmioAccess;
+    let (mut runtime, mut mapped) = runtime_with_bound_system_channel(0x1234_5000);
+    runtime.open_submissions(0).unwrap();
+    let pr = |address: u64| 0x0070_0000u32 + (address & 0xffff) as u32;
+    let system = runtime.root_for_handle(0).unwrap();
+    runtime.roots[0].put = runtime.roots[0].gpfifo_entries - 1;
+    // GP_GET is 1, so the last ring slot 511 is available.
+    MmioAccess::write32(&mut mapped, pr(system.userd_fb + 0x88), 1);
+    let last = runtime
+        .submit_gpfifo(&mut mapped, 0, 0x1000, 16, false)
+        .unwrap();
+    assert_eq!(last.gpfifo_offset, 511 * pascal_channel::GPFIFO_ENTRY_BYTES);
+    assert_eq!(last.put, 0);
+    // With GP_GET still at 1 the next wrapped slot would equal GP_GET: full.
+    assert_eq!(
+        runtime.submit_gpfifo(&mut mapped, 0, 0x2000, 16, false),
+        Err(StageFError::Submit(2))
+    );
+    // After GP_GET wraps to 0, slot 0 is usable again.
+    MmioAccess::write32(&mut mapped, pr(system.userd_fb + 0x88), 0);
+    let wrapped = runtime
+        .submit_gpfifo(&mut mapped, 0, 0x2000, 16, false)
+        .unwrap();
+    assert_eq!(wrapped.gpfifo_offset, 0);
+    assert_eq!(wrapped.put, 1);
+    let gpfifo_pramin = 0x0070_0000 + (system.gpfifo_fb & 0xffff) as u32;
+    assert_eq!(MmioAccess::read32(&mapped, gpfifo_pramin + 511 * 8), 0x1000);
+    assert_eq!(MmioAccess::read32(&mapped, gpfifo_pramin), 0x2000);
     runtime.unpublish(&mut mapped).unwrap();
     unsafe { mapped.unmap() };
 }

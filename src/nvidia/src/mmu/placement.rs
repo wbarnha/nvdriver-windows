@@ -412,7 +412,10 @@ pub fn init_reserved<const N: usize>(
         base = chosen.map_or(0, |index| up(table.regions[index].base, PAGE));
         size = up(size, PAGE);
     } else {
-        let mut top = inputs.megabytes << 20;
+        let mut top = inputs
+            .megabytes
+            .checked_mul(1 << 20)
+            .ok_or(Error::Regions)?;
         if let Some(index) = chosen {
             top = top.min(table.regions[index].limit.wrapping_add(1));
         }

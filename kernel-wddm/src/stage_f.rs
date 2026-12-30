@@ -47,16 +47,15 @@ const MAX_ROOTS: usize = 8;
 /// A table set is never freed while a WDDM root physical page may still point
 /// at it; root moves therefore retire old sets until unpublish drops the owner.
 const MAX_ROOT_TABLES: usize = 32;
-/// Pre-GSP completion records with which work is still issued to hardware.
+/// Hardware queue packet bound reflected in `DXGK_VIDSCHCAPS` and the
+/// completion-record capacity calculation.
 ///
 /// Windows queues at most [`HW_QUEUE_PACKET_CAP`] packets to a node, as
-/// reported in `DXGK_VIDSCHCAPS`. A packet leaves that count when its
-/// completion is notified, which is before its record is acknowledged here, so
-/// a node can hold twice the cap for a moment. That still fits.
+/// reported in `DXGK_VIDSCHCAPS`. Round 3 keeps the hardware-backed WDDM
+/// submission path unavailable/faulted; all completion records (software,
+/// faulted, or injected hardware-backed) share the FIFO below.
 pub(crate) const PRE_GSP_SUBMISSIONS: usize = 256;
-/// All completion records. The part above [`PRE_GSP_SUBMISSIONS`] is reached
-/// only if Windows exceeds the cap; it keeps one faulted fence for each
-/// submission that is then refused.
+/// All completion records in the pending FIFO.
 pub(crate) const PRE_GSP_RECORDS: usize = 2 * PRE_GSP_SUBMISSIONS;
 const _: () =
     assert!(2 * (HW_QUEUE_PACKET_CAP as usize) * (SCHEDULER_NODES as usize) <= PRE_GSP_SUBMISSIONS);
@@ -87,7 +86,8 @@ pub(crate) enum StageFError {
     Bar1(u32),
     /// Pascal channel submission failure detail: 1 channel not bound/enabled,
     /// 2 ring full, 3 GPFIFO entry encoding, 4 PRAMIN/GP_GET, 5 doorbell write,
-    /// 6 submission queue full.
+    /// 6 submission queue full, 7 hardware execution completion unavailable
+    /// (the WDDM hardware submission path fails closed with a faulted fence).
     Submit(u32),
     /// Pascal runlist submission failure detail: 1 invalid shape, 2 PRAMIN
     /// upload/flush, 3 runlist submit/pending timeout.
@@ -98,9 +98,55 @@ pub(crate) enum StageFError {
     /// WDDM POST-display/console reservation geometry or range failure:
     /// 1 invalid geometry, 2 arithmetic overflow, 3 outside BAR1, 4 outside
     /// reported VRAM, 5 unreadable display fuse, 6 GP106/Pascal reserved-region
-    /// derivation failure, 7 BAR1 is not in physical mode, 8 the system did not
-    /// answer the POST display query.
+    /// derivation failure (including an aligned reserved region reaching the
+    /// 1 MiB refusal), 7 BAR1 is not in physical mode, 8 the system did not
+    /// answer the POST display query, 9 an essential reservation register
+    /// (`0x619f04` or `0x2a78`) did not answer.
     Display(u32),
+}
+
+/// Test-only root-transition failure injection points. Production builds
+/// compile `injected_failure` to `false`.
+pub(crate) const ROOT_FAIL_VRAM_ALLOC: u32 = 1;
+pub(crate) const ROOT_FAIL_PDE_WRITE: u32 = 2;
+pub(crate) const ROOT_FAIL_GR_PREPARE: u32 = 3;
+pub(crate) const ROOT_FAIL_ROOT_SHIM: u32 = 4;
+pub(crate) const ROOT_FAIL_POSTED_FLUSH: u32 = 5;
+pub(crate) const ROOT_FAIL_PDB_INVALIDATE: u32 = 6;
+pub(crate) const ROOT_FAIL_CHANNEL_REBIND: u32 = 7;
+pub(crate) const ROOT_FAIL_ROOT_MAP: u32 = 8;
+
+pub(crate) fn injected_failure(step: u32) -> bool {
+    #[cfg(test)]
+    {
+        root_failure::take(step)
+    }
+    #[cfg(not(test))]
+    {
+        let _ = step;
+        false
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod root_failure {
+    use core::cell::Cell;
+    std::thread_local! {
+        static NEXT: Cell<u32> = const { Cell::new(0) };
+    }
+    pub(crate) fn fail_next(step: u32) {
+        NEXT.with(|next| next.set(step));
+    }
+    pub(crate) fn take(step: u32) -> bool {
+        NEXT.with(|next| {
+            if next.get() == step {
+                next.set(0);
+                true
+            } else {
+                false
+            }
+        })
+    }
 }
 
 fn display_error_detail(error: display_plan::Error) -> u32 {
@@ -110,16 +156,18 @@ fn display_error_detail(error: display_plan::Error) -> u32 {
         display_plan::Error::OutsideBar1 => 3,
         display_plan::Error::OutsideFramebuffer => 4,
         display_plan::Error::ReservedRegion => 6,
+        display_plan::Error::UnreadableRegister => 9,
     }
 }
 
 /// Reads the Pascal EVO VGA-workspace base (`0x619f04`) and GP106 fault-buffer
 /// entry count (`0x2a78`), logs `PreGspVga`/`PreGspResv`, and returns the
-/// top-of-VRAM display reservation. Unreadable register words fall back to the
-/// conservative display range including the maximum `0x40000` console top
-/// extra (`0x290000` without VGA extra, `0x390000` for unreadable VGA);
-/// readable words use the GP106 reserved-region chain (derived reserved region
-/// + 4-head ISO heap).
+/// top-of-VRAM display reservation. Readable words use the GP106
+/// reserved-region chain (derived reserved region + 4-head ISO heap, with the
+/// conservative `0x40000` console top extra and the 1 MiB reserved-region
+/// refusal). An unreadable register word fails publication closed
+/// (`Display(9)`): no fallback can prove it covers every supported hidden BAR2
+/// window and alignment requirement.
 #[inline(never)]
 fn pascal_evo_display_reservation(
     bar0: &MappedBar0,
@@ -127,34 +175,44 @@ fn pascal_evo_display_reservation(
 ) -> Result<Range, display_plan::Error> {
     let raw_vga =
         nv_win_core::gpu::MmioAccess::read32(bar0, display_plan::PASCAL_EVO_VGA_WORKSPACE_BASE);
-    let vga_unreadable = display_plan::vga_register_unreadable(raw_vga);
-    let vga_extra = if vga_unreadable {
-        crate::klog::record(
-            b"PreGspVga",
-            0,
-            u64::from(raw_vga),
-            display_plan::PASCAL_EVO_VGA_WORKSPACE_MAX_EXTRA_BYTES,
-            0,
-        );
-        display_plan::PASCAL_EVO_VGA_WORKSPACE_MAX_EXTRA_BYTES
-    } else {
-        let extra = display_plan::pascal_evo_vga_workspace_extra_bytes(fb_bytes, raw_vga);
-        crate::klog::record(b"PreGspVga", 1, u64::from(raw_vga), extra, 0);
-        extra
-    };
     let raw_fault =
         nv_win_core::gpu::MmioAccess::read32(bar0, nv_win_core::mmu::gp106::FAULT_BUFFER_ENTRIES);
+    let vga_unreadable = display_plan::vga_register_unreadable(raw_vga);
     let fault_unreadable = display_plan::vga_register_unreadable(raw_fault);
+    let vga_extra = if vga_unreadable {
+        crate::klog::record(b"PreGspVga", 0, u64::from(raw_vga), 0, 0);
+        None
+    } else {
+        match display_plan::pascal_evo_vga_workspace_extra_bytes(fb_bytes, raw_vga) {
+            Ok(extra) => {
+                crate::klog::record(b"PreGspVga", 1, u64::from(raw_vga), extra, 0);
+                Some(extra)
+            }
+            Err(error) => {
+                crate::klog::record(
+                    b"PreGspVga",
+                    0,
+                    u64::from(raw_vga),
+                    0,
+                    u64::from(display_error_detail(error)),
+                );
+                return Err(error);
+            }
+        }
+    };
     if vga_unreadable || fault_unreadable {
         crate::klog::record(
             b"PreGspResv",
             0,
             u64::from(raw_fault),
             u64::from(vga_unreadable),
-            0,
+            u64::from(display_error_detail(
+                display_plan::Error::UnreadableRegister,
+            )),
         );
-        return display_plan::pascal_evo_conservative_display_range(fb_bytes, vga_extra);
+        return Err(display_plan::Error::UnreadableRegister);
     }
+    let vga_extra = vga_extra.unwrap_or(0);
     match display_plan::pascal_evo_reserved_display_range(fb_bytes, raw_fault, vga_extra) {
         Ok((range, reserved)) => {
             crate::klog::record(
@@ -274,11 +332,27 @@ impl StageFError {
     }
 }
 
+/// Explicit root-replacement transaction state for one channel slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RootTransition {
+    /// No root has been attached yet.
+    None,
+    /// A SetRootPageTable call is preparing or installing a new root; the
+    /// channel is not accepting submissions and no old root ownership may be
+    /// treated as current after the callback returns.
+    Replacing,
+    /// The full root replacement succeeded and submissions are allowed.
+    Stable,
+    /// A root replacement failed. The slot holds no live root ownership, the
+    /// channel takes no work, and the next SetRootPageTable may recover it.
+    Failed,
+}
+
 /// One WDDM context's Pascal channel allocation: PDE3 root-shim page, Pascal
 /// instance-block page, 4 KiB GPFIFO ring page and its slice of the shared
 /// USERD pool, plus the per-root channel table set and CCSR channel id.
 /// All-zero is unused.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct RootSlot {
     pub used: bool,
     pub system: bool,
@@ -298,6 +372,9 @@ pub(crate) struct RootSlot {
     pub gpfifo_entries: u32,
     /// Host producer index (`GP_PUT`) tracked per channel.
     pub put: u32,
+    /// Root-transition state; `Failed` clears `root_pa`/`tables_fb` so a
+    /// stale WDDM physical address can never authorize table reuse.
+    pub root_transition: RootTransition,
     pub root_pa: u64,
     pub tables_fb: u64,
     pub shim_fb: u64,
@@ -330,6 +407,7 @@ impl RootSlot {
         entries: 0,
         gpfifo_entries: 0,
         put: 0,
+        root_transition: RootTransition::None,
         root_pa: 0,
         tables_fb: 0,
         shim_fb: 0,
@@ -383,9 +461,10 @@ impl RootTable {
     };
 }
 
-/// One queued WDDM submission fence. `channel < 8` waits for the channel's
-/// `GP_GET` to advance past `slot`; [`NO_WAIT_CHANNEL`] completes immediately;
-/// [`FAULT_CHANNEL`] completes immediately as a faulted packet.
+/// One queued WDDM submission fence. `channel < 8` marks a hardware-backed
+/// record that is never retired from `GP_GET` advancement (execution
+/// completion is unavailable pre-GSP); [`NO_WAIT_CHANNEL`] completes
+/// immediately; [`FAULT_CHANNEL`] completes immediately as a faulted packet.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PendingFence {
     pub seq: u32,
@@ -416,9 +495,9 @@ pub(crate) type NewestFences = [Option<u32>; SCHEDULER_NODES as usize];
 /// Outcome of one atomic pre-GSP submission admission. Every variant that
 /// returns `Ok` has already reserved a completion slot; `Faulted` carries the
 /// error that prevented the GPFIFO entry from being issued while the fence is
-/// retained as a faulted completion.
+/// retained as a faulted completion. Hardware-backed work always fails closed
+/// as `Faulted(Submit(7))` until verified execution completion exists.
 pub(crate) enum SubmissionOutcome {
-    Submitted(pascal_channel::Submission),
     CompleteImmediately,
     Faulted(StageFError),
 }
@@ -642,11 +721,11 @@ impl PreGspRuntime {
     /// instance blocks + BAR2 page levels + `_nv044084rm` VGA extra) plus the
     /// 4-head ISO heap and log `PreGspVga`/`PreGspResv`. When the reserved
     /// region derives, a diagnostic `PreGspHeap` lower bound is computed from
-    /// the LTC count (`0x12006c`) and geometry (`0x17e3f4`). Unreadable words
-    /// fall back to the conservative display range including the maximum
-    /// `0x40000` console top extra; fused-off display skips the reads. `plan`
-    /// is written only on success, in place: it is too large to be copied
-    /// through a return value on a kernel stack.
+    /// the LTC count (`0x12006c`) and geometry (`0x17e3f4`). Unreadable
+    /// reservation registers fail publication closed (`Display(9)`); the
+    /// fused-off display skips the reads. `plan` is written only on success, in
+    /// place: it is too large to be copied through a return value on a kernel
+    /// stack.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn prepare_owned_with_display(
@@ -832,6 +911,7 @@ impl PreGspRuntime {
                 entries: 0,
                 gpfifo_entries: GPFIFO_ENTRIES,
                 put: 0,
+                root_transition: RootTransition::None,
                 root_pa: 0,
                 tables_fb: 0,
                 shim_fb: pages.shim_fb,
@@ -1157,16 +1237,11 @@ impl PreGspRuntime {
             {
                 continue;
             }
-            let userd = self.userd_pool_fb
-                + u64::from(record.channel) * USERD_BYTES
-                + u64::from(nv_win_core::gpu::legacy_hal::fifo::USERD_GP_GET_OFFSET);
-            let gp_get = crate::pascal_mmu::read_u32(bar0, userd)
-                .ok()
-                .filter(|&value| value < GPFIFO_ENTRIES)?;
-            if gp_get == u32::from(record.slot) {
-                issue_ticks = Some(record.ticks);
-                break;
-            }
+            // GP_GET advancement is not execution completion: a pending
+            // hardware-backed record stays outstanding until a verified
+            // completion mechanism exists, so the node is not responsive.
+            issue_ticks = Some(record.ticks);
+            break;
         }
         Some(query::Progress {
             submitted: u32::from(issue_ticks.is_some()),
@@ -1215,11 +1290,17 @@ impl PreGspRuntime {
     }
 
     /// Adapter-wide recovery of a removed device: nothing is left that could
-    /// read or write memory, so only the software records are ended.
-    pub(crate) fn end_removed(&mut self, commit: impl FnOnce(&NewestFences) -> bool) {
+    /// read or write memory, so only the software records are ended. The
+    /// synchronized commit must succeed before pending fences are cleared;
+    /// on failure the pending records and scheduler state stay intact for a
+    /// retry and the caller must not report a successful reset.
+    pub(crate) fn end_removed(&mut self, commit: impl FnOnce(&NewestFences) -> bool) -> bool {
         let _guard = unsafe { (&*(&raw const self.lock)).lock_raise_to_dpc() };
-        commit(&self.newest_fences_locked());
+        if !commit(&self.newest_fences_locked()) {
+            return false;
+        }
         self.pending_len = 0;
+        true
     }
 
     fn newest_fences_locked(&self) -> NewestFences {
@@ -1325,6 +1406,9 @@ impl PreGspRuntime {
     ) -> Result<FbAllocation, StageFError> {
         if !self.published || self.owner.is_empty() {
             return Err(StageFError::NotPublished);
+        }
+        if injected_failure(ROOT_FAIL_VRAM_ALLOC) {
+            return Err(StageFError::Reserve);
         }
         let mut lease = self
             .owner
@@ -1634,6 +1718,7 @@ impl PreGspRuntime {
             entries: 0,
             gpfifo_entries: GPFIFO_ENTRIES,
             put: 0,
+            root_transition: RootTransition::None,
             root_pa: 0,
             tables_fb: 0,
             shim_fb: pages.shim_fb,
@@ -1674,6 +1759,9 @@ impl PreGspRuntime {
     ) -> Result<(), StageFError> {
         if !self.gr.owned {
             return Ok(());
+        }
+        if injected_failure(ROOT_FAIL_GR_PREPARE) {
+            return Err(StageFError::Root(7));
         }
         let tables_fb = self.root_tables[table_index].tables_fb;
         let channel = self.roots[slot_index].channel;
@@ -1738,9 +1826,11 @@ impl PreGspRuntime {
     }
 
     /// Rolls back a target table prepared during a failed root transition.
-    /// Newly installed root PDEs are cleared only through a freshly supplied
-    /// new-root mapping; pages are released only after the clear is verified.
-    /// A shared target table only drops this channel's GR mapping.
+    /// The freshly supplied new-root mapping is the only root page touched:
+    /// its PDE is cleared for both a new and a shared target table, and a new
+    /// table's pages are released only after the clear is verified. A shared
+    /// target table keeps its ownership for other live contexts and only drops
+    /// this channel's GR mapping.
     fn rollback_attach_target(
         &mut self,
         bar0: &mut MappedBar0,
@@ -1750,8 +1840,9 @@ impl PreGspRuntime {
         new_table: bool,
     ) {
         let table = self.root_tables[table_index];
+        let cleared = root.write_channel_entry(0).is_ok();
         if new_table {
-            if root.write_channel_entry(0).is_ok() {
+            if cleared {
                 let _ = self
                     .owner
                     .release_range(table.tables_fb, CHANNEL_TABLE_BYTES);
@@ -1763,11 +1854,18 @@ impl PreGspRuntime {
                 self.root_tables[table_index] = RootTable::EMPTY;
             } else {
                 // The new root may still point at the table pages. Keep them
-                // allocated and mark the set quarantined until unpublish.
-                self.root_tables[table_index].root_pa = 0;
-                self.root_tables[table_index].users = 0;
-                self.root_tables[table_index].live_users = 0;
-                self.root_tables[table_index].retired = true;
+                // (and any auxiliary GR tables) allocated and mark the set
+                // quarantined until unpublish.
+                self.root_tables[table_index] = RootTable {
+                    used: true,
+                    root_pa: 0,
+                    tables_fb: table.tables_fb,
+                    pde: 0,
+                    users: 0,
+                    live_users: 0,
+                    retired: true,
+                    gr_tables_fb: table.gr_tables_fb,
+                };
             }
         } else if table.gr_tables_fb != 0 {
             let _ = crate::pascal_mmu::clear_gr_context(
@@ -1808,6 +1906,7 @@ impl PreGspRuntime {
         {
             let pde = self.root_tables[table_index].pde;
             root.write_channel_entry(pde)?;
+            self.roots[index].root_transition = RootTransition::Replacing;
             if self.gr.owned {
                 self.prepare_gr_channel_locked(bar0, index, table_index)?;
             }
@@ -1956,6 +2055,7 @@ impl PreGspRuntime {
         let tables_fb = self.root_tables[table_index].tables_fb;
         self.roots[index].root_pa = root_pa;
         self.roots[index].tables_fb = tables_fb;
+        self.roots[index].root_transition = RootTransition::Replacing;
         Ok(tables_fb)
     }
 
@@ -2064,27 +2164,97 @@ impl PreGspRuntime {
         None
     }
 
-    /// Refuses new submissions of `handle` while its root table is replaced.
-    /// Only [`Self::open_submissions`] admits them again, so a replacement that
-    /// fails at any step never runs work against the previous root.
+    /// Refuses new submissions of `handle` and enters the explicit root
+    /// replacement state. Only [`Self::open_submissions`] commits it back to
+    /// `Stable`; [`Self::abort_root_transition`] commits failure and retires
+    /// all root ownership of the slot.
     pub(crate) fn close_submissions(&mut self, handle: u32) {
         let _guard = unsafe { (&*(&raw const self.lock)).lock_raise_to_dpc() };
         if let Some(index) = self.handle_index(handle) {
             self.roots[index].accepting = false;
+            self.roots[index].root_transition = RootTransition::Replacing;
         }
     }
 
-    /// Last step of a root update: the channel is enabled in CCSR and on the
-    /// published runlist.
+    /// Commits a root replacement: the channel is bound, enabled and on the
+    /// published runlist, and only then becomes `Stable` and accepting.
     pub(crate) fn open_submissions(&mut self, handle: u32) -> Result<(), StageFError> {
         let _guard = unsafe { (&*(&raw const self.lock)).lock_raise_to_dpc() };
         let index = self.handle_index(handle).ok_or(StageFError::Root(2))?;
         let slot = &mut self.roots[index];
-        if !slot.bound || !slot.enabled {
+        if !slot.bound
+            || !slot.enabled
+            || slot.root_transition != RootTransition::Replacing
+            || slot.root_pa == 0
+            || slot.tables_fb == 0
+        {
             return Err(StageFError::Root(6));
         }
         slot.accepting = true;
+        slot.root_transition = RootTransition::Stable;
         Ok(())
+    }
+
+    /// Aborts a failed root replacement. Hardware references to the channel
+    /// are stopped when possible (a failed stop leaves the slot bound and
+    /// quarantined), the slot's root ownership is retired without touching any
+    /// former WDDM root page, and the slot enters `Failed` with no current root.
+    /// A subsequent successful SetRootPageTable recovers the same slot.
+    #[inline(never)]
+    pub(crate) fn abort_root_transition(
+        &mut self,
+        bar0: &mut MappedBar0,
+        handle: u32,
+    ) -> Result<(), StageFError> {
+        let Some(index) = self.handle_index(handle) else {
+            return Ok(());
+        };
+        let stop_result = if self.roots[index].bound {
+            self.stop_slot(bar0, index)
+        } else {
+            Ok(())
+        };
+        let _guard = unsafe { (&*(&raw const self.lock)).lock_raise_to_dpc() };
+        let Some(index) = self.handle_index(handle) else {
+            return stop_result;
+        };
+        let slot = self.roots[index];
+        self.roots[index].accepting = false;
+        self.roots[index].enabled = false;
+        self.roots[index].root_transition = RootTransition::Failed;
+        if slot.root_pa != 0
+            && slot.tables_fb != 0
+            && let Some(table_index) = self.root_tables.iter().position(|table| {
+                table.used && table.root_pa == slot.root_pa && table.tables_fb == slot.tables_fb
+            })
+        {
+            let table = self.root_tables[table_index];
+            if !slot.orphaned {
+                self.root_tables[table_index].live_users = table.live_users.saturating_sub(1);
+            }
+            self.root_tables[table_index].users = table.users.saturating_sub(1);
+            if self.root_tables[table_index].live_users == 0 {
+                self.root_tables[table_index].retired = true;
+            }
+            // A shared table still belongs to other live contexts: drop this
+            // channel's per-channel entries only after the channel stopped.
+            if !slot.bound && !self.root_tables[table_index].retired {
+                if table.gr_tables_fb != 0 && slot.gr_ctx_fb != 0 && slot.gr_ctx_bytes != 0 {
+                    let _ = crate::pascal_mmu::clear_gr_context(
+                        bar0,
+                        table.tables_fb,
+                        table.gr_tables_fb,
+                        slot.channel,
+                    );
+                }
+                let _ = crate::pascal_mmu::clear_slot_mappings(bar0, table.tables_fb, slot.channel);
+            }
+        }
+        // Never leave the failed slot pointing at a former WDDM root or its
+        // table set: a stale physical address must not authorize reuse.
+        self.roots[index].root_pa = 0;
+        self.roots[index].tables_fb = 0;
+        stop_result
     }
 
     /// Takes hardware ownership of the slot before its first CCSR write, so a
@@ -2104,7 +2274,8 @@ impl PreGspRuntime {
     /// Records the WDDM root table and bound channel state for a context slot.
     /// A newly bound channel starts at `GP_PUT` 0; one that was already bound
     /// keeps its ring position. The slot joins the next runlist but takes no
-    /// submission yet.
+    /// submission yet. When a table set is attached, its physical root and
+    /// transition state must match the in-progress replacement.
     pub(crate) fn record_root(
         &mut self,
         system: bool,
@@ -2116,13 +2287,23 @@ impl PreGspRuntime {
         let Some(index) = self.slot_index(system, handle) else {
             return Err(StageFError::Root(2));
         };
-        self.roots[index].root_pa = root_pa;
-        self.roots[index].entries = entries;
-        if !self.roots[index].bound {
-            self.roots[index].put = 0;
+        let slot = &mut self.roots[index];
+        if slot.root_transition == RootTransition::Failed {
+            return Err(StageFError::Root(1));
         }
-        self.roots[index].bound = true;
-        self.roots[index].enabled = true;
+        if slot.root_pa != 0 {
+            if slot.root_transition != RootTransition::Replacing || slot.root_pa != root_pa {
+                return Err(StageFError::Root(1));
+            }
+        } else {
+            slot.root_pa = root_pa;
+        }
+        slot.entries = entries;
+        if !slot.bound {
+            slot.put = 0;
+        }
+        slot.bound = true;
+        slot.enabled = true;
         Ok(())
     }
 
@@ -2201,6 +2382,7 @@ impl PreGspRuntime {
         self.roots[index].orphaned = true;
         self.roots[index].accepting = false;
         self.roots[index].enabled = false;
+        self.roots[index].root_transition = RootTransition::Failed;
         if slot.root_pa != 0
             && slot.tables_fb != 0
             && let Some(table_index) = self.root_tables.iter().position(|table| {
@@ -2523,6 +2705,7 @@ impl PreGspRuntime {
         if !slot.bound
             || !slot.enabled
             || !slot.accepting
+            || slot.root_transition != RootTransition::Stable
             || !self.bar1_bound
             || !self.bar1_window.is_mapped()
             || slot.gpfifo_entries == 0
@@ -2591,12 +2774,11 @@ impl PreGspRuntime {
     }
 
     /// Pre-GSP `DxgkDdiSubmitCommand` path. The completion record is reserved
-    /// under the state lock before any GPFIFO or doorbell write, and holds the
-    /// hardware fence, a zero-length marker, or a faulted fence when the work
-    /// is not issued. Beyond [`PRE_GSP_SUBMISSIONS`] records nothing more is
-    /// issued: the rest of the queue keeps one record for every fence refused
-    /// that way. `Submit(6)` means that even that is full and no record of
-    /// this fence exists, which the caller must report.
+    /// under the state lock and holds a zero-length software marker or a
+    /// faulted fence. Hardware-backed (non-zero-length) work cannot establish
+    /// execution completion pre-GSP, so it fails closed as `Submit(7)` without
+    /// any GPFIFO or doorbell write. `Submit(6)` means the completion FIFO is
+    /// full and no record of this fence exists, which the caller must report.
     #[allow(clippy::too_many_arguments)]
     #[inline(never)]
     pub(crate) fn submit_command_atomic(
@@ -2623,30 +2805,14 @@ impl PreGspRuntime {
         let outcome = if length_bytes == 0 {
             SubmissionOutcome::CompleteImmediately
         } else {
-            let issued = match self.handle_index(handle) {
-                _ if usize::from(self.pending_len) >= PRE_GSP_SUBMISSIONS => {
-                    Err(StageFError::Submit(6))
-                }
-                None => Err(StageFError::Submit(1)),
-                Some(index) => self
-                    .submit_gpfifo_locked(bar0, handle, pushbuffer_va, length_bytes, false)
-                    .map(|submission| {
-                        self.roots[index].nodes |= 1 << node_ord;
-                        (self.roots[index].channel, submission)
-                    }),
-            };
-            match issued {
-                Ok((channel, submission)) => {
-                    record.channel = channel;
-                    record.slot =
-                        (submission.gpfifo_offset / pascal_channel::GPFIFO_ENTRY_BYTES) as u16;
-                    SubmissionOutcome::Submitted(submission)
-                }
-                Err(error) => {
-                    record.channel = FAULT_CHANNEL;
-                    SubmissionOutcome::Faulted(error)
-                }
-            }
+            // GP_GET advancement only proves that the GPFIFO entry was
+            // consumed; no verified Pascal pre-GSP execution-completion signal
+            // exists yet. Keep the hardware-backed WDDM submission path
+            // unavailable and fail closed with a faulted completion, without
+            // touching the ring or doorbell.
+            let _ = (bar0, handle, pushbuffer_va, length_bytes);
+            record.channel = FAULT_CHANNEL;
+            SubmissionOutcome::Faulted(StageFError::Submit(7))
         };
         self.commit_record_locked(record);
         Ok(outcome)
@@ -2695,11 +2861,15 @@ impl PreGspRuntime {
     }
 
     /// Collects up to `out.len()` completed fences without removing them.
-    /// Order is preserved per channel and per scheduler node: a fence behind an
-    /// unfinished older entry on the same channel or node is never reported,
-    /// because WDDM reads fence N on a node as "everything up to N is done".
-    /// A channel whose `GP_GET` cannot be read is unfinished; it holds back
-    /// neither the other channels nor the faults of other nodes.
+    /// Order is preserved per scheduler node: a fence behind an unfinished
+    /// older entry on the same node is never reported, because WDDM reads
+    /// fence N on a node as "everything up to N is done".
+    ///
+    /// Software-only records (zero-length or faulted) complete immediately.
+    /// Hardware-backed records (`channel < USERD_SLOTS`) are never reported
+    /// from `GP_GET` advancement: that proves GPFIFO consumption, not GPU
+    /// execution completion. With no verified pre-GSP execution-completion
+    /// mechanism, such a record stays outstanding and blocks its node.
     /// The caller notifies dxgkrnl and then calls [`Self::ack_completions`]
     /// with the reported sequence numbers.
     #[inline(never)]
@@ -2708,35 +2878,18 @@ impl PreGspRuntime {
         bar0: &mut MappedBar0,
         out: &mut [CompletedFence],
     ) -> Result<usize, StageFError> {
+        let _ = bar0;
         let _guard = unsafe { (&*(&raw const self.lock)).lock_raise_to_dpc() };
         if !self.published {
             return Err(StageFError::NotPublished);
         }
-        let mut blocked = [false; 8];
         let mut node_blocked = [false; SCHEDULER_NODES as usize];
-        let mut gp_get = [None; 8];
         let mut found = 0usize;
         for record in &self.pending[..usize::from(self.pending_len)] {
             if found >= out.len() {
                 break;
             }
-            let channel = usize::from(record.channel);
-            let complete = if channel >= USERD_SLOTS as usize {
-                true
-            } else if blocked[channel] {
-                false
-            } else {
-                if gp_get[channel].is_none() {
-                    let userd = self.userd_pool_fb
-                        + u64::from(record.channel) * USERD_BYTES
-                        + u64::from(nv_win_core::gpu::legacy_hal::fifo::USERD_GP_GET_OFFSET);
-                    gp_get[channel] = crate::pascal_mmu::read_u32(bar0, userd)
-                        .ok()
-                        .filter(|&value| value < GPFIFO_ENTRIES);
-                }
-                blocked[channel] = gp_get[channel].is_none_or(|get| get == u32::from(record.slot));
-                !blocked[channel]
-            };
+            let complete = record.channel >= USERD_SLOTS as u16;
             // Admission accepts only records of a scheduler node.
             let Some(node) = scheduler_node(record.node, record.engine) else {
                 continue;
@@ -2756,6 +2909,44 @@ impl PreGspRuntime {
             }
         }
         Ok(found)
+    }
+
+    /// Test-only helper: queue one hardware-backed record to exercise the
+    /// fail-closed completion, reset and teardown paths.
+    #[cfg(test)]
+    pub(crate) fn inject_hardware_record(
+        &mut self,
+        fence: u32,
+        node: u32,
+        engine: u32,
+        channel: u16,
+        slot: u16,
+    ) -> bool {
+        let _guard = unsafe { (&*(&raw const self.lock)).lock_raise_to_dpc() };
+        if !self.published
+            || usize::from(self.pending_len) >= PRE_GSP_RECORDS
+            || scheduler_node(node, engine).is_none()
+            || channel >= USERD_SLOTS as u16
+        {
+            return false;
+        }
+        if let Some(index) = self
+            .roots
+            .iter()
+            .position(|slot| slot.used && slot.channel == channel)
+        {
+            self.roots[index].nodes |= 1 << node;
+        }
+        self.commit_record_locked(PendingFence {
+            seq: self.next_seq.wrapping_add(1),
+            fence,
+            node,
+            engine,
+            channel,
+            slot,
+            ticks: performance_ticks(),
+        });
+        true
     }
 
     /// Removes the acknowledged sequence numbers from the pending queue,
