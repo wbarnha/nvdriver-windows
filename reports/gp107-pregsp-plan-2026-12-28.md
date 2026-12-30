@@ -444,9 +444,11 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
       duplicate GR) fail closed.
     - Core `gr_plan::GrPlan`/`plan(pack, chip_id)`: validates GP10x roles, FECS/GPCCS records
       and netlist; GP106/GP10x family global buffers (`bundle 0x3000`, `pagepool 0x20000`,
-      `attribute 0x207c00`), 4 KiB instance page, contiguous offsets (total `0x22bc00`) and GPU
-      staging VAs at `GR_STAGING_VA_BASE = 0x0000_00f0_0000_0000` (below 40-bit GP-entry limit,
-      disjoint from channel window).
+      `attribute 0x207c00`), 4 KiB instance page, contiguous offsets (total `0x22bc00` at
+      that point; later extended) and GPU staging VAs initially at
+      `GR_STAGING_VA_BASE = 0x0000_00f0_0000_0000`, later moved to the driver-owned
+      PDE2[3] -> PDE1[511] subtree at `0xFF_E020_0000` (golden/MAIN `0xFF_E046_C000`) so the
+      golden image's global VAs map into every WDDM root.
     - Kernel `pregsp`: `pre_gsp_engine_discovery(bar0, chip_id)` uses pool-owned cache/topology
       (no stack copies) and maps errors to `ERR_ENGINE = 15`; `stage_e_prepare` decodes the
       real container netlist into DMA scratch and reserves one 4 KiB-aligned GR VRAM lease
@@ -466,8 +468,10 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
       0x22c000`, `mmu_read_offset 0x24c000`, `total_bytes 0x26c000`) and added
       `build_page_tables` (4 KiB instance page with Pascal v2 PDB at `+0x200` + 49-bit VA
       limit at `+0x208`, 6-page block: PDE3 root -> PDE2[3] -> PDE1[384] -> dual PDE0 slots
-      0/1 small halves -> two 4 KiB PTE pages) mapping `GR_STAGING_VA_BASE..+total` to
-      staging VRAM; `page_table_bytes = 0x6000`.
+      0/1 small halves -> two 4 KiB PTE pages) mapping the staging range; `page_table_bytes =
+      0x6000` at that point (superseded by the per-channel follow-up below: staging
+      `0x26c000` + fixed 2 MiB golden MAIN context region = mapped `0x46c000`, three PTE
+      pages / `0x7000` table block, `GR_STAGING_VA_BASE = 0xFF_E020_0000`).
     - Core `gr_boot`: `start_fecs_gpccs` (clear `FECS_CTXSW_CONTROL` bit 31, clear mailbox 0,
       GPCCS then FECS start via CPUCTL/alias, mailbox-0 readiness, mailbox-6 `0x16..=0x18`
       rejection, watchdog `0x21=0x7fffffff`, host interrupt `0xe0002`, methods
@@ -477,9 +481,11 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
       the instance page; `save_mmu_state`/`restore_gr_state` snapshot and restore PMC, hub
       words and copies while resetting GR+PFIFO.
     - Kernel: new `kernel-wddm/src/gr.rs` (`GrIo` BAR0 `gr_golden::Io` adapter with latched
-      I/O errors); `stage_e_prepare` now reserves the 0x26c000 staging lease + 0x6000 table
-      lease; `stage_e_upload` builds/uploads instance + page tables through PRAMIN after
-      zeroing (flush posted writes); `stage_e_bringup` snapshots, runs `run_gr`, always
+      I/O errors); `stage_e_prepare` reserves the mapped `0x46c000` staging+golden lease +
+      `0x7000` table lease (initially `0x26c000` + `0x6000`); `stage_e_upload` builds/uploads
+      instance + golden/MAIN page tables and header `+0x1c=1` through PRAMIN after zeroing
+      (flush posted writes); `stage_e_bringup` snapshots, runs `run_gr` (capacity-checked
+      against the 2 MiB golden/MAIN region), always
       attempts cleanup; `run_stage_c_entry` keeps the Stage D PMU lease held across a chained
       Stage E run under `Trial\PreGspStageERun` (requires Stage C+CUpload+CRun+DRun+Stage E+
       ERun) and logs `PreGspGrRun` tag 1 (sizes + geometry), tag 2 (golden diagnostics), tag 3
@@ -509,27 +515,57 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
       contracts ISR/DPC, stage_f interrupt-wake tracked-fence completion. `Trial\PreGspIntr`
       requires `Trial\PreGspPublish`; both remain host-tested only.
     - Persistent GR/golden-context ownership (`Trial\PreGspGrOwn`, host-mocked):
-      `PreGspRuntime::GrOwner` retains one combined `0x272000` VRAM lease (GR staging
-      `0x26c000` + page tables `0x6000`) with saved `MmuState`, context sizes, topology and
-      golden step. `pregsp::enable_gr_ownership` loads the staged container, shares
-      `gr_plan_and_netlist`, builds/PRAMIN-uploads instance+tables over the combined range,
-      saves MMU state, runs `gr_boot::run_gr` (cycle, hub debug buffers, gp106 init,
-      GPCCS/FECS start, context sizes, golden creation), and retains the live FECS/GPCCS +
-      golden state without `restore_gr_state`. Failure restores GR/PFIFO and releases the
-      lease when cleanup succeeds; `pre_gsp_publish` logs `PreGspGrOwn` + fail-closed
-      `PreGspPub` code 12 and unpublishes. `unpublish` restores the saved MMU snapshot before
-      dropping the owner (cleanup failure logs `PreGspGrOwn` tag 4). Logs: `PreGspGrOwn`
-      tag 1 `[1, instance_fb, total_bytes | table_bytes<<32, golden_step | gpc<<8 | tpc<<16 |
-      rop<<24]`, tag 2 `[2, main | zcull<<32, pm | preempt<<32, 0]`, tag 3 golden failure,
-      tag 4 cleanup, tag 0 `[18, detail, 0, 0]` (`ERR_GR_OWN = 18`). Host tests: miniport
-      `stage_f` retain/unpublish MMU restore and invalid-lease release; env-gated real-container
-      `gr_own_prepare_reserves_combined_lease_and_uploads_tables`. Per-channel GR context
-      creation over the persistent golden context remains open.
+      `PreGspRuntime::GrOwner` retains one combined `0x473000` VRAM lease (`0x46c000` mapped
+      staging + fixed 2 MiB golden MAIN context region `0x200000` at offset `0x26c000` +
+      `0x7000` page tables: three 4 KiB PTE pages) with saved `MmuState`, context sizes,
+      topology and golden step. `pregsp::enable_gr_ownership` loads the staged container,
+      shares `gr_plan_and_netlist`, builds/PRAMIN-uploads instance+golden/MAIN tables and
+      header `+0x1c=1` over the combined zeroed range, saves MMU state, runs
+      `gr_boot::run_gr` (cycle, hub debug buffers, gp106 init, GPCCS/FECS start, context
+      sizes/capacity check, golden creation), and retains the live FECS/GPCCS + golden state
+      without `restore_gr_state`. Failure restores GR/PFIFO and releases the lease when
+      cleanup succeeds; `pre_gsp_publish` logs `PreGspGrOwn` + fail-closed `PreGspPub` code
+      12 and unpublishes. `unpublish` restores the saved MMU snapshot before dropping the
+      owner (cleanup failure logs `PreGspGrOwn` tag 4). Logs: `PreGspGrOwn` tag 1 `[1,
+      instance_fb, staging_bytes | table_bytes<<32, golden_step | gpc<<8 | tpc<<16 |
+      rop<<24]` (staging `0x26c000`, table block `0x7000`), tag 2 `[2, main | zcull<<32,
+      pm | preempt<<32, 0]`, tag 5 `[golden_fb, golden_va, capacity]`, tag 3 golden failure,
+      tag 4 cleanup, tag 0 `[18, detail, 0, 0]` (`ERR_GR_OWN = 18`; detail `0x50` when FECS
+      MAIN exceeds the 2 MiB region). Host tests: miniport `stage_f` retain/unpublish MMU
+      restore and invalid-lease release; env-gated real-container
+      `gr_own_prepare_reserves_combined_lease_and_uploads_tables`.
+    - Per-channel GR MAIN context creation (`Trial\PreGspGrOwn`, host-mocked):
+      `pre_gsp::gr_ctx` adds `MainContext::new(va, main_bytes)` (`4 KiB..=2 MiB`, 4-byte
+      multiple rounded to 4 KiB pages), `wfi_ptr(va) = ((va & !0xfff) | 4, (va >> 32) & 0xff)`
+      and the GP107 cloned header words `CLONED_HEADER_WORDS` (`+0x10/+0x14/+0x18=0`,
+      `+0x1c=1`, `+0x20/+0x28/+0x2c=0`, `+0x84=0` compute WFI, `+0xf4/+0xf8=0`).
+      `pascal_wddm` defines `GR_GLOBAL_VA_BASE = CHANNEL_VA_BASE + 0x20_0000` (PDE0 index 1,
+      two 2 MiB leaf tables), `GR_CTX_VA_BASE = CHANNEL_VA_BASE + 0x0400_0000` (PDE0 index
+      32, stride `0x200000`, 8 slots) and per-root aux block `GR_ROOT_TABLE_PAGES = 10` /
+      `GR_ROOT_TABLE_BYTES = 0xA000` (2 global PTE pages + 8 channel PTE pages).
+      `PreGspRuntime::ensure_channel` allocates the per-channel MAIN lease when GR is owned;
+      `attach_root` -> `prepare_gr_channel_locked` allocates the aux block on first use,
+      PRAMIN-zeros/writes the global staging PTEs at `GR_GLOBAL_VA_BASE`, clones the golden
+      image (`copy_fb_bytes`), patches `CLONED_HEADER_WORDS`, and maps the channel buffer at
+      its private VA through PDE0 slot `32 + channel`; contexts on the same WDDM root share
+      the root/aux block. `DxgkDdiSetRootPageTable` commits `write_gr_channel_binding` (WFI
+      `0x210/0x214`, RAMFC `0xac |= 0x1_0000` via read-modify-write), flushes posted writes
+      and runs `pascal_mmu::flush_all` before CCSR bind/enable, logging `PreGspGrCtx` tag 1
+      `[channel, gr_ctx_fb, gr_ctx_va]`. `detach_root_of_slot` clears the channel GR mapping;
+      the last root user releases the 12 KiB base table set and `0xA000` aux block;
+      `release_root` clears/returns the per-channel MAIN lease. Failure of GR bind/flush
+      fails closed via `PreGspRoot` code 6 detail 7/8 or `0x1000 | NvStatus`. Host tests:
+      core `gr_ctx` 2, `pascal_wddm` 14, `gr_plan` 4, `gr_boot` 5, `miniport` 498 incl.
+      `pascal_mmu` PRAMIN GR tables/mapping/clone/header/binding,
+      `stage_f::gr_owned_channel_clones_maps_and_releases_its_main_context` and
+      `contracts::pre_gsp_set_root_binds_gr_context_when_persistent_gr_ownership_is_held`.
+      Still host-mocked only; not approved for the dock.
 - Gap: the six-client PMU ACR shadow, SEC2 runner/PMU start, VRAM owner, persistent GR
-  ownership and interrupt path are staged/wired offline, but live hardware readiness still
-  needs exclusive framebuffer ownership/display reservation policy, kernel DMA/IOMMU +
-  BAR2/PRAMIN ownership, per-channel GR context creation, and hardware verification of the
-  GP107 PTOP/SEC2/PMU/GR/interrupt sequences.
+  ownership, host-mocked per-channel GR context creation and interrupt path are
+  staged/wired offline, but live hardware readiness still needs exclusive framebuffer
+  ownership/display reservation policy, kernel DMA/IOMMU + BAR2/PRAMIN ownership, and
+  hardware verification of the GP107 PTOP/SEC2/PMU/GR/interrupt sequences and per-channel
+  GR context binding.
 - Validation after Stage B (`[V]`, `target\validate-after-stageb-final.log`):
   `tools\validate_all.ps1` with LLVM on `PATH` **ALL 6/6 GATES PASSED** (fmt, clippy
   `-D warnings`, workspace + miniport 443 tests + Python gate tests, release `.sys`
@@ -730,6 +766,21 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
   `gr_own_prepare_reserves_combined_lease_and_uploads_tables`, Python gate tests,
   release `.sys` 845,824 bytes SHA-256
   `7816e4a05250ae1eeb4417b250d7e7b19ade58d608277e99b3618c5b6e4214c5`, PE gate
+  `passed: true`, largest stack 888 B, 0 SIMD, 0 errors; kernel build has only
+  the pre-existing LNK4216 linker-info warning). `Trial\PreGspStageERun`,
+  `Trial\PreGspStageE`, `Trial\PreGspPublish`, `Trial\PreGspIntr` and
+  `Trial\PreGspGrOwn` remain host-tested only and are not enabled on the dock.
+- Validation after per-channel GR MAIN context creation (`[V]`,
+  `target\validate-after-pascal-gr-ctx.log`): `tools\validate_all.ps1` with LLVM
+  on `PATH` **ALL 6/6 GATES PASSED** (fmt, clippy `-D warnings`, workspace lib
+  6142 passed / 164 ignored incl. `gr_ctx` 2, `pascal_wddm` private GR window
+  test and `gr_plan` golden-MAIN page-table test, miniport 498 tests incl.
+  `pascal_mmu` GR root/context/clone/header/binding PRAMIN tests,
+  `stage_f::gr_owned_channel_clones_maps_and_releases_its_main_context`,
+  `contracts::pre_gsp_set_root_binds_gr_context_when_persistent_gr_ownership_is_held`
+  and env-gated real-container `gr_own_prepare`, Python gate tests, release
+  `.sys` 856,576 bytes SHA-256
+  `0eb0b334f5bb44f774c901033258a781aa4533380ca83abf0e3f0b1948e59df1`, PE gate
   `passed: true`, largest stack 888 B, 0 SIMD, 0 errors; kernel build has only
   the pre-existing LNK4216 linker-info warning). `Trial\PreGspStageERun`,
   `Trial\PreGspStageE`, `Trial\PreGspPublish`, `Trial\PreGspIntr` and

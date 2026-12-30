@@ -854,3 +854,179 @@ fn bind_and_unbind_channel_write_and_clear_pascal_ccsr_instance() {
     );
     unsafe { mapped.unmap() };
 }
+
+#[test]
+fn gr_root_tables_map_globals_and_per_channel_contexts_through_pramin() {
+    let mut mapped = unsafe { MappedBar0::map(test_bar()) }.expect("mock MmMapIoSpace allocates");
+    const TABLES: u64 = 0xE000_5000;
+    const GR_TABLES: u64 = 0xE010_8000;
+    const STAGING: u64 = 0xE020_0000;
+    const STAGING_BYTES: u64 = 0x26c000;
+    const CTX: u64 = 0xE030_0000;
+    const CTX_BYTES: u64 = 0x3000;
+
+    crate::pascal_mmu::write_root_tables(&mut mapped, TABLES).unwrap();
+    crate::pascal_mmu::write_gr_root_tables(&mut mapped, TABLES, GR_TABLES, STAGING, STAGING_BYTES)
+        .unwrap();
+    // Global PDE0 slots are 1 and 2, each with only the small-table half.
+    for index in 0..pascal_wddm::GR_GLOBAL_PTE_PAGES {
+        let slot = pascal_wddm::gr_global_pde0_slot(index).unwrap();
+        let pte_page = pascal_wddm::gr_global_pte_page(GR_TABLES, index).unwrap();
+        let small = pascal_wddm::gr_pde0_small_entry(pte_page).unwrap();
+        let entry = TABLES + pascal_wddm::CHANNEL_PDE0_PAGE_OFFSET + u64::from(slot) * 16;
+        assert_eq!(read_u64(&mapped, entry), 0);
+        assert_eq!(read_u64(&mapped, entry + 8), small);
+    }
+    let global0 = pascal_wddm::gr_global_pte_page(GR_TABLES, 0).unwrap();
+    let global1 = pascal_wddm::gr_global_pte_page(GR_TABLES, 1).unwrap();
+    assert_eq!(
+        read_u64(&mapped, global0),
+        pascal_wddm::gr_leaf_pte(STAGING).unwrap()
+    );
+    assert_eq!(
+        read_u64(&mapped, global0 + 511 * 8),
+        pascal_wddm::gr_leaf_pte(STAGING + 511 * 0x1000).unwrap()
+    );
+    assert_eq!(
+        read_u64(&mapped, global1),
+        pascal_wddm::gr_leaf_pte(STAGING + 512 * 0x1000).unwrap()
+    );
+    let last_global_page = STAGING_BYTES / 0x1000 - 1;
+    assert_eq!(
+        read_u64(&mapped, global1 + (last_global_page - 512) * 8),
+        pascal_wddm::gr_leaf_pte(STAGING + last_global_page * 0x1000).unwrap()
+    );
+    assert_eq!(
+        read_u64(&mapped, global1 + (last_global_page - 512 + 1) * 8),
+        0
+    );
+
+    // Channel 2 context maps at PDE0 index 34 via its own leaf table.
+    crate::pascal_mmu::map_gr_context(&mut mapped, TABLES, GR_TABLES, 2, CTX, CTX_BYTES).unwrap();
+    let slot = pascal_wddm::gr_context_pde0_slot(2).unwrap();
+    let pte_page = pascal_wddm::gr_context_pte_page(GR_TABLES, 2).unwrap();
+    assert_eq!(slot, 34);
+    let entry = TABLES + pascal_wddm::CHANNEL_PDE0_PAGE_OFFSET + u64::from(slot) * 16;
+    assert_eq!(read_u64(&mapped, entry), 0);
+    assert_eq!(
+        read_u64(&mapped, entry + 8),
+        pascal_wddm::gr_pde0_small_entry(pte_page).unwrap()
+    );
+    for page in 0..(CTX_BYTES / 0x1000) {
+        assert_eq!(
+            read_u64(&mapped, pte_page + page * 8),
+            pascal_wddm::gr_leaf_pte(CTX + page * 0x1000).unwrap()
+        );
+    }
+    assert_eq!(read_u64(&mapped, pte_page + 3 * 8), 0);
+
+    // Invalid channel/context geometry fails closed before writing.
+    assert_eq!(
+        crate::pascal_mmu::map_gr_context(&mut mapped, TABLES, GR_TABLES, 8, CTX, CTX_BYTES),
+        Err(StageFError::Root(7))
+    );
+    assert_eq!(
+        crate::pascal_mmu::map_gr_context(
+            &mut mapped,
+            TABLES,
+            GR_TABLES,
+            2,
+            CTX,
+            pascal_wddm::GR_CTX_STRIDE + 0x1000
+        ),
+        Err(StageFError::Root(7))
+    );
+    assert_eq!(
+        crate::pascal_mmu::write_gr_root_tables(
+            &mut mapped,
+            TABLES,
+            GR_TABLES,
+            STAGING,
+            pascal_wddm::GR_GLOBAL_BYTES + 0x1000
+        ),
+        Err(StageFError::Root(7))
+    );
+
+    crate::pascal_mmu::clear_gr_context(&mut mapped, TABLES, GR_TABLES, 2).unwrap();
+    assert_eq!(read_u64(&mapped, entry), 0);
+    assert_eq!(read_u64(&mapped, entry + 8), 0);
+    assert_eq!(read_u64(&mapped, pte_page), 0);
+    assert_eq!(read_u64(&mapped, pte_page + 2 * 8), 0);
+    // The global mappings in the same block are untouched by clearing a context.
+    assert_eq!(
+        read_u64(&mapped, global0),
+        pascal_wddm::gr_leaf_pte(STAGING).unwrap()
+    );
+    assert_eq!(
+        crate::pascal_mmu::clear_gr_context(&mut mapped, TABLES, GR_TABLES, 8),
+        Err(StageFError::Root(7))
+    );
+    unsafe { mapped.unmap() };
+}
+
+#[test]
+fn gr_context_clone_header_copy_and_channel_binding_use_pramin() {
+    let mut mapped = unsafe { MappedBar0::map(test_bar()) }.expect("mock MmMapIoSpace allocates");
+    const SRC: u64 = 0xE000_1000;
+    const DST: u64 = 0xE000_2000;
+    const CTX: u64 = 0xE000_3000;
+    const INSTANCE: u64 = 0xE000_4000;
+    // Distinct low-16 mock windows for copy source/destination.
+    for word in 0..0x40u32 {
+        MmioAccess::write32(
+            &mut mapped,
+            pramin(SRC + u64::from(word) * 4),
+            0x1000_0000 | word,
+        );
+    }
+    crate::pascal_mmu::copy_fb_bytes(&mut mapped, DST, SRC, 0x100).unwrap();
+    for word in 0..0x40u32 {
+        assert_eq!(
+            MmioAccess::read32(&mapped, pramin(DST + u64::from(word) * 4)),
+            0x1000_0000 | word
+        );
+    }
+    assert_eq!(MmioAccess::read32(&mapped, pramin(DST + 0x100)), 0);
+    assert_eq!(
+        crate::pascal_mmu::copy_fb_bytes(&mut mapped, DST, SRC, 0),
+        Err(StageFError::Root(7))
+    );
+    assert_eq!(
+        crate::pascal_mmu::copy_fb_bytes(&mut mapped, DST + 1, SRC, 4),
+        Err(StageFError::Root(7))
+    );
+
+    crate::pascal_mmu::write_gr_context_header(&mut mapped, CTX).unwrap();
+    for &(offset, value) in &gr_ctx::CLONED_HEADER_WORDS {
+        assert_eq!(
+            MmioAccess::read32(&mapped, pramin(CTX + u64::from(offset))),
+            value,
+            "offset {offset:#x}"
+        );
+    }
+    assert_eq!(
+        crate::pascal_mmu::write_gr_context_header(&mut mapped, CTX + 2),
+        Err(StageFError::Root(7))
+    );
+
+    let va = pascal_wddm::gr_ctx_va(2).unwrap();
+    let (lo, hi) = gr_ctx::wfi_ptr(va).unwrap();
+    // RAMFC + 0xac is OR-ed with the GR valid bit, preserving other targets.
+    MmioAccess::write32(&mut mapped, pramin(INSTANCE + 0xac), 0x0002_0000);
+    crate::pascal_mmu::write_gr_channel_binding(&mut mapped, INSTANCE, va).unwrap();
+    assert_eq!(MmioAccess::read32(&mapped, pramin(INSTANCE + 0x210)), lo);
+    assert_eq!(MmioAccess::read32(&mapped, pramin(INSTANCE + 0x214)), hi);
+    assert_eq!(
+        MmioAccess::read32(&mapped, pramin(INSTANCE + 0xac)),
+        0x0003_0000
+    );
+    assert_eq!(
+        crate::pascal_mmu::write_gr_channel_binding(&mut mapped, INSTANCE, 0x1001),
+        Err(StageFError::Root(7))
+    );
+    assert_eq!(
+        crate::pascal_mmu::write_gr_channel_binding(&mut mapped, INSTANCE + 1, va),
+        Err(StageFError::Root(7))
+    );
+    unsafe { mapped.unmap() };
+}

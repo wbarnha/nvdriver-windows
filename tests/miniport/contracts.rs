@@ -11060,3 +11060,84 @@ fn pre_gsp_interrupt_routine_routes_message_zero_and_dpc_wakes_completion_event(
         unsafe { ctx.bar0_map.unmap() };
     });
 }
+
+#[test]
+fn pre_gsp_set_root_binds_gr_context_when_persistent_gr_ownership_is_held() {
+    use nv_win_core::gpu::pre_gsp::gr_boot;
+    use nv_win_core::gpu::pre_gsp::gr_ctx;
+    use nv_win_core::gpu::pre_gsp::gr_plan::GrPlan;
+    use nv_win_core::gpu::MmioAccess;
+    use nv_win_core::mmu::pascal_wddm;
+
+    with_adapter(|ctx| {
+        publish_pre_gsp_for_test(ctx, None, 16 << 30);
+        let bar = nv_win_abi::wddm::PciResourceBar {
+            bar_index: 0,
+            flags: 0,
+            physical_address: 0x3000_0000,
+            size: 0x0100_0000,
+        };
+        ctx.bar0_map = unsafe { MappedBar0::map(bar) }.expect("mock BAR0");
+        MmioAccess::write32(&mut ctx.bar0_map, 0x0010_0c80, 0x0020_8001);
+        MmioAccess::write32(&mut ctx.bar0_map, 0x0080_0004, 0x1100_0001);
+        let gr_plan = GrPlan {
+            total_bytes: 0x26c000,
+            golden_ctx_bytes: 0x20_0000,
+            ..GrPlan::EMPTY
+        };
+        let vram = ctx
+            .pre_gsp
+            .allocate_vram(gr_plan.mapped_bytes() + 0x7000, 0x1000)
+            .unwrap();
+        ctx.pre_gsp
+            .retain_gr(
+                gr_plan,
+                vram,
+                gr_boot::MmuState::EMPTY,
+                gr_boot::GrContextSizes {
+                    main: 0x2000,
+                    zcull: 0x1000,
+                    pm: 0x1000,
+                    preempt: 0x1000,
+                },
+                nv_win_core::gpu::gp106_gr_init::Topology::EMPTY,
+                7,
+            )
+            .unwrap();
+        let mut root: DxgkArgSetRootPageTable = unsafe { core::mem::zeroed() };
+        root.segment_offset = 0x1234_5000;
+        root.num_entries = 512;
+        unsafe { dxgk_ddi_set_root_page_table(from_mut(ctx).cast(), &root) };
+        let slot = ctx.pre_gsp.roots()[0];
+        assert!(slot.bound && slot.enabled);
+        assert!(slot.gr_ctx_ready);
+        assert_eq!(slot.gr_ctx_bytes, 0x2000);
+        assert_eq!(slot.gr_ctx_va, pascal_wddm::gr_ctx_va(0).unwrap());
+        assert_ne!(slot.gr_ctx_fb, 0);
+        let table = ctx
+            .pre_gsp
+            .root_tables()
+            .iter()
+            .find(|table| table.used && table.root_pa == 0x1234_5000)
+            .copied()
+            .unwrap();
+        assert_ne!(table.gr_tables_fb, 0);
+        let pr = |address: u64| 0x0070_0000u32 + (address & 0xffff) as u32;
+        let (lo, hi) = gr_ctx::wfi_ptr(slot.gr_ctx_va).unwrap();
+        assert_eq!(
+            MmioAccess::read32(&ctx.bar0_map, pr(slot.instance_fb + 0x210)),
+            lo
+        );
+        assert_eq!(
+            MmioAccess::read32(&ctx.bar0_map, pr(slot.instance_fb + 0x214)),
+            hi
+        );
+        assert_eq!(
+            MmioAccess::read32(&ctx.bar0_map, pr(slot.instance_fb + 0xac)),
+            gr_ctx::RAMFC_GR_VALID
+        );
+        ctx.pre_gsp.unpublish(&mut ctx.bar0_map);
+        assert!(ctx.pre_gsp.is_empty());
+        unsafe { ctx.bar0_map.unmap() };
+    });
+}

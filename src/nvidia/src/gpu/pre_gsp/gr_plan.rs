@@ -31,10 +31,15 @@ pub const GR_PTE_SPAN: u64 = 0x20_0000;
 pub const GR_MMU_BUFFER_BYTES: u32 = 0x2_0000;
 /// Root, PDE2, PDE1 and dual PDE0 pages that precede the small PTE pages.
 pub const GR_PAGE_TABLE_HEADER_PAGES: u64 = 4;
-/// Private GPU virtual base for the pre-GSP GR staging buffers (top 64 GiB of
-/// the 40-bit GP-entry segment, disjoint from the channel window at
-/// `0xFF_E000_0000..0x1_0000_0000`).
-pub const GR_STAGING_VA_BASE: u64 = 0x0000_00f0_0000_0000;
+/// Private GPU virtual base for the pre-GSP GR staging buffers. It lives in
+/// the driver's own PDE2[3] -> PDE1[511] window (the same subtree as the
+/// channel slots) at `0xFF_E020_0000`, so the saved golden image's global
+/// buffer VAs can be mapped identically into every live channel's WDDM root.
+pub const GR_STAGING_VA_BASE: u64 = crate::mmu::pascal_wddm::GR_GLOBAL_VA_BASE;
+/// Fixed golden/MAIN MAIN-context region appended to the staging range and
+/// mapped as the FECS WFI target. Two MiB covers every GP107 FECS context
+/// image and one private 2 MiB per-channel PDE0 slot.
+pub const GR_MAIN_CONTEXT_BYTES: u64 = 0x20_0000;
 /// Pascal physical video-memory address ceiling (`1 << 37`).
 const VRAM_LIMIT: u64 = 1 << 37;
 const VA_LIMIT_40: u64 = 1 << 40;
@@ -77,7 +82,12 @@ pub struct GrPlan {
     pub attrib_bytes: u32,
     pub mmu_write_offset: u64,
     pub mmu_read_offset: u64,
+    /// Staging range holding the instance page, global CBs and hub MMU debug
+    /// buffers (`0x26c000` on GP107).
     pub total_bytes: u64,
+    /// Golden/MAIN GR context region appended at [`Self::golden_ctx_offset`]
+    /// (`0x20_0000` on a real GP10x plan; zero only on partial test plans).
+    pub golden_ctx_bytes: u64,
     pub netlist_bytes: usize,
 }
 
@@ -93,6 +103,7 @@ impl GrPlan {
         mmu_write_offset: 0,
         mmu_read_offset: 0,
         total_bytes: 0,
+        golden_ctx_bytes: 0,
         netlist_bytes: 0,
     };
 
@@ -100,9 +111,25 @@ impl GrPlan {
         self.total_bytes == 0
     }
 
-    /// Number of 2 MiB small-page leaf tables needed for `total_bytes`.
+    /// Byte offset of the golden/MAIN context region from the start of the
+    /// staging lease.
+    pub const fn golden_ctx_offset(&self) -> u64 {
+        self.total_bytes
+    }
+
+    /// Total staging+MAIN bytes mapped by the golden scratch page tables.
+    pub const fn mapped_bytes(&self) -> u64 {
+        self.total_bytes.saturating_add(self.golden_ctx_bytes)
+    }
+
+    /// GPU virtual address of the golden/MAIN context region.
+    pub const fn golden_ctx_va(&self) -> u64 {
+        GR_STAGING_VA_BASE.saturating_add(self.golden_ctx_offset())
+    }
+
+    /// Number of 2 MiB small-page leaf tables needed for [`Self::mapped_bytes`].
     pub fn page_table_pages(&self) -> Option<u64> {
-        page_table_pages(self.total_bytes)
+        page_table_pages(self.mapped_bytes())
     }
 
     /// Bytes of the VRAM page-table block (root/PDE2/PDE1/dual PDE0 plus one
@@ -196,8 +223,14 @@ pub fn plan(pack: &Pack<'_>, chip_id: u32) -> Result<GrPlan, Error> {
     let total_bytes = mmu_read_offset
         .checked_add(u64::from(GR_MMU_BUFFER_BYTES))
         .ok_or(Error::Buffer)?;
-    if total_bytes > 1u64 << 37
+    let mapped_bytes = total_bytes
+        .checked_add(GR_MAIN_CONTEXT_BYTES)
+        .ok_or(Error::Buffer)?;
+    if mapped_bytes > 1u64 << 37
         || total_bytes & (GR_PAGE_BYTES - 1) != 0
+        || GR_STAGING_VA_BASE
+            .checked_add(mapped_bytes)
+            .is_none_or(|end| end > VA_LIMIT_40)
         || GR_STAGING_VA_BASE
             .checked_add(total_bytes)
             .is_none_or(|end| end > VA_LIMIT_40)
@@ -215,6 +248,7 @@ pub fn plan(pack: &Pack<'_>, chip_id: u32) -> Result<GrPlan, Error> {
         mmu_write_offset,
         mmu_read_offset,
         total_bytes,
+        golden_ctx_bytes: GR_MAIN_CONTEXT_BYTES,
         netlist_bytes,
     };
     plan.page_table_bytes().ok_or(Error::Buffer)?;
@@ -371,6 +405,50 @@ pub fn build_page_tables(
     Ok(())
 }
 
+/// Builds the full scratch GR instance/table images from `plan`: maps the
+/// staging range plus the appended golden/MAIN context region, then writes the
+/// FECS WFI pointer (`0x210`/`0x214`) and RAMFC GR target bit (`0xac` bit 16)
+/// into the instance page. The caller must zero the mapped VRAM range, write
+/// the golden header byte `+0x1c = 1` at `instance_fb + golden_ctx_offset()`
+/// and upload both pages before starting FECS.
+pub fn build_golden_page_tables(
+    plan: &GrPlan,
+    instance_fb: u64,
+    tables_fb: u64,
+    instance_page: &mut [u8],
+    tables: &mut [u8],
+) -> Result<(), Error> {
+    if plan.golden_ctx_bytes == 0 {
+        return Err(Error::Buffer);
+    }
+    build_page_tables(
+        instance_fb,
+        instance_fb,
+        tables_fb,
+        plan.mapped_bytes(),
+        instance_page,
+        tables,
+    )?;
+    let (lo, hi) =
+        crate::gpu::pre_gsp::gr_ctx::wfi_ptr(plan.golden_ctx_va()).ok_or(Error::PageTable)?;
+    idx::put_u32(
+        instance_page,
+        crate::gpu::pre_gsp::gr_ctx::WFI_PTR_LO as usize,
+        lo,
+    );
+    idx::put_u32(
+        instance_page,
+        crate::gpu::pre_gsp::gr_ctx::WFI_PTR_HI as usize,
+        hi,
+    );
+    idx::put_u32(
+        instance_page,
+        crate::gpu::pre_gsp::gr_ctx::RAMFC_TARGET as usize,
+        crate::gpu::pre_gsp::gr_ctx::RAMFC_GR_VALID,
+    );
+    Ok(())
+}
+
 /// Checks the FECS (`falcon_id 2`) and GPCCS (`falcon_id 3`) bootloader,
 /// metadata and signature records carried by the container.
 pub fn validate_fecs_and_gpccs(pack: &Pack<'_>) -> Result<(), Error> {
@@ -517,7 +595,12 @@ mod tests {
         assert_eq!(plan.mmu_write_offset, 0x22c000);
         assert_eq!(plan.mmu_read_offset, 0x24c000);
         assert_eq!(plan.total_bytes, 0x26c000);
-        assert_eq!(plan.page_table_bytes(), Some(0x6000));
+        assert_eq!(plan.golden_ctx_offset(), 0x26c000);
+        assert_eq!(plan.golden_ctx_bytes, GR_MAIN_CONTEXT_BYTES);
+        assert_eq!(plan.mapped_bytes(), 0x46c000);
+        assert_eq!(plan.golden_ctx_va(), GR_STAGING_VA_BASE + 0x26c000);
+        assert_eq!(plan.page_table_bytes(), Some(0x7000));
+        assert_eq!(plan.page_table_pages(), Some(3));
         assert_eq!(plan.netlist_bytes, 90_504);
         let cb = plan.global_ctx_buffers();
         assert_eq!(cb.bundle_cb_va, GR_STAGING_VA_BASE + 0x1000);
@@ -528,7 +611,13 @@ mod tests {
         assert_eq!(cb.bundle_cb_va & 0xff, 0);
         assert_eq!(cb.pagepool_va & 0xff, 0);
         assert_eq!(cb.attrib_cb_va & 0xfff, 0);
-        assert!(GR_STAGING_VA_BASE + plan.total_bytes <= 1u64 << 40);
+        assert_eq!(
+            GR_STAGING_VA_BASE,
+            crate::mmu::pascal_wddm::GR_GLOBAL_VA_BASE
+        );
+        assert!(GR_STAGING_VA_BASE + plan.mapped_bytes() <= 1u64 << 40);
+        assert_eq!(GR_STAGING_VA_BASE >> 38 & 0x1ff, 3);
+        assert_eq!((GR_STAGING_VA_BASE >> 29) & 0x1ff, 511);
     }
 
     #[test]
@@ -559,17 +648,26 @@ mod tests {
         assert!(instance[..0x200].iter().all(|&byte| byte == 0));
         assert!(instance[0x210..].iter().all(|&byte| byte == 0));
 
-        // PDE3[0] -> PDE2, PDE2[3] -> PDE1, PDE1[384] -> PDE0.
-        assert_eq!(word(&tables, 0), 0x8_0102);
-        assert_eq!(word(&tables, 0x1000 + 3 * 8), 0x8_0202);
-        assert_eq!(word(&tables, 0x2000 + 384 * 8), 0x8_0302);
-        // PDE0 slots 0 and 1 use only the small-table half.
-        assert_eq!(word(&tables, 0x3000), 0);
-        assert_eq!(word(&tables, 0x3008), 0x8_0402);
-        assert_eq!(word(&tables, 0x3010), 0);
-        assert_eq!(word(&tables, 0x3018), 0x8_0502);
-        for slot in 2..256usize {
-            let at = 0x3000 + slot * 16;
+        // PDE3[0] -> PDE2, PDE2[3] -> PDE1, PDE1[511] -> PDE0; the
+        // private GR global window's PDE0 base is index 1.
+        let walk = mmu_v2_pascal::walk_va(GR_STAGING_VA_BASE).unwrap();
+        assert_eq!((walk.pde3, walk.pde2, walk.pde1, walk.pde0), (0, 3, 511, 1));
+        assert_eq!(word(&tables, walk.pde3 as usize * 8), 0x8_0102);
+        assert_eq!(word(&tables, 0x1000 + walk.pde2 as usize * 8), 0x8_0202);
+        assert_eq!(word(&tables, 0x2000 + walk.pde1 as usize * 8), 0x8_0302);
+        // PDE0 slots 1 and 2 use only the small-table half.
+        let slot_at = |slot: usize| 0x3000 + slot * 16;
+        assert_eq!(word(&tables, slot_at(0)), 0);
+        assert_eq!(word(&tables, slot_at(0) + 8), 0);
+        assert_eq!(word(&tables, slot_at(walk.pde0 as usize)), 0);
+        assert_eq!(word(&tables, slot_at(walk.pde0 as usize) + 8), 0x8_0402);
+        assert_eq!(word(&tables, slot_at(walk.pde0 as usize + 1)), 0);
+        assert_eq!(word(&tables, slot_at(walk.pde0 as usize + 1) + 8), 0x8_0502);
+        for slot in 0..256usize {
+            if slot == walk.pde0 as usize || slot == walk.pde0 as usize + 1 {
+                continue;
+            }
+            let at = slot_at(slot);
             assert_eq!(word(&tables, at), 0);
             assert_eq!(word(&tables, at + 8), 0);
         }
@@ -629,6 +727,83 @@ mod tests {
             Err(Error::PageTable)
         );
         assert!(untouched_instance.iter().all(|&byte| byte == 0x5a));
+        assert!(untouched_tables.iter().all(|&byte| byte == 0x5a));
+    }
+
+    #[test]
+    fn golden_page_tables_map_the_main_context_and_program_the_fecs_wfi_pointer() {
+        const INSTANCE: u64 = 0x1_0000;
+        const TABLES: u64 = 0x80_0000;
+        let plan = GrPlan {
+            total_bytes: 0x26c000,
+            golden_ctx_bytes: GR_MAIN_CONTEXT_BYTES,
+            ..GrPlan::EMPTY
+        };
+        assert_eq!(plan.mapped_bytes(), 0x46c000);
+        assert_eq!(plan.page_table_bytes(), Some(0x7000));
+        let mut instance = [0xa5u8; GR_PAGE_BYTES as usize];
+        let mut tables = vec![0xa5u8; 0x7000];
+        build_golden_page_tables(&plan, INSTANCE, TABLES, &mut instance, &mut tables).unwrap();
+        let u32_at =
+            |bytes: &[u8], at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+        let word =
+            |bytes: &[u8], at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+        // Golden/MAIN VA is the staging base plus the fixed context offset.
+        let (lo, hi) =
+            crate::gpu::pre_gsp::gr_ctx::wfi_ptr(plan.golden_ctx_va()).expect("WFI pointer");
+        assert_eq!(u32_at(&instance, 0x210), lo);
+        assert_eq!(u32_at(&instance, 0x214), hi);
+        assert_eq!(lo, ((GR_STAGING_VA_BASE as u32) + 0x26c000) | 4);
+        assert_eq!(u32_at(&instance, 0xac), 0x1_0000);
+        // The PDB and VA limit still point at the table block and cover 40-bit VAs.
+        assert_eq!(word(&instance, 0x200), 0x0000_0000_0080_0c00);
+        assert_eq!(word(&instance, 0x208), VA_LIMIT - 1);
+        // Third leaf table covers the appended golden/MAIN range.
+        let pages = plan.mapped_bytes().div_ceil(GR_PAGE_BYTES) as usize;
+        let walk = mmu_v2_pascal::walk_va(GR_STAGING_VA_BASE).unwrap();
+        assert_eq!(walk.pde0, 1);
+        // Slots 1, 2 and 3 have small-table pointers at +8; all mapped pages
+        // decode to staging_fb + page * 4 KiB (the golden region starts at
+        // 0x26c000).
+        for index in 0..3usize {
+            let slot = walk.pde0 as usize + index;
+            let pte_page = TABLES + (4 + index) as u64 * 0x1000;
+            assert_eq!(
+                word(&tables, 0x3000 + slot * 16 + 8),
+                ((pte_page >> 12) << 8) | 2,
+                "slot {slot}"
+            );
+        }
+        for page in 0..pages {
+            let table = page / 512;
+            let entry = page % 512;
+            let pte = word(&tables, (4 + table) * 0x1000 + entry * 8);
+            let decoded = mmu::decode_pte(Architecture::Pascal, pte, GR_PAGE_BYTES).unwrap();
+            assert_eq!(decoded.address, INSTANCE + page as u64 * GR_PAGE_BYTES);
+            assert_eq!(decoded.protection, Protection::ReadWriteAtomic);
+            assert!(decoded.cached);
+        }
+        // The golden header word +0x1c=1 lives in the appended region, so the
+        // golden context region starts at INSTANCE + 0x26c000.
+        assert_eq!(plan.golden_ctx_offset(), 0x26c000);
+        assert_eq!(plan.golden_ctx_va(), GR_STAGING_VA_BASE + 0x26c000);
+        // A plan without the MAIN region is refused before touching output.
+        let mut untouched = [0x5au8; GR_PAGE_BYTES as usize];
+        let mut untouched_tables = vec![0x5au8; 0x7000];
+        assert_eq!(
+            build_golden_page_tables(
+                &GrPlan {
+                    total_bytes: 0x26c000,
+                    ..GrPlan::EMPTY
+                },
+                INSTANCE,
+                TABLES,
+                &mut untouched,
+                &mut untouched_tables
+            ),
+            Err(Error::Buffer)
+        );
+        assert!(untouched.iter().all(|&byte| byte == 0x5a));
         assert!(untouched_tables.iter().all(|&byte| byte == 0x5a));
     }
 }

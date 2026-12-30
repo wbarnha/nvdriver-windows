@@ -11,6 +11,7 @@ pub mod engine_plan;
 pub mod falcon;
 pub mod gr;
 pub mod gr_boot;
+pub mod gr_ctx;
 pub mod gr_plan;
 pub mod intr_plan;
 pub mod mc;

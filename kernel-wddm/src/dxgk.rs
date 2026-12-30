@@ -6813,6 +6813,7 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
                 return;
             }
         };
+        let slot = ctx.pre_gsp.root_for_handle(ctx_h).unwrap_or(slot);
         let pages = crate::stage_f::PreGspRuntime::channel_pages(&slot, tables_fb);
         let written =
             crate::pascal_mmu::write_root_shim(&mut ctx.bar0_map, slot.shim_fb, arg.segment_offset)
@@ -6830,6 +6831,40 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
         if !crate::pascal_mmu::flush_posted_writes(&mut ctx.bar0_map) {
             klog::record(b"PreGspRoot", 0, 6, 4, 0);
             return;
+        }
+        // With persistent GR ownership, bind this channel's cloned MAIN
+        // context through the instance WFI pointer and make the private GR
+        // page-table entries visible before the channel is enabled.
+        if ctx.pre_gsp.gr_owned() {
+            if let Err(error) = crate::pascal_mmu::write_gr_channel_binding(
+                &mut ctx.bar0_map,
+                slot.instance_fb,
+                slot.gr_ctx_va,
+            ) {
+                klog::record(
+                    b"PreGspRoot",
+                    0,
+                    u64::from(error.code()),
+                    u64::from(error.detail()),
+                    0,
+                );
+                return;
+            }
+            if !crate::pascal_mmu::flush_posted_writes(&mut ctx.bar0_map) {
+                klog::record(b"PreGspRoot", 0, 6, 8, 0);
+                return;
+            }
+            let mut bar0 = unsafe { crate::pci::RawBar0::of(&raw const ctx.bar0_map) };
+            if let Err(status) = crate::pascal_mmu::flush_all(&mut bar0) {
+                klog::record(
+                    b"PreGspRoot",
+                    0,
+                    6,
+                    u64::from(0x1000u32 | (status.0 as u32 & 0xfff)),
+                    0,
+                );
+                return;
+            }
         }
         {
             let mut bar0 = unsafe { crate::pci::RawBar0::of(&raw const ctx.bar0_map) };
@@ -6903,6 +6938,15 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
             slot.instance_fb,
             u64::from(ctx_h),
         );
+        if ctx.pre_gsp.gr_owned() {
+            klog::record(
+                b"PreGspGrCtx",
+                1,
+                u64::from(slot.channel),
+                slot.gr_ctx_fb,
+                slot.gr_ctx_va,
+            );
+        }
         return;
     }
     if ctx.hw_exec.is_null()

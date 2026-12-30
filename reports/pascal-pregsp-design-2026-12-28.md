@@ -413,15 +413,24 @@ into DMA scratch and reserves/releases the GR VRAM leases without any engine reg
 **Stage E FECS/GPCCS start + golden context landed (`pre_gsp/gr_boot.rs`,
 `pre_gsp/gr_plan.rs`, `[V]` host-mocked, behind chained `Trial\PreGspStageERun`):**
 `gr_plan::plan` appends the two 0x20000 hub MMU debug buffers after the attribute CB
-(`mmu_write_offset = 0x22c000`, `mmu_read_offset = 0x24c000`, aligned `total_bytes = 0x26c000`)
-and `gr_plan::build_page_tables` writes the 4 KiB instance page (Pascal v2 PDB at `+0x200`
-pointing at the table block, 49-bit VA limit at `+0x208`) plus a 6-page table block (PDE3
-root -> PDE2[3] -> PDE1[384] -> dual PDE0 slots 0/1 small-table halves -> two small PTE
-pages) mapping `GR_STAGING_VA_BASE..+0x26c000` to the staging VRAM. `gr_boot::start_fecs_gpccs`
+(`mmu_write_offset = 0x22c000`, `mmu_read_offset = 0x24c000`, staging `total_bytes = 0x26c000`)
+and a fixed 2 MiB golden MAIN context region (`golden_ctx_bytes = 0x200000` at offset
+`0x26c000`, mapped `0x46c000`). Staging and golden/MAIN live in the driver-owned PDE2[3] ->
+PDE1[511] subtree at `GR_STAGING_VA_BASE = 0xFF_E020_0000` (PDE0 index 1; golden/MAIN VA
+`0xFF_E046_C000`, PDE0 index 2), so the golden image's global-buffer VAs map identically into
+every WDDM root. `gr_plan::build_golden_page_tables` writes the 4 KiB instance page (Pascal v2
+PDB at `+0x200` pointing at the table block, 49-bit VA limit at `+0x208`) plus a 7-page table
+block (PDE3 root -> PDE2[3] -> PDE1[511] -> dual PDE0 slots 1/2/3 small-table halves -> three
+small PTE pages) mapping `GR_STAGING_VA_BASE..+0x46c000` to the staging+MAIN VRAM, and writes
+the FECS WFI pointer (`0x210/0x214 = (golden_ctx_va & !0xfff) | 4`) and RAMFC target
+(`0xac = 0x1_0000`). The upload path writes golden header `+0x1c = 1` at
+`instance_fb + golden_ctx_offset()` before FECS golden save. `gr_boot::start_fecs_gpccs`
 clears `FECS_CTXSW_CONTROL` bit 31, clears mailbox 0, starts loaded GPCCS then FECS
 (CPUCTL or alias), waits for mailbox-0 readiness, rejects mailbox-6 `0x16..=0x18`, pushes the
 watchdog (`0x21`, `0x7fffffff`), writes host interrupt enable `0xe0002`, and queries methods
-`0x10`/`0x16`/`0x25`/`0x1a` with a `4 KiB..=12 MiB` validation. `gr_boot::run_gr` also cycles
+`0x10`/`0x16`/`0x25`/`0x1a` with a `4 KiB..=12 MiB` validation. `run_gr` rejects a FECS MAIN
+context size above `main_ctx_capacity` (the fixed 2 MiB golden/MAIN region) with
+`RunError::ContextTooLarge` (detail `0x50`) before the golden save. `gr_boot::run_gr` also cycles
 GR+PFIFO in `PMC_ENABLE`, programs the hub MMU debug-buffer registers and their
 `0x1fac80..` copies to the staging VRAM, runs `gp106_gr_init::init` over `sw_nonctx` (live
 GP107 topology, raster/exception setup, FIFO access), then drives
@@ -430,24 +439,27 @@ golden save, scratch unload, idle) over the mapped instance. `save_mmu_state` /
 `restore_gr_state` snapshot and restore `PMC_ENABLE`, the four hub words and four copies,
 and reset GR+PFIFO so diagnostic runs stop FECS/GPCCS before releasing VRAM.
 `kernel-wddm` adds `GrIo` (BAR0 adapter with latched I/O errors), `stage_e_upload` (DMA
-instance+table build, PRAMIN zero/upload of staging+tables, posted-write flush),
+instance+table build, PRAMIN zero/upload of staging+golden+table images, golden header
+`+0x1c=1`, posted-write flush),
 `stage_e_bringup` (snapshot -> `run_gr` -> unconditional cleanup) and the chained
 `Trial\PreGspStageERun` gate in `run_stage_c_entry`: it is reachable only with Stage C +
 CUpload + CRun + DRun + Stage E + ERun present, runs after a verified SEC2 receipt and
 successful PMU start while the same `FbOwner` still holds the Stage C WPR and Stage D PMU
 leases (avoiding reuse of the live PMU surface), and skips the standalone read-only Stage E
-hook in that case. `PreGspStageE` alone remains read-only and now also reserves the separate
-0x6000 page-table lease (`PreGspGr` total `0x26c000`). Logs: `PreGspGrRun` tag 1 success
+hook in that case. `PreGspStageE` alone remains read-only and reserves the mapped `0x46c000`
+staging+golden lease plus the separate `0x7000` page-table lease (`PreGspGr` still logs the
+staging total `0x26c000`). Logs: `PreGspGrRun` tag 1 success
 `[main | zcull<<32, pm | preempt<<32, step | gpc<<8 | tpc<<16 | rop<<24]`, tag 2 golden
 failure `[status | step<<32, fecs_mailbox0 | gr_status<<32, unload_failed]`, tag 3 setup/run
 error `[17, detail, 0]` (`ERR_GR_RUN = 17`), tag 4 cleanup/restore error `[detail, 0, 0]`
-(the staging leases are not released when cleanup fails). Host tests: core `gr_boot` 5
-(mock GP107 sequence, invalid inputs, mailbox-6/size rejection, real-container netlist, MMU
-snapshot/restore) + `gr_plan` 3 (including the page-table builder); miniport `pregsp` 11
-including the real-container prepare with table lease. Still host-mocked only:
-golden-context persistence for a live WDDM channel or silicon validation; the diagnostic
-cleanup deliberately resets GR and discards the golden context. `Trial\PreGspStageERun` is
-not approved for the dock. Validation: `target\validate-after-pascal-gr-bringup.log` ALL 6/6
+(the leases are not released when cleanup fails). Host tests: core `gr_boot` 5
+(mock GP107 sequence, invalid inputs, mailbox-6/size/over-capacity rejection, real-container
+netlist, MMU snapshot/restore) + `gr_plan` 4 (including the page-table and golden-MAIN
+builders) + `gr_ctx` 2; miniport `pregsp` 11 including the real-container prepare with mapped
+golden+MAIN and table leases. Still host-mocked only: execution on a live WDDM channel with
+persistent golden/per-channel contexts or silicon validation; the diagnostic cleanup
+deliberately resets GR and discards the golden context. `Trial\PreGspStageERun` is not
+approved for the dock. Validation: `target\validate-after-pascal-gr-bringup.log` ALL 6/6
 gates passed; workspace lib 6128 passed / 164 ignored, miniport 485 passed, `.sys` 832,000
 bytes SHA-256 `51df19a0e7bfd68e618f1a877cb5ba70836aac420e33e04bb609de75ac4e7191`, largest
 stack 888 B, 0 SIMD.
@@ -515,37 +527,96 @@ stack 888 B, 0 SIMD.
 **Persistent GR/golden-context ownership landed (`kernel-wddm/src/stage_f.rs`,
 `pregsp.rs`, `dxgk.rs`, `[V]` host-mocked, behind `Trial\PreGspGrOwn` on top of
 `Trial\PreGspPublish`):** `PreGspRuntime` gains `GrOwner`: one combined persistent
-VRAM lease (`0x26c000` staging + `0x6000` page tables = `0x272000`, 4 KiB
-aligned) holding the GR instance/global context buffers/hub MMU debug buffers
-followed contiguously by the Pascal page-table block, plus the saved `MmuState`,
-context sizes, topology and golden step. `pregsp::gr_plan_and_netlist` shares
-the GP10x role/FECS/GPCCS/netlist validation and decode with Stage E;
+VRAM lease (`0x46c000` mapped staging+golden+MAIN plus `0x7000` page tables =
+`0x473000`, 4 KiB aligned) holding the GR instance/global context buffers/hub MMU
+debug buffers followed contiguously by the fixed 2 MiB golden MAIN context region
+and the Pascal page-table block, plus the saved `MmuState`, context sizes,
+topology and golden step. `pregsp::gr_plan_and_netlist` shares the GP10x
+role/FECS/GPCCS/netlist validation and decode with Stage E;
 `pregsp::enable_gr_ownership` loads the staged `pascal_gp10x.bin`, reserves the
 lease from the published `PreGspRuntime::allocate_vram`, builds and PRAMIN-uploads
-the instance and page tables over the combined zeroed range (posted flush), saves
-the PMC/hub snapshot, and runs `gr_boot::run_gr` (GR+PFIFO cycle, hub MMU debug
-buffers, `gp106_gr_init::init`, GPCCS then FECS start, context-size discovery and
-golden-context creation). On success it calls `PreGspRuntime::retain_gr` and
-does **not** call `restore_gr_state`: FECS/GPCCS and the golden context stay
-owned until unpublish. On failure it restores the saved MMU state (resetting
-GR/PFIFO), releases the lease when cleanup succeeded, logs `PreGspGrOwn` tag 0
-(`ERR_GR_OWN = 18`), optional golden diagnostics tag 3 and cleanup tag 4, and
-`pre_gsp_publish` logs `PreGspPub` code 12, unpublishes and returns Code 43
-(fail closed). `PreGspRuntime::unpublish` restores the saved `MmuState` before
-dropping the owner (cleanup failure logs `PreGspGrOwn` tag 4). Logs:
-`PreGspGrOwn` tag 1 `[1, instance_fb, total_bytes | table_bytes<<32,
-golden_step | gpc<<8 | tpc<<16 | rop<<24]`, tag 2 `[2, main | zcull<<32,
-pm | preempt<<32, 0]`, tag 3 `[status | step<<32, fecs_mailbox0 |
+the instance, golden/MAIN page tables and header `+0x1c=1` over the combined
+zeroed range (posted flush), saves the PMC/hub snapshot, and runs `gr_boot::run_gr`
+(GR+PFIFO cycle, hub MMU debug buffers, `gp106_gr_init::init`, GPCCS then FECS
+start, context-size/capacity discovery and golden-context creation). On success it
+calls `PreGspRuntime::retain_gr` and does **not** call `restore_gr_state`:
+FECS/GPCCS and the golden context stay owned until unpublish. On failure it
+restores the saved MMU state (resetting GR/PFIFO), releases the lease when cleanup
+succeeded, logs `PreGspGrOwn` tag 0 (`ERR_GR_OWN = 18`), optional golden
+diagnostics tag 3 and cleanup tag 4, and `pre_gsp_publish` logs `PreGspPub` code
+12, unpublishes and returns Code 43 (fail closed). `PreGspRuntime::unpublish`
+restores the saved `MmuState` before dropping the owner (cleanup failure logs
+`PreGspGrOwn` tag 4). Logs: `PreGspGrOwn` tag 1 `[1, instance_fb, staging_bytes
+| table_bytes<<32, golden_step | gpc<<8 | tpc<<16 | rop<<24]` (staging `0x26c000`,
+table block `0x7000`), tag 2 `[2, main | zcull<<32, pm | preempt<<32, 0]`, tag 5
+`[golden_fb, golden_va, capacity]`, tag 3 `[status | step<<32, fecs_mailbox0 |
 gr_status<<32, unload_failed]`, tag 4 `[detail, 0, 0]`, tag 0 `[18, detail, 0,
-0]`. Host tests: miniport `stage_f` retain/unpublish MMU restore and invalid
-lease release, and env-gated `pregsp::gr_own_prepare_reserves_combined_lease_and_uploads_tables`
-(real container combined lease + PRAMIN upload). Still host-mocked only:
-per-channel GR context creation over this persistent golden context and live
-silicon verification remain open; `Trial\PreGspGrOwn` requires
-`Trial\PreGspPublish` and is not approved for the dock. Validation:
-`target\validate-after-pascal-gr-own.log` ALL 6/6 gates passed; workspace lib
-6138 passed / 164 ignored, miniport 494 passed, `.sys` 845,824 bytes SHA-256
+0]` (a MAIN image over the 2 MiB region reports `RunError::ContextTooLarge` detail
+`0x50`; a latched bus failure adds `1 << 31 | (status & 0x7fff)` to the detail). `PreGspGrRun` tag 3 also
+carries detail `0x50` for that capacity rejection. Host tests: miniport `stage_f`
+retain/unpublish MMU restore and invalid lease release, and env-gated
+`pregsp::gr_own_prepare_reserves_combined_lease_and_uploads_tables` (real
+container combined lease + PRAMIN upload of instance, golden/MAIN page tables and
+`+0x1c` header). Validation: `target\validate-after-pascal-gr-own.log` ALL 6/6
+gates passed; workspace lib 6138 passed / 164 ignored, miniport 494 passed, `.sys`
+845,824 bytes SHA-256
 `7816e4a05250ae1eeb4417b250d7e7b19ade58d608277e99b3618c5b6e4214c5`, largest
+stack 888 B, 0 SIMD.
+
+**Per-channel GR MAIN context creation over the persistent golden owner landed
+(`src/nvidia/src/gpu/pre_gsp/gr_ctx.rs`, `gr_plan.rs`, `gr_boot.rs`,
+`src/nvidia/src/mmu/pascal_wddm.rs`, `kernel-wddm/src/pascal_mmu.rs`,
+`stage_f.rs`, `dxgk.rs`, `[V]` host-mocked, behind `Trial\PreGspGrOwn` + `Trial\PreGspPublish`):**
+`gr_ctx.rs` holds the pure GP107 rules: `MainContext::new(va, main_bytes)` accepts
+4-byte-multiple FECS MAIN sizes `[4 KiB, 2 MiB]` rounded up to 4 KiB pages,
+`wfi_ptr(va)` encodes `(va & !0xfff) | 4` and `(va >> 32) & 0xff` for the 40-bit
+GP-entry segment, and `CLONED_HEADER_WORDS` patches a cloned golden image at
+`+0x10/+0x14/+0x18 = 0`, `+0x1c = 1`, `+0x20/+0x28/+0x2c = 0`, `+0x84 = 0`
+(compute WFI), `+0xf4/+0xf8 = 0` while keeping the saved global-buffer VAs
+unchanged. `pascal_wddm` reserves the private GR windows in the driver's own
+PDE2[3] -> PDE1[511] subtree: `GR_GLOBAL_VA_BASE = CHANNEL_VA_BASE + 0x20_0000`
+(PDE0 index 1, two 2 MiB leaf tables, max `GR_GLOBAL_BYTES = 4 MiB`) for the
+staging/global contexts, and `GR_CTX_VA_BASE = CHANNEL_VA_BASE + 0x0400_0000`
+(PDE0 index 32, stride 2 MiB, eight slots `GR_CTX_VA_BASE + 2 MiB * channel`) for
+per-channel MAIN contexts. Each root table set gains an auxiliary block of
+`GR_ROOT_TABLE_PAGES = 10` / `GR_ROOT_TABLE_BYTES = 0xA000` (two global PTE
+pages + one PTE page per channel slot), allocated with the root set and released
+with it. `pascal_mmu::write_gr_root_tables` zeroes the aux block, maps the
+`0x26c000` staging range from the persistent GR lease at `GR_GLOBAL_VA_BASE`
+through PDE0 small-table half entries 1/2, and zeros/installs the per-root table
+entries through PRAMIN under `PRAMIN_LOCK`; `map_gr_context` / `clear_gr_context`
+install and remove a channel's PTE page/PDE0 entry (slot `32 + channel`);
+`copy_fb_bytes` clones the FECS-saved golden image; `write_gr_context_header`
+patches the cloned header words; `write_gr_channel_binding` commits the instance
+WFI pointer `0x210/0x214` and read-modify-writes `RAMFC + 0xac |= 0x1_0000`
+(preserving other target bits). `PreGspRuntime::ensure_channel` allocates the
+per-channel MAIN lease (`gr_ctx_fb/gr_ctx_bytes/gr_ctx_va/gr_ctx_ready` on
+`RootSlot`) while GR is owned; `attach_root` -> `prepare_gr_channel_locked`
+allocates the per-root aux block on first use, writes the global mappings, clones
+the golden image into the channel buffer, patches the header, and maps the
+context; a second context on the same WDDM root shares the root/aux block and
+gets its own leaf page and lease. `DxgkDdiSetRootPageTable` after
+`write_channel` + posted flush binds `write_gr_channel_binding`, flushes posted
+writes, and runs the global Pascal TLB invalidate (`pascal_mmu::flush_all`) before
+CCSR bind/enable; a failure logs `PreGspRoot` code 6 detail 7/8 (or
+`0x1000 | NvStatus` on flush failure) and returns without enabling the channel.
+Success logs `PreGspGrCtx` tag 1 `[channel, gr_ctx_fb, gr_ctx_va]`.
+`detach_root_of_slot` clears the GR context mapping; the last root user clears
+the root PDE2 entry and releases both the 12 KiB base table set and the `0xA000`
+aux block; `release_root` clears/returns the per-channel MAIN lease; `unpublish`
+restores the saved MMU state before dropping the owner. Host tests: core
+`gr_ctx` 2, `pascal_wddm` 14, `gr_plan` 4, `gr_boot` 5; miniport 498 total
+including `pascal_mmu` GR root/context table and clone/header/binding PRAMIN
+tests, `stage_f::gr_owned_channel_clones_maps_and_releases_its_main_context`
+(per-channel leases, shared root aux block, release restores free ranges),
+`contracts::pre_gsp_set_root_binds_gr_context_when_persistent_gr_ownership_is_held`,
+and env-gated real-container `gr_own_prepare`. Still host-mocked only: no silicon
+run has bound a cloned per-channel GR context; `Trial\PreGspGrOwn`,
+`Trial\PreGspPublish`, `Trial\PreGspIntr`, `Trial\PreGspStageE` and
+`Trial\PreGspStageERun` are not approved for the dock. Validation:
+`target\validate-after-pascal-gr-ctx.log` ALL 6/6 gates passed; workspace lib
+6142 passed / 164 ignored, miniport 498 passed, `.sys` 856,576 bytes SHA-256
+`0eb0b334f5bb44f774c901033258a781aa4533380ca83abf0e3f0b1948e59df1`, largest
 stack 888 B, 0 SIMD.
 
 ### Stage F - WDDM adapter publication
@@ -675,18 +746,22 @@ is stored in `ctx.rm_server.engines` so admin/UMD engine queries see the real PT
 `gr_plan::plan(pack, chip_id)` validates the GP10x roles, FECS/GPCCS records and netlist,
 derives the GP106/GP10x family global context buffer sizes (`bundle 0x3000`, `pagepool
 0x20000`, `attribute 0x207c00`), lays out the 4 KiB instance page, the three global context
-buffers and the two 0x20000 hub MMU debug buffers contiguously (`total 0x26c000`) and assigns
-GPU virtual addresses under `GR_STAGING_VA_BASE = 0x0000_00f0_0000_0000` (below the 40-bit
-GP-entry limit and disjoint from the channel window); its separate 6-page Pascal page-table
-block (`0x6000`) maps that VA range to the staging VRAM. `kernel-wddm` adds
+buffers and the two 0x20000 hub MMU debug buffers contiguously (staging `total 0x26c000`) plus
+the fixed 2 MiB golden MAIN context region (`golden_ctx_bytes = 0x200000` at offset
+`0x26c000`; mapped `0x46c000`), and assigns GPU virtual addresses in the driver-owned
+PDE2[3] -> PDE1[511] subtree at `GR_STAGING_VA_BASE = 0xFF_E020_0000` (golden/MAIN VA
+`0xFF_E046_C000`, below the 40-bit GP-entry limit and disjoint from the channel window); its
+7-page Pascal page-table block (`0x7000`) maps the `0x46c000` range and programs the FECS WFI
+pointer/RAMFC target. `kernel-wddm` adds
 `pre_gsp_engine_discovery` (pool-owned `EngineCache<16>`/`Topology`, never on the kernel stack),
-`stage_e_prepare` (real container netlist decode into DMA scratch, the GR staging VRAM lease
-and the page-table lease, released on unwind) and the read-only `Trial\PreGspStageE` hook
+`stage_e_prepare` (real container netlist decode into DMA scratch, the mapped `0x46c000`
+staging+golden VRAM lease and the `0x7000` page-table lease, released on unwind) and the
+read-only `Trial\PreGspStageE` hook
 `run_stage_e_entry` logging `PreGspGr` tag 2 `[vram_address, total_bytes, bundle_bytes |
 attrib_bytes << 32]` (tag 3 `[code, detail, 0]`, tags 0/1 load/parse errors). The linked
 FECS/GPCCS start + PGRAPH init/golden-context path and its chained `Trial\PreGspStageERun`
 logging are described in the Stage E paragraph below. Host tests: core `engine_plan` 2 +
-`gr_plan` 3 + `gr_boot` 5; miniport `pregsp` 11 including GP104-topology-to-inventory
+`gr_plan` 4 + `gr_boot` 5 + `gr_ctx` 2; miniport `pregsp` 11 including GP104-topology-to-inventory
 discovery and real-container Stage E prepare (init-list lengths 2,472/7,680/6,216/12,288 B,
 staging + table lease release). Still host-mocked only: `Trial\PreGspStageE` is a read-only
 diagnostic, the `Trial\PreGspStageERun` engine sequence is not approved for the dock, and
@@ -761,20 +836,21 @@ fences to faulted. A PRAMIN spinlock serializes the shared `0x1700` window acros
 setup, DISPATCH submissions and poller reads; `PreGspRuntime` uses a state spinlock plus a
 mapped `RootPage` handle so `MmMapIoSpace*` is never called under a spinlock. Submission
 pushbuffers must live below the Pascal 40-bit GP-entry VA limit (a higher VA fails closed as
-a faulted fence); per-channel GR context creation over the persistent golden context is still
-required before hardware executes the runlist. `gp106_bootstrap::Heap::release_range` /
+a faulted fence); per-channel GR context creation over the persistent golden context is now
+host-tested (see the per-channel GR paragraph above) but still must be verified on silicon
+before hardware is expected to execute the runlist. `gp106_bootstrap::Heap::release_range` /
 `FbOwner::release_range` allow range release without long-lived tokens. Still open for live
-Stage F: per-channel GR context creation over the host-tested persistent FECS/GPCCS/golden
-ownership (`Trial\PreGspGrOwn`) and silicon verification of that path and the host-tested
-interrupt path (PTOP/FIFO engine discovery, the Stage E netlist/GR buffer plan,
-`pre_gsp::intr_plan` and kernel `pregsp_intr` are host-tested behind `Trial\PreGspIntr`;
-channels are published on runlist 0 and the completion worker can be woken by
-GR/CE/PMU/FECS hardware interrupts, with the `GP_GET` timeout poll retained only as a
-lost-edge fallback), per-PDB targeted TLB invalidation for the WDDM channels, 2 MiB Pascal
-big pages, WPR/display ranges excluded from the Windows segment, live verification of the
-Pascal BAR1 host-aperture table owner / host-aperture DDIs (host-tested), and a non-zero GPU
-UUID; `Trial\PreGspPublish`, `Trial\PreGspGrOwn` and `Trial\PreGspIntr` are host-tested only
-and must not be enabled on the dock until the hardware test plan's prerequisite stages are
+Stage F: silicon verification of the host-tested per-channel GR context binding/execution over
+the persistent FECS/GPCCS/golden ownership (`Trial\PreGspGrOwn`), the host-tested interrupt
+path (PTOP/FIFO engine discovery, the Stage E netlist/GR buffer plan, `pre_gsp::intr_plan`
+and kernel `pregsp_intr` behind `Trial\PreGspIntr`; channels are published on runlist 0 and
+the completion worker can be woken by GR/CE/PMU/FECS hardware interrupts, with the `GP_GET`
+timeout poll retained only as a lost-edge fallback), per-PDB targeted TLB invalidation for
+the WDDM channels, 2 MiB Pascal big pages, WPR/display ranges excluded from the Windows
+segment, live verification of the Pascal BAR1 host-aperture table owner / host-aperture DDIs
+(host-tested), and a non-zero GPU UUID; `Trial\PreGspPublish`, `Trial\PreGspGrOwn`,
+`Trial\PreGspIntr`, `Trial\PreGspStageE` and `Trial\PreGspStageERun` are host-tested only and
+must not be enabled on the dock until the hardware test plan's prerequisite stages are
 reviewed.
 
 ## 4. Stage gates and logging
@@ -804,14 +880,16 @@ or `[0, ERR_SEC2, detail, 0]`), `PreGspMem` (Stage F memory
 plan `[1, fb_bytes, reference_local_span, reference_division_own]` or `[0, code, detail,
 0]`), and `PreGspSeg` (Stage F provisional segment preview `[1, local_bytes,
 aperture_bytes, flags]` or `[0, code, detail, 0]`). `Trial\PreGspStageE` adds `PreGspGr` tag 2
-`[vram_address, total_bytes, bundle_bytes | attrib_bytes << 32]` (tag 0 load status, tag 1
-parse error, tag 3 `[code, detail, 0]` preparation failure `ERR_GR = 16`).
+`[vram_address, total_bytes, bundle_bytes | attrib_bytes << 32]` (staging `total_bytes` stays
+`0x26c000`; the lease is `0x46c000` mapped + `0x7000` tables; tag 0 load status, tag 1 parse
+error, tag 3 `[code, detail, 0]` preparation failure `ERR_GR = 16`).
 With the chained `Trial\PreGspStageERun` gate (Stage C + CUpload + CRun + DRun + Stage E +
 ERun all present), the Stage C entry runs `PreGspGrRun` after verified SEC2 + PMU start:
 tag 1 `[main | zcull<<32, pm | preempt<<32, golden_step | gpc<<8 | tpc<<16 | rop<<24]`, tag 2
 golden failure `[status | step<<32, fecs_mailbox0 | gr_status<<32, unload_failed]`, tag 3
 `[17, detail, 0]` (`ERR_GR_RUN = 17`; 0x10 no verified SEC2, 0x11 PMU start failed, 0x12
-chained gate absent), tag 4 `[detail, 0, 0]` cleanup/restore failure (staging leases left
+chained gate absent, 0x50 FECS MAIN context exceeds the 2 MiB golden/MAIN region), tag 4
+`[detail, 0, 0]` cleanup/restore failure (staging leases left
 unreleased). With
 `Trial\PreGspPublish` also present: `PreGspEng` `[1, hardware_count, mask_lo, mask_hi]` or
 failure `[0, 15, detail, 0]` (`ERR_ENGINE = 15`; detail 1-6 cache state, `0x10` topology
@@ -823,10 +901,13 @@ hardware enable: `[1, nonstall_mask, stall_mask, rearm_code]` or `[0, code, 0, 0
 `PreGspIntrTop` `[flags, slots | stuck<<32, pgraph | pgraph_after<<32, parked | foreign<<32]`,
 `PreGspIntrSrc` `[fecs_host, fecs_falcon | gpccs_falcon<<32, pmu_status, pmu_pending]` (both
 capped at 64 records per start), `PreIntrNoS` when the synchronized switch falls back direct, `PreGspGrOwn` (persistent GR
-ownership: tag 1 `[1, instance_fb, total_bytes | table_bytes<<32, golden_step | gpc<<8 |
-tpc<<16 | rop<<24]`, tag 2 `[2, main | zcull<<32, pm | preempt<<32, 0]`, tag 3 `[status |
-step<<32, fecs_mailbox0 | gr_status<<32, unload_failed]`, tag 4 `[detail, 0, 0]` cleanup,
-tag 0 `[18, detail, 0, 0]`; `ERR_GR_OWN = 18`), `PreGspPub` (publication result `[1,
+ownership: tag 1 `[1, instance_fb, staging_total | table_bytes<<32, golden_step | gpc<<8 |
+tpc<<16 | rop<<24]` with staging `0x26c000` and table block `0x7000` for the `0x473000`
+combined lease, tag 2 `[2, main | zcull<<32, pm | preempt<<32, 0]`, tag 5 `[golden_fb,
+golden_va, capacity]` with capacity `0x200000`, tag 3 `[status | step<<32, fecs_mailbox0 |
+gr_status<<32, unload_failed]`, tag 4 `[detail, 0, 0]` cleanup, tag 0 `[18, detail, 0, 0]`;
+`ERR_GR_OWN = 18`, detail `0x50` when the FECS MAIN context exceeds the 2 MiB golden/MAIN
+region), `PreGspPub` (publication result `[1,
 fb_bytes, local_bytes, aperture_bytes]` or `[0, code, detail, 0]` with code 4 not published /
 5 VRAM reserve / 6 root shim / 7 BAR1 host-aperture/USERD binding / 8 channel submission /
 9 runlist submission / 10 engine discovery / 11 interrupt route configure / 12 persistent GR
@@ -839,7 +920,10 @@ without a host aperture; restore failure `[0, previous_block, previous_userd, 0]
 `HostApUnmap` (first 24 calls: `[first_aperture_page, count, 0, 0]`) and
 `HostApMapErr`/`HostApUnmapErr` on a rejected run or BAR1 invalidate failure,
 `PreGspRoot` (per-context root shim result `[1, h_context, root_pa, shim_fb]` or
-`[0, code, detail, 0]`), `PreGspRunlist` (success `[1, entries, runlist_fb, 0]`, failure
+`[0, code, detail, 0]`; with GR ownership, GR context copy/header/map failures log code 6
+detail 7/8, and a TLB flush failure logs code 6 detail `0x1000 | low12(NvStatus)`),
+`PreGspGrCtx` (with `Trial\PreGspGrOwn`: tag 1 `[channel, gr_ctx_fb, gr_ctx_va]` on a
+published SetRootPageTable), `PreGspRunlist` (success `[1, entries, runlist_fb, 0]`, failure
 `[0, code<<32 | detail, 0, 0]`), `PreGspSub` (success `[1, fence<<32 | channel, put, va]`,
 zero-length `[2, fence<<32 | channel, 0, 0]`, failure `[0, code<<32 | detail, fence, va]`),
 `PreGspChan` (channel bind `[1, channel, instance_fb, h_context]`, unbind/release `[0,

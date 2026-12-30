@@ -61,6 +61,28 @@ pub const CHANNEL_PDE1_ENTRY_OFFSET: u64 =
     CHANNEL_PDE1_PAGE_OFFSET + (CHANNEL_PDE1_INDEX as u64) * 8;
 pub const CHANNEL_PDE0_SMALL_ENTRY_OFFSET: u64 =
     CHANNEL_PDE0_PAGE_OFFSET + (CHANNEL_PDE0_INDEX as u64) * 16 + 8;
+/// Private GR global-context VA window inside the same PDE2[3] -> PDE1[511]
+/// subtree as the channel slots: `CHANNEL_VA_BASE + 0x20_0000` (PDE0 index 1),
+/// two 2 MiB leaf pages for the 0x26c000 staging range. Keeping the saved
+/// golden image's global-buffer VAs in this driver-owned subtree lets every
+/// live channel map them at the identical VAs.
+pub const GR_GLOBAL_VA_BASE: u64 = CHANNEL_VA_BASE + 0x20_0000;
+/// Small 4 KiB leaf pages covering `GR_GLOBAL_VA_BASE` (PDE0 indices 1 and 2).
+pub const GR_GLOBAL_PTE_PAGES: u64 = 2;
+/// Maximum mapped global-context range (4 MiB, covering the `0x26c000` plan).
+pub const GR_GLOBAL_BYTES: u64 = GR_GLOBAL_PTE_PAGES * 0x20_0000;
+/// Per-channel GR MAIN context VA base (PDE0 index 32) inside the same
+/// driver-owned subtree; each channel gets one 2 MiB leaf table.
+pub const GR_CTX_VA_BASE: u64 = CHANNEL_VA_BASE + 0x0400_0000;
+/// One 2 MiB PDE0 slot per channel context.
+pub const GR_CTX_STRIDE: u64 = 0x20_0000;
+/// Per-channel GR context slots (equal to the eight CCSR channel slots).
+pub const GR_CTX_SLOTS: u16 = crate::fifo::pascal_channel::USERD_SLOTS as u16;
+/// Auxiliary per-root GR table block: two global leaf tables plus one leaf
+/// table per channel slot. All live in the same persistent VRAM owner as the
+/// root's base 12 KiB channel table set.
+pub const GR_ROOT_TABLE_PAGES: u64 = GR_GLOBAL_PTE_PAGES + GR_CTX_SLOTS as u64;
+pub const GR_ROOT_TABLE_BYTES: u64 = GR_ROOT_TABLE_PAGES * PAGE_BYTES;
 const PAGE_BYTES: u64 = 4096;
 const SPARSE_PTE: u64 = 8;
 const _: () = {
@@ -69,6 +91,18 @@ const _: () = {
     assert!((CHANNEL_VA_BASE >> 29) & 0x1ff == CHANNEL_PDE1_INDEX as u64);
     assert!((CHANNEL_VA_BASE >> 21) & 0xff == CHANNEL_PDE0_INDEX as u64);
     assert!((CHANNEL_VA_BASE >> 12) & 0x1ff == 0);
+    assert!(GR_CTX_SLOTS == 8);
+    assert!((GR_GLOBAL_VA_BASE >> 47) & 3 == 0);
+    assert!((GR_GLOBAL_VA_BASE >> 38) & 0x1ff == CHANNEL_PD2_INDEX as u64);
+    assert!((GR_GLOBAL_VA_BASE >> 29) & 0x1ff == CHANNEL_PDE1_INDEX as u64);
+    assert!((GR_GLOBAL_VA_BASE >> 21) & 0xff == 1);
+    assert!((GR_CTX_VA_BASE >> 47) & 3 == 0);
+    assert!((GR_CTX_VA_BASE >> 38) & 0x1ff == CHANNEL_PD2_INDEX as u64);
+    assert!((GR_CTX_VA_BASE >> 29) & 0x1ff == CHANNEL_PDE1_INDEX as u64);
+    assert!((GR_CTX_VA_BASE >> 21) & 0xff == 32);
+    assert!(GR_GLOBAL_VA_BASE + GR_GLOBAL_BYTES <= GR_CTX_VA_BASE);
+    assert!(GR_CTX_VA_BASE + GR_CTX_SLOTS as u64 * GR_CTX_STRIDE <= 1u64 << 40);
+    assert!(GR_ROOT_TABLE_PAGES == 10);
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -339,6 +373,69 @@ pub fn channel_slot_ptes(
         userd_address: pte_page + offset + 8,
         userd_word,
     })
+}
+
+/// GPU virtual address of channel `channel`'s private GR MAIN context slot
+/// (`GR_CTX_VA_BASE + channel * 2 MiB`), or `None` past the eight slots.
+pub const fn gr_ctx_va(channel: u16) -> Option<u64> {
+    if channel >= GR_CTX_SLOTS {
+        None
+    } else {
+        Some(GR_CTX_VA_BASE + channel as u64 * GR_CTX_STRIDE)
+    }
+}
+
+/// PDE0 slot inside the private PDE1[511] window for the `index`-th 2 MiB GR
+/// global-context leaf table (`GR_GLOBAL_VA_BASE` starts at PDE0 index 1).
+pub const fn gr_global_pde0_slot(index: u64) -> Option<u32> {
+    if index >= GR_GLOBAL_PTE_PAGES {
+        None
+    } else {
+        Some(1 + index as u32)
+    }
+}
+
+/// PDE0 slot inside the private PDE1[511] window for channel `channel`'s GR
+/// MAIN context leaf table (`GR_CTX_VA_BASE` starts at PDE0 index 32).
+pub const fn gr_context_pde0_slot(channel: u16) -> Option<u32> {
+    if channel >= GR_CTX_SLOTS {
+        None
+    } else {
+        Some(32 + channel as u32)
+    }
+}
+
+/// Absolute VRAM address of global-context leaf table `index` inside the
+/// auxiliary per-root GR table block at `gr_tables_fb`.
+pub const fn gr_global_pte_page(gr_tables_fb: u64, index: u64) -> Option<u64> {
+    if gr_tables_fb == 0 || gr_tables_fb & (PAGE_BYTES - 1) != 0 || index >= GR_GLOBAL_PTE_PAGES {
+        None
+    } else {
+        Some(gr_tables_fb + index * PAGE_BYTES)
+    }
+}
+
+/// Absolute VRAM address of channel `channel`'s context leaf table inside the
+/// auxiliary per-root GR table block at `gr_tables_fb`.
+pub const fn gr_context_pte_page(gr_tables_fb: u64, channel: u16) -> Option<u64> {
+    if gr_tables_fb == 0 || gr_tables_fb & (PAGE_BYTES - 1) != 0 || channel >= GR_CTX_SLOTS {
+        None
+    } else {
+        Some(gr_tables_fb + (GR_GLOBAL_PTE_PAGES + channel as u64) * PAGE_BYTES)
+    }
+}
+
+/// Pascal v2 PDE0 small-table word pointing at `pte_page` (4 KiB aligned) in
+/// video memory. Writes into the high 8 bytes of the dual PDE0 entry.
+pub fn gr_pde0_small_entry(pte_page: u64) -> Result<u64, Error> {
+    let (_, small) = encode_dual(None, Some((pte_page, PdeAperture::VideoMemory)))?;
+    Ok(small)
+}
+
+/// Pascal v2 4 KiB video-memory leaf PTE (`READ_WRITE_ATOMIC`, cached) used for
+/// the per-root GR global and per-channel MAIN context mappings.
+pub fn gr_leaf_pte(phys: u64) -> Result<u64, Error> {
+    encode_leaf(phys, PAGE_BYTES, LeafAperture::Video, false, true)
 }
 
 /// Pascal BAR1 64 KiB big-page size and the 4 KiB page used by the driver's
