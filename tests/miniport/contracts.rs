@@ -5627,9 +5627,10 @@ fn pre_gsp_driver_allocations_never_intersect_a_reservation() {
             MmioAccess::write32(&mut mapped, 0x0012_006c, 2);
             MmioAccess::write32(&mut mapped, 0x0010_0cd0, 7);
             MmioAccess::write32(&mut mapped, 0x0010_0cd4, 5);
-            // A VGA workspace 768 KiB below the top gives the largest reserved
-            // region stock accepts, a 0x330000 display reservation.
-            let vga = (((fb - 0xc_0000) >> 16) as u32) << 8 | 0x8;
+            // A VGA workspace 576 KiB below the top, with the 256 KiB console
+            // maximum, gives the largest reserved region stock accepts: a
+            // 0x330000 display reservation.
+            let vga = (((fb - 0x9_0000) >> 16) as u32) << 8 | 0x8;
             MmioAccess::write32(&mut mapped, 0x0061_9f04, vga);
             let display = (fb - 0x33_0000, fb);
             // A POST framebuffer overlapping that reservation from below.
@@ -5742,10 +5743,11 @@ fn pre_gsp_stage_f_excludes_post_display_console_range_and_fails_closed() {
         color_format: 22,
         physical_address: BAR1_PA + 0x0100_0000,
     };
-    // Display prefix 0x10000 + BAR1/BAR2 blocks + BAR2 levels with zero
-    // hidden window: pre-init 0x26000 -> 0x30000 reserved region, plus the
-    // 4-head ISO heap 0x240000 = 0x270000.
-    let internal = 0x27_0000u64;
+    // EVO display prefix 0x8000 + BAR1/BAR2 blocks + BAR2 levels with zero
+    // hidden window: pre-init 0x1e000 -> 0x20000 aligned, plus the
+    // conservative 0x40000 console top extra = 0x60000 reserved, plus the
+    // 4-head ISO heap 0x240000 = 0x2a0000.
+    let internal = 0x2a_0000u64;
     let mut plan = wddm_plan::PublicationPlan::EMPTY;
     let _owner = PreGspRuntime::prepare_owned_with_display(
         &mut mapped,
@@ -5861,7 +5863,7 @@ fn pre_gsp_stage_f_excludes_post_display_console_range_and_fails_closed() {
     .unwrap();
     assert_eq!(
         plan.memory.excluded_bytes,
-        wddm_plan::VGA_DISPLAY_BYTES + 0x2b_0000
+        wddm_plan::VGA_DISPLAY_BYTES + 0x2e_0000
     );
 
     // Fused-off/headless display: no internal display reservation and the VGA

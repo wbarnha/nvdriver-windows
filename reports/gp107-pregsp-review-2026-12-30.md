@@ -443,11 +443,11 @@ does not have. This limits session length, and the VM run must measure it.
   `SetRootPageTable` for it.
 - The driver cannot verify that the returned POST display target is still
   connected.
-- The display reservation merged from `cc7410f` falls back to 0x250000 bytes when
-  only the fault-buffer register is unreadable. The derived region is at least
-  0x270000, so the fallback can leave 128 KiB or more of it in the driver heap.
-  Windows is not affected on GP107: the 256 MiB driver reserve covers it. Not
-  changed here.
+- The display reservation from `cc7410f`, updated by `8c9d528` and `1e1538d`,
+  falls back to 0x290000 bytes when only the fault-buffer register is
+  unreadable. The derived region is at least 0x2a0000, so the fallback can leave
+  64 KiB or more of it in the driver heap. Windows is not affected on GP107: the
+  256 MiB driver reserve covers it. Not changed here.
 - The INF of a machine-local package can itself carry user-mode driver values that
   PnP writes at install time. The installer's guard does not cover those.
 
@@ -468,6 +468,9 @@ merged code.
 | `tools/test_install_driver.ps1`, PowerShell 7.4.6 | 27 cases, pass |
 | Release `.sys`, cross-built with `lld-link` | 908,288 bytes, SHA-256 `0162dfbf66436f9df08d8345336fb8bc47225390c934ec4e4e33ea7e5cf1838b` |
 | `tools/check_kernel_module.py` on that `.sys` | pass, largest stack 904 bytes (1,016 before), 0 SIMD instructions |
+
+After merging `feat/gp107-pregsp` up to `1e1538d`, the same checks pass with the
+same counts; the `.sys` is 910,336 bytes, largest stack 904 bytes.
 
 Not run: `tools/validate_all.ps1` as one command on Windows, Windows PowerShell
 5.1, a link against the real WDK libraries and version resource (this build uses

@@ -120,9 +120,9 @@ fn display_error_detail(error: display_plan::Error) -> u32 {
 
 /// Reads the Pascal EVO VGA-workspace base (`0x619f04`) and GP106 fault-buffer
 /// entry count (`0x2a78`), logs `PreGspVga`/`PreGspResv`, and returns the
-/// top-of-VRAM display reservation: the GP106 reserved-region chain plus the
-/// 4-head ISO heap. The layout is derived from both words, so an unreadable one
-/// refuses publication.
+/// top-of-VRAM display reservation: the GP106 reserved-region chain (with the
+/// maximum `0x40000` console top extra) plus the 4-head ISO heap. The layout is
+/// derived from both words, so an unreadable one refuses publication.
 #[inline(never)]
 fn pascal_evo_display_reservation(
     bar0: &MappedBar0,
@@ -653,10 +653,9 @@ impl PreGspRuntime {
     /// 4-head ISO heap and log `PreGspVga`/`PreGspResv`. When the reserved
     /// region derives, a diagnostic `PreGspHeap` lower bound is computed from
     /// the LTC count (`0x12006c`) and geometry (`0x17e3f4`). An unreadable
-    /// word or an underivable region fails closed; fused-off display skips
-    /// the reads. `plan` is written only on success, in
-    /// place: it is too large to be copied through a return value on a kernel
-    /// stack.
+    /// word or an underivable region fails closed; fused-off display skips the
+    /// reads. `plan` is written only on success, in place: it is too large to
+    /// be copied through a return value on a kernel stack.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn prepare_owned_with_display(
