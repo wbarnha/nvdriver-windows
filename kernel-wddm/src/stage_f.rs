@@ -21,10 +21,10 @@ use nv_win_core::fifo::pascal_channel::{
     self, GPFIFO_BYTES, GPFIFO_ENTRIES, USERD_BYTES, USERD_SLOTS,
 };
 use nv_win_core::gpu::gp106_gr_init::Topology;
-use nv_win_core::gpu::pre_gsp::gr_boot;
 use nv_win_core::gpu::pre_gsp::gr_plan::GrPlan;
 use nv_win_core::gpu::pre_gsp::state_probe::PreGspStateProbe;
 use nv_win_core::gpu::pre_gsp::wddm_plan::{self, PublicationPlan};
+use nv_win_core::gpu::pre_gsp::{gr_boot, gr_ctx};
 use nv_win_core::mmu::pascal_wddm::{
     self, Bar1Plan, CHANNEL_TABLE_BYTES, INSTANCE_BYTES, ROOT_SHIM_BYTES,
 };
@@ -50,7 +50,9 @@ pub(crate) enum StageFError {
     Reserve,
     /// Pascal channel/root-shim failure detail: 1 invalid root/channel/alignment,
     /// 2 slot/table exhaustion, 3 shim/table/RAMFC encoding, 4 PRAMIN write,
-    /// 5 WDDM root-table mapping/write, 6 CCSR status/enable, 7 TLB invalidate.
+    /// 5 WDDM root-table mapping/write, 6 CCSR status/enable, 7 GR context or
+    /// GR table layout/geometry, 8 GR table/context PRAMIN write,
+    /// `0x1000 | status` TLB invalidate.
     Root(u32),
     /// Pascal BAR1 host-aperture/USERD table owner failure detail: 1 existing/
     /// unreadable register state or unbound owner, 2 geometry/layout/range,
@@ -128,6 +130,13 @@ pub(crate) struct RootSlot {
     pub instance_fb: u64,
     pub gpfifo_fb: u64,
     pub userd_fb: u64,
+    /// Per-channel GR MAIN context VRAM lease (`main_bytes` rounded to 4 KiB),
+    /// its GPU VA in the driver's private PDE2[3] window, and whether the
+    /// golden image has been cloned into it.
+    pub gr_ctx_fb: u64,
+    pub gr_ctx_bytes: u64,
+    pub gr_ctx_va: u64,
+    pub gr_ctx_ready: bool,
 }
 
 impl RootSlot {
@@ -147,6 +156,10 @@ impl RootSlot {
         instance_fb: 0,
         gpfifo_fb: 0,
         userd_fb: 0,
+        gr_ctx_fb: 0,
+        gr_ctx_bytes: 0,
+        gr_ctx_va: 0,
+        gr_ctx_ready: false,
     };
 }
 
@@ -162,6 +175,10 @@ pub(crate) struct RootTable {
     /// Encoded single Pascal video-memory PDE2 word installed in the root.
     pub pde: u64,
     pub users: u8,
+    /// Auxiliary per-root GR leaf-table block (`GR_ROOT_TABLE_BYTES`): two
+    /// global PTE pages plus one PTE page per channel slot, allocated when GR
+    /// ownership is active and released with the base table set.
+    pub gr_tables_fb: u64,
 }
 
 impl RootTable {
@@ -171,6 +188,7 @@ impl RootTable {
         tables_fb: 0,
         pde: 0,
         users: 0,
+        gr_tables_fb: 0,
     };
 }
 
@@ -452,6 +470,10 @@ impl PreGspRuntime {
                 instance_fb: pages.instance_fb,
                 gpfifo_fb: pages.gpfifo_fb,
                 userd_fb: userd_pool_fb,
+                gr_ctx_fb: 0,
+                gr_ctx_bytes: 0,
+                gr_ctx_va: 0,
+                gr_ctx_ready: false,
             };
             self.root_count = 1;
             Ok(())
@@ -648,7 +670,7 @@ impl PreGspRuntime {
             let _ = self.release_vram(&mut vram);
             return Err(StageFError::Reserve);
         };
-        let Some(total) = plan.total_bytes.checked_add(table_bytes) else {
+        let Some(total) = plan.mapped_bytes().checked_add(table_bytes) else {
             let _ = self.release_vram(&mut vram);
             return Err(StageFError::Reserve);
         };
@@ -656,6 +678,7 @@ impl PreGspRuntime {
         let end = start.checked_add(vram.bytes());
         let valid = !self.gr.owned
             && !plan.is_empty()
+            && plan.golden_ctx_bytes != 0
             && vram.is_held()
             && vram.bytes() == total
             && start & 0xfff == 0
@@ -694,7 +717,38 @@ impl PreGspRuntime {
     #[allow(dead_code)]
     pub(crate) fn gr_table_fb(&self) -> u64 {
         if self.gr.owned {
-            self.gr.vram.address() + self.gr.plan.total_bytes
+            self.gr.vram.address() + self.gr.plan.mapped_bytes()
+        } else {
+            0
+        }
+    }
+
+    /// VRAM address of the persistent golden MAIN context image inside the
+    /// combined GR lease (zero when no GR owner is retained).
+    #[allow(dead_code)]
+    pub(crate) fn gr_main_ctx_fb(&self) -> u64 {
+        if self.gr.owned && self.gr.plan.golden_ctx_bytes != 0 {
+            self.gr.vram.address() + self.gr.plan.golden_ctx_offset()
+        } else {
+            0
+        }
+    }
+
+    /// GPU virtual address of the golden MAIN context image.
+    #[allow(dead_code)]
+    pub(crate) fn gr_main_ctx_va(&self) -> u64 {
+        if self.gr.owned && self.gr.plan.golden_ctx_bytes != 0 {
+            self.gr.plan.golden_ctx_va()
+        } else {
+            0
+        }
+    }
+
+    /// Reserve capacity of the golden MAIN context region.
+    #[allow(dead_code)]
+    pub(crate) fn gr_main_ctx_capacity(&self) -> u64 {
+        if self.gr.owned {
+            self.gr.plan.golden_ctx_bytes
         } else {
             0
         }
@@ -793,8 +847,9 @@ impl PreGspRuntime {
     }
 
     /// Returns the context's channel slot, reserving PDE3 root-shim, Pascal
-    /// instance-block and GPFIFO ring pages from the persistent driver window
-    /// on first use, plus a 512-byte slice of the shared USERD pool. The slot
+    /// instance-block, GPFIFO ring and (while persistent GR ownership is held)
+    /// per-channel GR MAIN context pages from the persistent driver window on
+    /// first use, plus a 512-byte slice of the shared USERD pool. The slot
     /// index is the Pascal CCSR channel id.
     #[inline(never)]
     pub(crate) fn ensure_channel(
@@ -812,13 +867,48 @@ impl PreGspRuntime {
         let Some(index) = self.roots.iter().position(|slot| !slot.used) else {
             return Err(StageFError::Root(2));
         };
-        let pages = self.allocate_channel_pages()?;
         let channel = u16::try_from(index).map_err(|_| StageFError::Root(2))?;
         if u32::from(channel) >= USERD_SLOTS {
-            let _ = self.owner.release_range(pages.gpfifo_fb, GPFIFO_BYTES);
-            let _ = self.owner.release_range(pages.instance_fb, INSTANCE_BYTES);
-            let _ = self.owner.release_range(pages.shim_fb, ROOT_SHIM_BYTES);
             return Err(StageFError::Root(2));
+        }
+        let pages = self.allocate_channel_pages()?;
+        let mut gr_ctx_fb = 0u64;
+        let mut gr_ctx_bytes = 0u64;
+        let mut gr_ctx_va = 0u64;
+        if self.gr.owned {
+            let Some(va) = pascal_wddm::gr_ctx_va(channel) else {
+                let _ = self.owner.release_range(pages.gpfifo_fb, GPFIFO_BYTES);
+                let _ = self.owner.release_range(pages.instance_fb, INSTANCE_BYTES);
+                let _ = self.owner.release_range(pages.shim_fb, ROOT_SHIM_BYTES);
+                return Err(StageFError::Root(2));
+            };
+            let Some(ctx) = gr_ctx::MainContext::new(va, self.gr.context.main) else {
+                let _ = self.owner.release_range(pages.gpfifo_fb, GPFIFO_BYTES);
+                let _ = self.owner.release_range(pages.instance_fb, INSTANCE_BYTES);
+                let _ = self.owner.release_range(pages.shim_fb, ROOT_SHIM_BYTES);
+                return Err(StageFError::Root(7));
+            };
+            let wanted = u64::from(ctx.map_bytes());
+            match self.allocate_vram(wanted, 0x1000) {
+                Ok(mut lease) => {
+                    if lease.bytes() != wanted || lease.address() & 0xfff != 0 {
+                        let _ = self.release_vram(&mut lease);
+                        let _ = self.owner.release_range(pages.gpfifo_fb, GPFIFO_BYTES);
+                        let _ = self.owner.release_range(pages.instance_fb, INSTANCE_BYTES);
+                        let _ = self.owner.release_range(pages.shim_fb, ROOT_SHIM_BYTES);
+                        return Err(StageFError::Root(7));
+                    }
+                    gr_ctx_fb = lease.address();
+                    gr_ctx_bytes = lease.bytes();
+                    gr_ctx_va = va;
+                }
+                Err(error) => {
+                    let _ = self.owner.release_range(pages.gpfifo_fb, GPFIFO_BYTES);
+                    let _ = self.owner.release_range(pages.instance_fb, INSTANCE_BYTES);
+                    let _ = self.owner.release_range(pages.shim_fb, ROOT_SHIM_BYTES);
+                    return Err(error);
+                }
+            }
         }
         let userd_fb = self.userd_pool_fb + u64::from(channel) * USERD_BYTES;
         self.roots[index] = RootSlot {
@@ -837,6 +927,10 @@ impl PreGspRuntime {
             instance_fb: pages.instance_fb,
             gpfifo_fb: pages.gpfifo_fb,
             userd_fb,
+            gr_ctx_fb,
+            gr_ctx_bytes,
+            gr_ctx_va,
+            gr_ctx_ready: false,
         };
         if index >= usize::from(self.root_count) {
             self.root_count = (index + 1) as u8;
@@ -851,6 +945,82 @@ impl PreGspRuntime {
         handle: u32,
     ) -> Result<u64, StageFError> {
         Ok(self.ensure_channel(system, handle)?.shim_fb)
+    }
+
+    /// Allocates the per-root auxiliary GR leaf-table block on first use,
+    /// maps the shared global staging range into it, clones the persistent
+    /// golden MAIN image into this channel's context buffer (patching the GP107
+    /// cloned-context header), and maps the channel context at its private VA.
+    /// Caller holds the state spinlock. No-op while GR ownership is disabled.
+    fn prepare_gr_channel_locked(
+        &mut self,
+        bar0: &mut MappedBar0,
+        slot_index: usize,
+        table_index: usize,
+    ) -> Result<(), StageFError> {
+        if !self.gr.owned {
+            return Ok(());
+        }
+        let tables_fb = self.root_tables[table_index].tables_fb;
+        let channel = self.roots[slot_index].channel;
+        let va = pascal_wddm::gr_ctx_va(channel).ok_or(StageFError::Root(7))?;
+        let ctx = gr_ctx::MainContext::new(va, self.gr.context.main).ok_or(StageFError::Root(7))?;
+        let wanted = u64::from(ctx.map_bytes());
+        if self.roots[slot_index].gr_ctx_fb == 0 {
+            let mut lease = self.allocate_vram(wanted, 0x1000)?;
+            if lease.bytes() != wanted || lease.address() & 0xfff != 0 {
+                let _ = self.release_vram(&mut lease);
+                return Err(StageFError::Root(7));
+            }
+            self.roots[slot_index].gr_ctx_fb = lease.address();
+            self.roots[slot_index].gr_ctx_bytes = lease.bytes();
+            self.roots[slot_index].gr_ctx_va = va;
+            self.roots[slot_index].gr_ctx_ready = false;
+        }
+        if self.roots[slot_index].gr_ctx_bytes != wanted || self.roots[slot_index].gr_ctx_va != va {
+            return Err(StageFError::Root(7));
+        }
+        let mut gr_tables_fb = self.root_tables[table_index].gr_tables_fb;
+        if gr_tables_fb == 0 {
+            let mut lease = self.allocate_vram(pascal_wddm::GR_ROOT_TABLE_BYTES, 0x1000)?;
+            if lease.bytes() != pascal_wddm::GR_ROOT_TABLE_BYTES || lease.address() & 0xfff != 0 {
+                let _ = self.release_vram(&mut lease);
+                return Err(StageFError::Root(7));
+            }
+            let fb = lease.address();
+            let staging = self.gr_instance_fb();
+            if let Err(error) = crate::pascal_mmu::write_gr_root_tables(
+                bar0,
+                tables_fb,
+                fb,
+                staging,
+                self.gr.plan.total_bytes,
+            ) {
+                let _ = self
+                    .owner
+                    .release_range(fb, pascal_wddm::GR_ROOT_TABLE_BYTES);
+                return Err(error);
+            }
+            self.root_tables[table_index].gr_tables_fb = fb;
+            gr_tables_fb = fb;
+        }
+        let ctx_fb = self.roots[slot_index].gr_ctx_fb;
+        if !self.roots[slot_index].gr_ctx_ready {
+            let golden = self.gr_main_ctx_fb();
+            if golden == 0 {
+                return Err(StageFError::Root(7));
+            }
+            crate::pascal_mmu::copy_fb_bytes(
+                bar0,
+                ctx_fb,
+                golden,
+                u64::from(self.gr.context.main),
+            )?;
+            crate::pascal_mmu::write_gr_context_header(bar0, ctx_fb)?;
+            self.roots[slot_index].gr_ctx_ready = true;
+        }
+        crate::pascal_mmu::map_gr_context(bar0, tables_fb, gr_tables_fb, channel, ctx_fb, wanted)?;
+        Ok(())
     }
 
     fn attach_root_locked(
@@ -869,6 +1039,13 @@ impl PreGspRuntime {
         };
         let slot = self.roots[index];
         if slot.root_pa == root_pa && slot.tables_fb != 0 {
+            if self.gr.owned {
+                if let Some(table_index) = self.root_tables.iter().position(|table| {
+                    table.used && table.root_pa == root_pa && table.tables_fb == slot.tables_fb
+                }) {
+                    self.prepare_gr_channel_locked(bar0, index, table_index)?;
+                }
+            }
             return Ok(slot.tables_fb);
         }
         if slot.root_pa != 0 {
@@ -918,12 +1095,20 @@ impl PreGspRuntime {
                 tables_fb,
                 pde,
                 users: 1,
+                gr_tables_fb: 0,
             };
             table_index
         };
         let tables_fb = self.root_tables[table_index].tables_fb;
         self.roots[index].root_pa = root_pa;
         self.roots[index].tables_fb = tables_fb;
+        if let Err(error) = self.prepare_gr_channel_locked(bar0, index, table_index) {
+            let attached = self.roots[index];
+            self.roots[index].root_pa = 0;
+            self.roots[index].tables_fb = 0;
+            let _ = self.detach_root_of_slot(bar0, Some(root), attached);
+            return Err(error);
+        }
         Ok(tables_fb)
     }
 
@@ -983,12 +1168,24 @@ impl PreGspRuntime {
         };
         let table = self.root_tables[index];
         let mut error = None;
+        if table.gr_tables_fb != 0 {
+            if let Err(fail) = crate::pascal_mmu::clear_gr_context(
+                bar0,
+                table.tables_fb,
+                table.gr_tables_fb,
+                slot.channel,
+            ) {
+                error = Some(fail);
+            }
+        }
         if table.users > 1 {
             self.root_tables[index].users = table.users - 1;
             if let Err(fail) =
                 crate::pascal_mmu::clear_slot_mappings(bar0, table.tables_fb, slot.channel)
             {
-                error = Some(fail);
+                if error.is_none() {
+                    error = Some(fail);
+                }
             }
         } else {
             let cleared = match root {
@@ -1002,6 +1199,16 @@ impl PreGspRuntime {
                         .release_range(table.tables_fb, CHANNEL_TABLE_BYTES)
                     {
                         error = Some(StageFError::Fb(fail));
+                    }
+                    if table.gr_tables_fb != 0 {
+                        if let Err(fail) = self
+                            .owner
+                            .release_range(table.gr_tables_fb, pascal_wddm::GR_ROOT_TABLE_BYTES)
+                        {
+                            if error.is_none() {
+                                error = Some(StageFError::Fb(fail));
+                            }
+                        }
                     }
                     self.root_tables[index] = RootTable::EMPTY;
                 }
@@ -1121,12 +1328,17 @@ impl PreGspRuntime {
                 self.root_count -= 1;
             }
             let mut error = self.detach_root_of_slot(bar0, root.as_mut(), slot);
-            for (address, bytes) in [
+            let mut ranges = [
                 (slot.gpfifo_fb, GPFIFO_BYTES),
                 (slot.instance_fb, INSTANCE_BYTES),
                 (slot.shim_fb, ROOT_SHIM_BYTES),
-            ] {
-                if let Err(fail) = self.owner.release_range(address, bytes) {
+                (slot.gr_ctx_fb, slot.gr_ctx_bytes),
+            ];
+            for (address, bytes) in ranges.iter_mut() {
+                if *address == 0 || *bytes == 0 {
+                    continue;
+                }
+                if let Err(fail) = self.owner.release_range(*address, *bytes) {
                     if error.is_none() {
                         error = Some(StageFError::Fb(fail));
                     }

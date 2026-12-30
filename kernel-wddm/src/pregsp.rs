@@ -697,11 +697,15 @@ pub(crate) fn stage_e_prepare(
 ) -> Result<StageEPrepared, StageCError> {
     let (plan, netlist, lengths) = gr_plan_and_netlist(pack, chip_id)?;
     let table_bytes = plan.page_table_bytes().ok_or(StageCError::new(ERR_GR, 8))?;
-    let mut vram = match fb.allocate(plan.total_bytes, 0x1000) {
+    let mapped = plan.mapped_bytes();
+    if mapped == 0 || plan.golden_ctx_bytes == 0 {
+        return Err(StageCError::new(ERR_GR, 7));
+    }
+    let mut vram = match fb.allocate(mapped, 0x1000) {
         Ok(vram) => vram,
         Err(error) => return Err(fb_error(error)),
     };
-    if vram.bytes() < plan.total_bytes {
+    if vram.bytes() < mapped {
         let _ = fb.release(&mut vram);
         return Err(StageCError::new(ERR_GR, 6));
     }
@@ -749,11 +753,10 @@ fn stage_e_upload(prepared: &StageEPrepared, bar0: &mut MappedBar0) -> Result<()
         .ok_or(StageCError::new(ERR_ALLOC, 32))?;
     {
         let (instance_page, tables) = pages.as_mut_slice().split_at_mut(0x1000);
-        gr_plan::build_page_tables(
-            prepared.vram.address(),
+        gr_plan::build_golden_page_tables(
+            &plan,
             prepared.vram.address(),
             prepared.table_vram.address(),
-            plan.total_bytes,
             instance_page,
             tables,
         )
@@ -772,6 +775,15 @@ fn stage_e_upload(prepared: &StageEPrepared, bar0: &mut MappedBar0) -> Result<()
         .map_err(|_| StageCError::new(ERR_GR_RUN, 0x15))?;
     write_fb_bytes(bar0, prepared.table_vram.address(), &bytes[0x1000..])
         .map_err(|_| StageCError::new(ERR_GR_RUN, 0x16))?;
+    if crate::pascal_mmu::write_u32(
+        bar0,
+        prepared.vram.address() + plan.golden_ctx_offset() + 0x1c,
+        1,
+    )
+    .is_err()
+    {
+        return Err(StageCError::new(ERR_GR_RUN, 0x18));
+    }
     if !crate::pascal_mmu::flush_posted_writes(bar0) {
         return Err(StageCError::new(ERR_GR_RUN, 0x17));
     }
@@ -828,6 +840,7 @@ fn stage_e_bringup(prepared: &mut StageEPrepared, bar0: &mut MappedBar0) -> Stag
             instance_fb,
             instance_fb + plan.mmu_write_offset,
             instance_fb + plan.mmu_read_offset,
+            plan.golden_ctx_bytes as u32,
         );
         let latched = io.error();
         match (result, latched) {
@@ -1012,8 +1025,11 @@ fn gr_own_prepare(
     let table_bytes = plan
         .page_table_bytes()
         .ok_or(StageCError::new(ERR_GR_OWN, 0x10))?;
+    if plan.golden_ctx_bytes == 0 || plan.mapped_bytes() == 0 {
+        return Err(StageCError::new(ERR_GR_OWN, 0x10));
+    }
     let total = plan
-        .total_bytes
+        .mapped_bytes()
         .checked_add(table_bytes)
         .ok_or(StageCError::new(ERR_GR_OWN, 0x11))?;
     let mut vram = runtime
@@ -1043,19 +1059,12 @@ fn gr_own_upload(prepared: &GrOwnPrepared, bar0: &mut MappedBar0) -> Result<(), 
         .ok_or(StageCError::new(ERR_ALLOC, 33))?;
     let instance_fb = prepared.vram.address();
     let tables_fb = instance_fb
-        .checked_add(plan.total_bytes)
+        .checked_add(plan.mapped_bytes())
         .ok_or(StageCError::new(ERR_GR_OWN, 0x14))?;
     {
         let (instance_page, tables) = pages.as_mut_slice().split_at_mut(0x1000);
-        gr_plan::build_page_tables(
-            instance_fb,
-            instance_fb,
-            tables_fb,
-            plan.total_bytes,
-            instance_page,
-            tables,
-        )
-        .map_err(|_| StageCError::new(ERR_GR_OWN, 0x14))?;
+        gr_plan::build_golden_page_tables(&plan, instance_fb, tables_fb, instance_page, tables)
+            .map_err(|_| StageCError::new(ERR_GR_OWN, 0x14))?;
     }
     zero_fb_bytes(bar0, instance_fb, prepared.vram.bytes())
         .map_err(|_| StageCError::new(ERR_GR_OWN, 0x15))?;
@@ -1064,6 +1073,10 @@ fn gr_own_upload(prepared: &GrOwnPrepared, bar0: &mut MappedBar0) -> Result<(), 
         .map_err(|_| StageCError::new(ERR_GR_OWN, 0x16))?;
     write_fb_bytes(bar0, tables_fb, &bytes[0x1000..])
         .map_err(|_| StageCError::new(ERR_GR_OWN, 0x17))?;
+    if crate::pascal_mmu::write_u32(bar0, instance_fb + plan.golden_ctx_offset() + 0x1c, 1).is_err()
+    {
+        return Err(StageCError::new(ERR_GR_OWN, 0x19));
+    }
     if !crate::pascal_mmu::flush_posted_writes(bar0) {
         return Err(StageCError::new(ERR_GR_OWN, 0x18));
     }
@@ -1138,6 +1151,7 @@ fn gr_own_bringup(prepared: &GrOwnPrepared, bar0: &mut MappedBar0) -> GrOwnRun {
             instance_fb,
             instance_fb + plan.mmu_write_offset,
             instance_fb + plan.mmu_read_offset,
+            plan.golden_ctx_bytes as u32,
         );
         let latched = io.error();
         (result, latched)
@@ -1285,6 +1299,13 @@ pub(crate) fn enable_gr_ownership(
                 u64::from(report.context.main) | (u64::from(report.context.zcull) << 32),
                 u64::from(report.context.pm) | (u64::from(report.context.preempt) << 32),
                 0,
+            );
+            klog::record(
+                b"PreGspGrOwn",
+                5,
+                runtime.gr_main_ctx_fb(),
+                runtime.gr_main_ctx_va(),
+                runtime.gr_main_ctx_capacity(),
             );
             Ok(())
         }

@@ -977,6 +977,7 @@ fn gr_owner_retain_and_unpublish_restore_mmu_state_and_release_lease() {
         mmu_write_offset: 0x22c000,
         mmu_read_offset: 0x24c000,
         total_bytes: 0x26c000,
+        golden_ctx_bytes: 0x20_0000,
         netlist_bytes: 0,
     };
     let context = gr_boot::GrContextSizes {
@@ -986,19 +987,20 @@ fn gr_owner_retain_and_unpublish_restore_mmu_state_and_release_lease() {
         preempt: 0x14_0e00,
     };
     let free_before = runtime.owner_free_ranges().to_vec();
-    let vram = runtime.allocate_vram(0x272000, 0x1000).unwrap();
+    let vram = runtime.allocate_vram(0x473000, 0x1000).unwrap();
     let instance_fb = vram.address();
-    assert_eq!(vram.bytes(), 0x272000);
+    assert_eq!(vram.bytes(), 0x473000);
     assert_ne!(runtime.owner_free_ranges(), &free_before[..]);
     runtime
         .retain_gr(gr_plan, vram, mmu_state, context, Topology::EMPTY, 7)
         .unwrap();
     assert!(runtime.gr_owned());
     assert_eq!(runtime.gr_instance_fb(), instance_fb);
-    assert_eq!(runtime.gr_table_fb(), instance_fb + 0x26c000);
+    assert_eq!(runtime.gr_main_ctx_fb(), instance_fb + 0x26c000);
+    assert_eq!(runtime.gr_table_fb(), instance_fb + 0x46c000);
     assert_eq!(runtime.gr_context(), context);
     assert_eq!(runtime.gr_golden_step(), 7);
-    assert_eq!(runtime.gr_table_bytes(), 0x6000);
+    assert_eq!(runtime.gr_table_bytes(), 0x7000);
 
     // Bring-up mutated GR/FIFO and the hub words; unpublish must quiesce and
     // restore the saved snapshot before dropping the owner.
@@ -1079,5 +1081,159 @@ fn gr_owner_retain_rejects_bad_lease_without_changing_ownership() {
     assert!(!runtime.gr_owned());
     assert_eq!(runtime.owner_free_ranges(), &free_before[..]);
     runtime.unpublish(&mut mapped);
+    unsafe { mapped.unmap() };
+}
+
+#[test]
+fn gr_owned_channel_clones_maps_and_releases_its_main_context() {
+    use nv_win_abi::wddm::PciResourceBar;
+    use nv_win_core::gpu::MmioAccess;
+    use nv_win_core::mmu::pascal_wddm;
+
+    let bar = PciResourceBar {
+        bar_index: 0,
+        flags: 0,
+        physical_address: 0x2000_0000,
+        size: 0x0080_0000,
+    };
+    let mut mapped = unsafe { MappedBar0::map(bar) }.expect("mock BAR");
+    MmioAccess::write32(&mut mapped, 0x0002_240c, 2);
+    MmioAccess::write32(&mut mapped, 0x0010_0ce0, 0x2b);
+    MmioAccess::write32(&mut mapped, 0x0012_006c, 2);
+    MmioAccess::write32(&mut mapped, 0x0010_0cd0, 7);
+    MmioAccess::write32(&mut mapped, 0x0010_0cd4, 5);
+    MmioAccess::write32(&mut mapped, 0x200, 0x0000_1001);
+    let hub = [0x0100_9063u32, 0x0002_0011, 0x0123_4500, 0x0123_6500];
+    let copies = [0x0000_0001u32, 0x0002_0011, 0x0123_4500, 0x0123_6500];
+    for (index, &reg) in [0x10_0c80u32, 0x10_0cc4, 0x10_0cc8, 0x10_0ccc]
+        .iter()
+        .enumerate()
+    {
+        MmioAccess::write32(&mut mapped, reg, hub[index]);
+        MmioAccess::write32(&mut mapped, reg + 0x000f_a000, copies[index]);
+    }
+    let mmu_state = {
+        let mut io = crate::gr::GrIo::new(&mut mapped);
+        gr_boot::save_mmu_state(&mut io).expect("MMU snapshot")
+    };
+    let (plan, owner) = PreGspRuntime::prepare_owned(
+        &mut mapped,
+        256 << 20,
+        16 << 30,
+        None,
+        wddm_plan::GP107_RESERVED_BYTES,
+    )
+    .unwrap();
+    let mut runtime = PreGspRuntime::default();
+    runtime.activate(plan, owner).unwrap();
+    let gr_plan = GrPlan {
+        instance_bytes: 0x1000,
+        bundle_offset: 0x1000,
+        bundle_bytes: 0x3000,
+        pagepool_offset: 0x4000,
+        pagepool_bytes: 0x2_0000,
+        attrib_offset: 0x2_4000,
+        attrib_bytes: 0x20_7c00,
+        mmu_write_offset: 0x22c000,
+        mmu_read_offset: 0x24c000,
+        total_bytes: 0x26c000,
+        golden_ctx_bytes: 0x20_0000,
+        netlist_bytes: 0,
+    };
+    let context = gr_boot::GrContextSizes {
+        main: 0x2000,
+        zcull: 0x1000,
+        pm: 0x1000,
+        preempt: 0x1000,
+    };
+    let vram = runtime.allocate_vram(0x473000, 0x1000).unwrap();
+    runtime
+        .retain_gr(gr_plan, vram, mmu_state, context, Topology::EMPTY, 7)
+        .unwrap();
+    let after_gr = runtime.owner_free_ranges().to_vec();
+    let golden_fb = runtime.gr_main_ctx_fb();
+    assert_eq!(golden_fb, runtime.gr_instance_fb() + 0x26c000);
+
+    // First context allocates a per-channel MAIN context lease and installs
+    // its private GR mapping through the shared root table set.
+    let slot0 = runtime.ensure_channel(false, 0x42).unwrap();
+    assert_eq!(slot0.channel, 1);
+    assert_eq!(slot0.gr_ctx_bytes, 0x2000);
+    assert_eq!(slot0.gr_ctx_va, pascal_wddm::gr_ctx_va(1).unwrap());
+    let tables0 = runtime
+        .attach_root(&mut mapped, 0x42, 0x1234_5000, 512)
+        .unwrap();
+    let slot0 = runtime.root_for_handle(0x42).unwrap();
+    assert!(slot0.gr_ctx_ready);
+    let table0 = runtime
+        .root_tables()
+        .iter()
+        .find(|table| table.used && table.root_pa == 0x1234_5000)
+        .copied()
+        .unwrap();
+    assert_ne!(table0.gr_tables_fb, 0);
+    let aux0 = table0.gr_tables_fb;
+    let pr = |address: u64| 0x0070_0000u32 + (address & 0xffff) as u32;
+    // Instance binding writes WFI pointer and RAMFC GR target.
+    crate::pascal_mmu::write_channel(&mut mapped, &PreGspRuntime::channel_pages(&slot0, tables0))
+        .unwrap();
+    crate::pascal_mmu::write_gr_channel_binding(&mut mapped, slot0.instance_fb, slot0.gr_ctx_va)
+        .unwrap();
+    let (lo, hi) = gr_ctx::wfi_ptr(slot0.gr_ctx_va).unwrap();
+    assert_eq!(
+        MmioAccess::read32(&mapped, pr(slot0.instance_fb + 0x210)),
+        lo
+    );
+    assert_eq!(
+        MmioAccess::read32(&mapped, pr(slot0.instance_fb + 0x214)),
+        hi
+    );
+    assert_eq!(
+        MmioAccess::read32(&mapped, pr(slot0.instance_fb + 0xac)),
+        gr_ctx::RAMFC_GR_VALID
+    );
+
+    // A second context on the same WDDM root shares the root/aux table block
+    // and gets its own context lease.
+    let slot1 = runtime.ensure_channel(false, 0x43).unwrap();
+    assert_eq!(slot1.channel, 2);
+    assert_eq!(slot1.gr_ctx_bytes, 0x2000);
+    assert_eq!(
+        runtime
+            .attach_root(&mut mapped, 0x43, 0x1234_5000, 512)
+            .unwrap(),
+        tables0
+    );
+    let slot1 = runtime.root_for_handle(0x43).unwrap();
+    assert!(slot1.gr_ctx_ready);
+    assert_ne!(slot1.gr_ctx_fb, slot0.gr_ctx_fb);
+    let table0 = runtime
+        .root_tables()
+        .iter()
+        .find(|table| table.used && table.root_pa == 0x1234_5000)
+        .copied()
+        .unwrap();
+    assert_eq!(table0.users, 2);
+    assert_eq!(table0.gr_tables_fb, aux0);
+
+    // Releasing the second context returns its MAIN context lease; the shared
+    // root/aux table block stays for the first context.
+    runtime.release_root(&mut mapped, 0x43).unwrap();
+    assert!(runtime.root_for_handle(0x43).is_none());
+    let table0 = runtime
+        .root_tables()
+        .iter()
+        .find(|table| table.used && table.root_pa == 0x1234_5000)
+        .copied()
+        .unwrap();
+    assert_eq!(table0.users, 1);
+
+    // Releasing the last context drops the root PDE2 entry and both table
+    // blocks plus the first context lease, restoring the post-retain ranges.
+    runtime.release_root(&mut mapped, 0x42).unwrap();
+    assert!(runtime.root_tables().iter().all(|table| !table.used));
+    assert_eq!(runtime.owner_free_ranges(), &after_gr[..]);
+    runtime.unpublish(&mut mapped);
+    assert!(runtime.is_empty());
     unsafe { mapped.unmap() };
 }

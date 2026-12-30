@@ -644,13 +644,15 @@ fn stage_e_prepare_decodes_netlist_and_reserves_gr_vram() {
     assert_eq!(prepared.plan.pagepool_bytes, 0x2_0000);
     assert_eq!(prepared.plan.attrib_bytes, 0x20_7c00);
     assert_eq!(prepared.plan.total_bytes, 0x26_c000);
-    assert_eq!(prepared.plan.page_table_bytes(), Some(0x6000));
+    assert_eq!(prepared.plan.golden_ctx_bytes, 0x20_0000);
+    assert_eq!(prepared.plan.mapped_bytes(), 0x46c000);
+    assert_eq!(prepared.plan.page_table_bytes(), Some(0x7000));
     assert_eq!(prepared.plan.netlist_bytes, 90_504);
     assert_eq!(prepared.lengths, [2472, 7680, 6216, 12288]);
     assert_eq!(prepared.vram.address() % 0x1000, 0);
-    assert!(prepared.vram.bytes() >= prepared.plan.total_bytes);
+    assert!(prepared.vram.bytes() >= prepared.plan.mapped_bytes());
     assert_eq!(prepared.table_vram.address() % 0x1000, 0);
-    assert!(prepared.table_vram.bytes() >= 0x6000);
+    assert!(prepared.table_vram.bytes() >= 0x7000);
     assert!(prepared.vram.address() >= 0x40000);
     assert!(!overlaps(
         (
@@ -714,9 +716,11 @@ fn gr_own_prepare_reserves_combined_lease_and_uploads_tables() {
     host::use_distinct_phys(true);
     let mut prepared = gr_own_prepare(&pack, 0x137, &mut runtime).expect("persistent GR prepare");
     assert_eq!(prepared.plan.total_bytes, 0x26c000);
-    assert_eq!(prepared.plan.page_table_bytes(), Some(0x6000));
+    assert_eq!(prepared.plan.golden_ctx_bytes, 0x20_0000);
+    assert_eq!(prepared.plan.mapped_bytes(), 0x46c000);
+    assert_eq!(prepared.plan.page_table_bytes(), Some(0x7000));
     assert_eq!(prepared.lengths, [2472, 7680, 6216, 12288]);
-    assert_eq!(prepared.vram.bytes(), 0x272000);
+    assert_eq!(prepared.vram.bytes(), 0x473000);
     assert_eq!(prepared.vram.address() & 0xfff, 0);
     assert_ne!(runtime.owner_free_ranges(), &free_before[..]);
     gr_own_upload(&prepared, &mut mapped).expect("persistent GR PRAMIN upload");

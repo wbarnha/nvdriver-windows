@@ -17,6 +17,7 @@ use nv_win_core::fifo::pascal_channel::{self, Channel as PascalChannel};
 use nv_win_core::gpu::legacy_hal::fifo;
 use nv_win_core::gpu::legacy_hal::mmu_v2_pascal;
 use nv_win_core::gpu::legacy_hal::MmioOp;
+use nv_win_core::gpu::pre_gsp::gr_ctx;
 use nv_win_core::gpu::MmioAccess;
 use nv_win_core::mmu::bar1::{
     self as bar1_fmt, slot as bar1_slot, Tables as Bar1Tables, BIG_PAGE as BAR1_BIG_PAGE,
@@ -97,7 +98,7 @@ fn write_bytes(bar0: &mut MappedBar0, address: u64, bytes: &[u8]) -> Result<(), 
     Ok(())
 }
 
-fn write_u32(bar0: &mut MappedBar0, address: u64, value: u32) -> Result<(), ()> {
+pub(crate) fn write_u32(bar0: &mut MappedBar0, address: u64, value: u32) -> Result<(), ()> {
     write_bytes(bar0, address, &value.to_le_bytes())
 }
 
@@ -326,6 +327,311 @@ pub(crate) fn clear_slot_mappings(
     }
     let address = tables_fb + pascal_wddm::CHANNEL_PTE_PAGE_OFFSET + offset;
     zero_page(bar0, address, 16).map_err(|_| StageFError::Root(4))
+}
+
+fn valid_fb_span(address: u64, bytes: u64) -> bool {
+    address != 0
+        && address & 0xfff == 0
+        && bytes != 0
+        && address
+            .checked_add(bytes)
+            .is_some_and(|end| end <= 1u64 << 37)
+}
+
+fn valid_gr_root(tables_fb: u64, gr_tables_fb: u64) -> bool {
+    valid_fb_span(tables_fb, pascal_wddm::CHANNEL_TABLE_BYTES)
+        && valid_fb_span(gr_tables_fb, pascal_wddm::GR_ROOT_TABLE_BYTES)
+}
+
+/// Zeroes `bytes` through an already-selected PRAMIN window. `address` and
+/// `bytes` must be 4-byte aligned.
+fn zero_locked<R: pramin::Registers>(
+    window: &mut Window,
+    bus: &mut R,
+    address: u64,
+    bytes: u64,
+) -> Result<(), ()> {
+    let zero = [0u8; ZERO_CHUNK];
+    let mut done = 0u64;
+    while done < bytes {
+        let count = core::cmp::min(ZERO_CHUNK as u64, bytes - done) as usize;
+        window
+            .write(bus, address + done, &zero[..count])
+            .map_err(|_| ())?;
+        done += count as u64;
+    }
+    Ok(())
+}
+
+/// Initializes a per-root auxiliary GR table block at `gr_tables_fb`: zeroes
+/// all `GR_ROOT_TABLE_PAGES` leaf pages, maps the shared global staging range
+/// at `GR_GLOBAL_VA_BASE` from `staging_fb`, and installs the global PDE0
+/// small-table entries in the root's PDE0 page at `tables_fb + 0x1000`.
+/// Per-channel context entries are installed later by [`map_gr_context`].
+#[inline(never)]
+pub(crate) fn write_gr_root_tables(
+    bar0: &mut MappedBar0,
+    tables_fb: u64,
+    gr_tables_fb: u64,
+    staging_fb: u64,
+    staging_bytes: u64,
+) -> Result<(), StageFError> {
+    if !valid_gr_root(tables_fb, gr_tables_fb)
+        || staging_fb == 0
+        || staging_fb & 0xfff != 0
+        || staging_bytes == 0
+        || staging_bytes & 0xfff != 0
+        || staging_bytes > pascal_wddm::GR_GLOBAL_BYTES
+        || !valid_fb_span(staging_fb, staging_bytes)
+    {
+        return Err(StageFError::Root(7));
+    }
+    let pd0_page = tables_fb + pascal_wddm::CHANNEL_PDE0_PAGE_OFFSET;
+    let _guard = unsafe { PRAMIN_LOCK.lock_raise_to_dpc() };
+    let mut window = Window::new();
+    let mut bus = PraminBar(bar0);
+    let result = (|| -> Result<(), StageFError> {
+        zero_locked(
+            &mut window,
+            &mut bus,
+            gr_tables_fb,
+            pascal_wddm::GR_ROOT_TABLE_BYTES,
+        )
+        .map_err(|_| StageFError::Root(8))?;
+        let pages = staging_bytes.div_ceil(0x1000);
+        for index in 0..pascal_wddm::GR_GLOBAL_PTE_PAGES {
+            let base_page = index * 512;
+            if base_page >= pages {
+                break;
+            }
+            let pte_page =
+                pascal_wddm::gr_global_pte_page(gr_tables_fb, index).ok_or(StageFError::Root(7))?;
+            let slot = pascal_wddm::gr_global_pde0_slot(index).ok_or(StageFError::Root(7))?;
+            let small =
+                pascal_wddm::gr_pde0_small_entry(pte_page).map_err(|_| StageFError::Root(7))?;
+            let entry = pd0_page + u64::from(slot) * 16;
+            write_u64_locked(&mut window, &mut bus, entry, 0).map_err(|_| StageFError::Root(8))?;
+            write_u64_locked(&mut window, &mut bus, entry + 8, small)
+                .map_err(|_| StageFError::Root(8))?;
+            let count = (pages - base_page).min(512);
+            for page in 0..count {
+                let phys = staging_fb
+                    .checked_add((base_page + page) * 0x1000)
+                    .ok_or(StageFError::Root(7))?;
+                let pte = pascal_wddm::gr_leaf_pte(phys).map_err(|_| StageFError::Root(7))?;
+                write_u64_locked(&mut window, &mut bus, pte_page + page * 8, pte)
+                    .map_err(|_| StageFError::Root(8))?;
+            }
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = window.recover(&mut bus);
+    }
+    result
+}
+
+/// Maps channel `channel`'s MAIN context buffer `ctx_fb..ctx_fb+ctx_bytes` at
+/// `GR_CTX_VA_BASE + channel * GR_CTX_STRIDE` by filling its leaf table in the
+/// root's auxiliary GR block and installing the PDE0 small-table entry in the
+/// root's PDE0 page. All bounds are checked before the first write.
+#[inline(never)]
+pub(crate) fn map_gr_context(
+    bar0: &mut MappedBar0,
+    tables_fb: u64,
+    gr_tables_fb: u64,
+    channel: u16,
+    ctx_fb: u64,
+    ctx_bytes: u64,
+) -> Result<(), StageFError> {
+    if !valid_gr_root(tables_fb, gr_tables_fb)
+        || ctx_bytes == 0
+        || ctx_bytes & 0xfff != 0
+        || ctx_bytes > pascal_wddm::GR_CTX_STRIDE
+        || !valid_fb_span(ctx_fb, ctx_bytes)
+    {
+        return Err(StageFError::Root(7));
+    }
+    let pte_page =
+        pascal_wddm::gr_context_pte_page(gr_tables_fb, channel).ok_or(StageFError::Root(7))?;
+    let slot = pascal_wddm::gr_context_pde0_slot(channel).ok_or(StageFError::Root(7))?;
+    let small = pascal_wddm::gr_pde0_small_entry(pte_page).map_err(|_| StageFError::Root(7))?;
+    let pd0_page = tables_fb + pascal_wddm::CHANNEL_PDE0_PAGE_OFFSET;
+    let entry = pd0_page + u64::from(slot) * 16;
+    let pages = ctx_bytes.div_ceil(0x1000);
+    let _guard = unsafe { PRAMIN_LOCK.lock_raise_to_dpc() };
+    let mut window = Window::new();
+    let mut bus = PraminBar(bar0);
+    let result = (|| -> Result<(), StageFError> {
+        zero_locked(&mut window, &mut bus, pte_page, 0x1000).map_err(|_| StageFError::Root(8))?;
+        for page in 0..pages {
+            let phys = ctx_fb
+                .checked_add(page * 0x1000)
+                .ok_or(StageFError::Root(7))?;
+            let pte = pascal_wddm::gr_leaf_pte(phys).map_err(|_| StageFError::Root(7))?;
+            write_u64_locked(&mut window, &mut bus, pte_page + page * 8, pte)
+                .map_err(|_| StageFError::Root(8))?;
+        }
+        write_u64_locked(&mut window, &mut bus, entry, 0).map_err(|_| StageFError::Root(8))?;
+        write_u64_locked(&mut window, &mut bus, entry + 8, small)
+            .map_err(|_| StageFError::Root(8))?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = window.recover(&mut bus);
+    }
+    result
+}
+
+/// Removes channel `channel`'s GR MAIN context mapping: zeroes its leaf table
+/// and its PDE0 dual entry in the root's auxiliary GR block.
+#[inline(never)]
+pub(crate) fn clear_gr_context(
+    bar0: &mut MappedBar0,
+    tables_fb: u64,
+    gr_tables_fb: u64,
+    channel: u16,
+) -> Result<(), StageFError> {
+    if !valid_gr_root(tables_fb, gr_tables_fb) {
+        return Err(StageFError::Root(7));
+    }
+    let pte_page =
+        pascal_wddm::gr_context_pte_page(gr_tables_fb, channel).ok_or(StageFError::Root(7))?;
+    let slot = pascal_wddm::gr_context_pde0_slot(channel).ok_or(StageFError::Root(7))?;
+    let pd0_page = tables_fb + pascal_wddm::CHANNEL_PDE0_PAGE_OFFSET;
+    let entry = pd0_page + u64::from(slot) * 16;
+    let _guard = unsafe { PRAMIN_LOCK.lock_raise_to_dpc() };
+    let mut window = Window::new();
+    let mut bus = PraminBar(bar0);
+    let result = (|| -> Result<(), StageFError> {
+        zero_locked(&mut window, &mut bus, pte_page, 0x1000).map_err(|_| StageFError::Root(8))?;
+        write_u64_locked(&mut window, &mut bus, entry, 0).map_err(|_| StageFError::Root(8))?;
+        write_u64_locked(&mut window, &mut bus, entry + 8, 0).map_err(|_| StageFError::Root(8))?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = window.recover(&mut bus);
+    }
+    result
+}
+
+/// Copies `bytes` (a 4-byte multiple) from VRAM `src` to `dst` through the
+/// PRAMIN window without touching the kernel stack beyond one small chunk.
+/// Used to clone the FECS-saved golden MAIN image into a per-channel context.
+#[inline(never)]
+pub(crate) fn copy_fb_bytes(
+    bar0: &mut MappedBar0,
+    dst: u64,
+    src: u64,
+    bytes: u64,
+) -> Result<(), StageFError> {
+    if bytes == 0
+        || bytes & 3 != 0
+        || dst & 3 != 0
+        || src & 3 != 0
+        || dst.checked_add(bytes).is_none_or(|end| end > 1u64 << 40)
+        || src.checked_add(bytes).is_none_or(|end| end > 1u64 << 40)
+    {
+        return Err(StageFError::Root(7));
+    }
+    const CHUNK: usize = 256;
+    let mut buffer = [0u8; CHUNK];
+    let _guard = unsafe { PRAMIN_LOCK.lock_raise_to_dpc() };
+    let mut window = Window::new();
+    let mut bus = PraminBar(bar0);
+    let result = (|| -> Result<(), StageFError> {
+        let mut done = 0u64;
+        while done < bytes {
+            let count = core::cmp::min(CHUNK as u64, bytes - done) as usize;
+            window
+                .read(&mut bus, src + done, &mut buffer[..count])
+                .map_err(|_| StageFError::Root(8))?;
+            window
+                .write(&mut bus, dst + done, &buffer[..count])
+                .map_err(|_| StageFError::Root(8))?;
+            done += count as u64;
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = window.recover(&mut bus);
+    }
+    result
+}
+
+/// Writes the cloned per-channel GP107 MAIN context header words from
+/// [`gr_ctx::CLONED_HEADER_WORDS`] at `ctx_fb`.
+#[inline(never)]
+pub(crate) fn write_gr_context_header(
+    bar0: &mut MappedBar0,
+    ctx_fb: u64,
+) -> Result<(), StageFError> {
+    if ctx_fb == 0 || ctx_fb & 3 != 0 || ctx_fb.checked_add(0x1000).is_none() {
+        return Err(StageFError::Root(7));
+    }
+    let _guard = unsafe { PRAMIN_LOCK.lock_raise_to_dpc() };
+    let mut window = Window::new();
+    let mut bus = PraminBar(bar0);
+    let result = (|| -> Result<(), StageFError> {
+        for &(offset, value) in &gr_ctx::CLONED_HEADER_WORDS {
+            write_u32_locked(&mut window, &mut bus, ctx_fb + u64::from(offset), value)
+                .map_err(|_| StageFError::Root(8))?;
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = window.recover(&mut bus);
+    }
+    result
+}
+
+/// Commits the GR engine-context binding words into a channel instance page:
+/// `NV_RAMIN_ENGINE_WFI_PTR_LO/HI` (`0x210`/`0x214`) to
+/// `(va & !0xfff) | MODE_VIRTUAL`, and `RAMFC + 0xac |= 0x1_0000`.
+#[inline(never)]
+pub(crate) fn write_gr_channel_binding(
+    bar0: &mut MappedBar0,
+    instance_fb: u64,
+    ctx_va: u64,
+) -> Result<(), StageFError> {
+    let (lo, hi) = gr_ctx::wfi_ptr(ctx_va).ok_or(StageFError::Root(7))?;
+    if instance_fb & 0xfff != 0 || instance_fb >> 37 != 0 {
+        return Err(StageFError::Root(7));
+    }
+    let _guard = unsafe { PRAMIN_LOCK.lock_raise_to_dpc() };
+    let mut window = Window::new();
+    let mut bus = PraminBar(bar0);
+    let result = (|| -> Result<(), StageFError> {
+        write_u32_locked(
+            &mut window,
+            &mut bus,
+            instance_fb + u64::from(gr_ctx::WFI_PTR_LO),
+            lo,
+        )
+        .map_err(|_| StageFError::Root(8))?;
+        write_u32_locked(
+            &mut window,
+            &mut bus,
+            instance_fb + u64::from(gr_ctx::WFI_PTR_HI),
+            hi,
+        )
+        .map_err(|_| StageFError::Root(8))?;
+        let target = instance_fb + u64::from(gr_ctx::RAMFC_TARGET);
+        let current =
+            read_u32_locked(&mut window, &mut bus, target).map_err(|_| StageFError::Root(8))?;
+        write_u32_locked(
+            &mut window,
+            &mut bus,
+            target,
+            current | gr_ctx::RAMFC_GR_VALID,
+        )
+        .map_err(|_| StageFError::Root(8))?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = window.recover(&mut bus);
+    }
+    result
 }
 
 /// All 4 KiB-aligned Pascal channel pages in the driver VRAM window. The USERD
@@ -754,6 +1060,16 @@ fn write_u32_locked<R: pramin::Registers>(
     window
         .write(bus, address, &value.to_le_bytes())
         .map_err(|_| ())
+}
+
+fn read_u32_locked<R: pramin::Registers>(
+    window: &mut Window,
+    bus: &mut R,
+    address: u64,
+) -> Result<u32, ()> {
+    let mut bytes = [0u8; 4];
+    window.read(bus, address, &mut bytes).map_err(|_| ())?;
+    Ok(u32::from_le_bytes(bytes))
 }
 
 /// Fills a zeroed Pascal BAR1 table block (PD3/PD2/PD1/PD0 pages and one

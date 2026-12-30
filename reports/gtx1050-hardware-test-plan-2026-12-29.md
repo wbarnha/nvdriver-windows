@@ -11,8 +11,9 @@ the recommended path is an isolated test environment.
 
 - Build at the time of writing: current `feat/gp107-pregsp` (Pascal engine/FIFO
   discovery, Stage E GR plan, host-mocked FECS/GPCCS start + golden-context
-  path, host-mocked `Trial\PreGspIntr` hardware interrupt path, and host-mocked
-  `Trial\PreGspGrOwn` persistent GR/golden-context ownership);
+  path, host-mocked `Trial\PreGspIntr` hardware interrupt path, host-mocked
+  `Trial\PreGspGrOwn` persistent GR/golden-context ownership, and host-mocked
+  per-channel GR MAIN context creation over that golden context);
   `tools\validate_all.ps1` 6/6 gates pass with LLVM on `PATH`.
   StartDevice on Pascal is still fail-closed: read-only preflight, logs
   `PreGspProbe`, `PreGspCfg`, `PreGspFw` (43-role container), `PreGspStop` code
@@ -33,11 +34,17 @@ the recommended path is an isolated test environment.
     worker; logs `PreGspIntrCfg`, `PreGspIntrEn`, `PreGspIntrTop`/`PreGspIntrSrc`.
     Host-mocked only; not approved on the dock.
   - `Trial\PreGspGrOwn` (with `Trial\PreGspPublish`) - persistent GR/golden-context
-    ownership: loads the staged container, reserves one combined `0x272000` VRAM
-    lease (staging `0x26c000` + page tables `0x6000`), uploads instance/page tables
-    and keeps GPCCS/FECS + golden context live until unpublish (restores saved
-    PMC/hub state on teardown); logs `PreGspGrOwn`. Host-mocked only; not approved
-    on the dock.
+    ownership + per-channel GR MAIN context creation: loads the staged container,
+    reserves one combined `0x473000` VRAM lease (`0x46c000` mapped staging + fixed
+    2 MiB golden MAIN region + `0x7000` three-page table block), uploads
+    instance/golden/MAIN page tables (WFI `0x210/0x214`, RAMFC `0xac=0x10000`,
+    golden header `+0x1c=1`) and keeps GPCCS/FECS + golden context live until
+    unpublish (restores saved PMC/hub state on teardown); logs `PreGspGrOwn` (incl.
+    tag 5 golden MAIN fb/va/capacity). Per-channel contexts allocate their own MAIN
+    lease, clone/patch the golden image into it (`CLONED_HEADER_WORDS`), map it at
+    `0xFF_E400_0000 + 2 MiB*channel` through a per-root `0xA000` aux GR table block,
+    bind WFI/RAMFC + global TLB flush before CCSR enable and log `PreGspGrCtx`.
+    Host-mocked only; not approved on the dock.
 - Firmware container: `\SystemRoot\System32\drivers\pascal_gp10x.bin`
   (43 roles, SHA-256 `B87793F4AB0E0A142838C6098731A6508CB748DEEF5E1CCC097B142EACC7A5B4`),
   staged from the user's own 582.78 `nvlddmkm.sys`; it is not in the repo or
@@ -178,14 +185,15 @@ Create under the driver's `Parameters` key (exact path per installer); use
    start, no WPR1/engine register). If the dock misbehaves, power-cycle the dock
    PSU.
 5. `Trial\PreGspStageE` -> `PreGspGr` tag 2 `[vram_address, total_bytes,
-   bundle_bytes | attrib_bytes << 32]`; expect `total_bytes = 0x26c000`, bundle
-   `0x3000`, attribute `0x207c00`, a 4 KiB-aligned GR staging lease (instance +
-   global CBs + two 0x20000 hub MMU debug buffers) plus a separate 4 KiB-aligned
-   `0x6000` page-table lease from the discovered heap, and both leases released
-   before return. This runs the same reversible VPR/WPR selector discovery as
-   Stage C/D, validates the GP10x GR roles/FECS/GPCCS records and decodes the
-   90,504-byte netlist; no engine register writes, uploads, Falcon start or GR
-   init occur.
+   bundle_bytes | attrib_bytes << 32]`; expect `total_bytes = 0x26c000` (the
+   staging-range field in the log), bundle `0x3000`, attribute `0x207c00`, a
+   4 KiB-aligned `0x46c000` staging+golden MAIN VRAM lease (instance + global CBs +
+   two 0x20000 hub MMU debug buffers + fixed 2 MiB golden MAIN context region at
+   offset `0x26c000`) plus a separate 4 KiB-aligned `0x7000` page-table lease from
+   the discovered heap, and both leases released before return. This runs the same
+   reversible VPR/WPR selector discovery as Stage C/D, validates the GP10x GR
+   roles/FECS/GPCCS records and decodes the 90,504-byte netlist; no engine register
+   writes, uploads, Falcon start or GR init occur.
 
 Do not add `Trial\PreGspStageCRun`, `Trial\PreGspStageDRun`,
 `Trial\PreGspStageERun`, `Trial\PreGspPublish`, `Trial\PreGspGrOwn` or
@@ -199,10 +207,11 @@ only after `PreGspSec2` reports a verified receipt
 `PreGspPmuStart`. `Trial\PreGspStageERun` is reachable only when Stage C +
 CUpload + CRun + DRun + Stage E + ERun are all present: after verified SEC2 and
 successful PMU start, it builds and PRAMIN-uploads the GR instance page and
-6-page staging page tables, cycles GR+PFIFO, programs the hub MMU debug buffers,
-runs PGRAPH init, starts GPCCS then FECS, queries context sizes and runs the
-golden-context sequence, then resets/restores PMC/hub state (`PreGspGrRun` tags
-1-4). These paths are implemented and host-mocked offline with real VRAM leases,
+7-page staging+golden page tables (mapped `0x46c000`, WFI `0x210/0x214`, RAMFC
+`0xac=0x10000`, golden header `+0x1c=1`), cycles GR+PFIFO, programs the hub MMU
+debug buffers, runs PGRAPH init, starts GPCCS then FECS, queries context sizes
+(capacity-checked at 2 MiB) and runs the golden-context sequence, then
+resets/restores PMC/hub state (`PreGspGrRun` tags 1-4). These paths are implemented and host-mocked offline with real VRAM leases,
 but the VRAM heap reserves only VGA `0x40000` and discovered WPR ranges (not
 display/console/BAR pages), the stock driver must be unbound to own the
 framebuffer, and the GP107 PTOP/SEC2/PMU/FECS/GPCCS/GR sequences are not
@@ -271,22 +280,33 @@ FECS/GPCCS start, PGRAPH init and golden-context creation over the GR staging
 page tables are host-mocked via the chained `Trial\PreGspStageERun` path.
 Persistent GR/golden ownership (`Trial\PreGspGrOwn`, requires
 `Trial\PreGspPublish`) is host-mocked too: `PreGspRuntime::GrOwner` retains one
-combined `0x272000` staging+tables VRAM lease, builds/PRAMIN-uploads the
-instance and page tables, runs the GR bring-up and keeps GPCCS/FECS and the
-golden context live without restoring PMC/hub state on success; any failure
-restores the saved MMU snapshot and refuses publication (`PreGspPub` code 12),
-while unpublish restores the saved MMU state before dropping the owner.
+combined `0x473000` VRAM lease (`0x46c000` mapped staging+golden/MAIN + `0x7000`
+page tables), builds/PRAMIN-uploads the instance and golden/MAIN page tables
+(WFI/RAMFC words and header `+0x1c=1`), runs the GR bring-up and keeps
+GPCCS/FECS and the golden context live without restoring PMC/hub state on
+success; any failure restores the saved MMU snapshot and refuses publication
+(`PreGspPub` code 12), while unpublish restores the saved MMU state before
+dropping the owner. Per-channel GR MAIN context creation over that golden owner
+is host-mocked: each context gets a per-channel MAIN lease (`MainContext`
+4 KiB..=2 MiB), the golden image is cloned into it and patched with
+`CLONED_HEADER_WORDS`, its leaf table lives in a per-root `0xA000` aux GR block
+(globals at `0xFF_E020_0000`, contexts at `0xFF_E400_0000 + 2 MiB*channel`), and
+SetRootPageTable binds WFI `0x210/0x214` + RAMFC `0xac |= 0x1_0000`, flushes
+posted writes and runs global TLB invalidation before CCSR bind/enable; release
+clears the mapping and returns the base/aux table blocks and context lease.
 The hardware interrupt path (`Trial\PreGspIntr`, requires `Trial\PreGspPublish`)
 is likewise host-mocked: PTOP-derived message-0 route table, MSI/MSI-X
 capability selection (XVE rearm only for single MSI), GR/CE non-stall + GR
 stall/PGRAPH/FECS host/Falcon/PMU decode, parked-stall recovery, synchronized
 enable/mask and DPC wake-event delivery to the completion worker. Live silicon
 interrupt delivery, persistent golden-context ownership and per-channel GR
-context creation over it remain unverified, so submitted work is not expected
+MAIN context binding/execution over it remain unverified on silicon (creation,
+cloning, mapping and release are host-mocked), so submitted work is not expected
 to execute on silicon yet; pushbuffer VAs must be below 1 TiB (higher VAs fail
 closed as faulted fences); all PRAMIN/CCSR/MMIO/runlist/root-page/BAR1 writes,
 the BAR1 table owner, engine discovery, the Stage E GR path, persistent GR
-ownership, the interrupt path and the host-aperture DDIs are host-mocked only.
+ownership, per-channel GR context mapping, the interrupt path and the
+host-aperture DDIs are host-mocked only.
 Expected records: `PreGspIntr`, `PreGspIntrCfg` (with `Trial\PreGspIntr`:
 `[1, gr_bit, ce_mask | nonstall<<32, stall | rearm<<32 | vector_mask<<40]` or
 `[0, detail, 0, 0]` and `PreGspPub` code 11 fail-closed), `PreGspIntrEn`
@@ -294,10 +314,13 @@ Expected records: `PreGspIntr`, `PreGspIntrCfg` (with `Trial\PreGspIntr`:
 64/start: `[flags, slots|stuck<<32, pgraph|pgraph_after<<32, parked|foreign<<32]`)
 and `PreGspIntrSrc` (`[fecs_host, fecs_falcon|gpccs<<32, pmu_status,
 pmu_pending]`), `PreGspGrOwn` (with `Trial\PreGspGrOwn`: tag 1 `[1, instance_fb,
-total_bytes | table_bytes<<32, golden_step | gpc<<8 | tpc<<16 | rop<<24]`,
-tag 2 `[2, main|zcull<<32, pm|preempt<<32, 0]`, tag 3 golden failure
-`[status|step<<32, fecs_mailbox0|gr_status<<32, unload_failed]`, tag 4 cleanup
-detail, tag 0 `[18, detail, 0, 0]` and `PreGspPub` code 12 fail-closed),
+staging_bytes | table_bytes<<32, golden_step | gpc<<8 | tpc<<16 | rop<<24]`
+with staging `0x26c000` and table block `0x7000` for the `0x473000` lease, tag 2
+`[2, main|zcull<<32, pm|preempt<<32, 0]`, tag 5 `[golden_fb, golden_va,
+capacity]` with capacity `0x200000`, tag 3 golden failure `[status|step<<32,
+fecs_mailbox0|gr_status<<32, unload_failed]`, tag 4 cleanup detail, tag 0
+`[18, detail, 0, 0]` where detail `0x50` means the FECS MAIN context exceeds the
+2 MiB region, and `PreGspPub` code 12 fail-closed),
 `PreGspVram`, `PreGspEng` (`[1,
 hardware_count, mask_lo, mask_hi]` or failure `[0, 15, detail, 0]`),
 `PreGspPub` tag 1 `[fb_bytes, local_bytes, aperture_bytes]`, `PreGspBar1`
@@ -309,7 +332,11 @@ total_bytes, bundle_bytes | attrib_bytes << 32]` or tag 3 failure; with the
 chained `Trial\PreGspStageERun` path also `PreGspGrRun` tag 1
 `[main|zcull<<32, pm|preempt<<32, step|gpc<<8|tpc<<16|rop<<24]`, tag 2 golden
 failure `[status|step<<32, fecs_mailbox0|gr_status<<32, unload_failed]`, tag 3
-`[17, detail, 0]`, tag 4 cleanup failure `[detail, 0, 0]`), `PreGspRoot`, `PreGspRunlist` (tag 1
+`[17, detail, 0]` with detail `0x50` for a MAIN context over the 2 MiB region,
+tag 4 cleanup failure `[detail, 0, 0]`), `PreGspRoot` (with GR ownership, GR
+context copy/header/map failures log code 6 detail 7/8 and a TLB flush failure
+logs code 6 detail `0x1000 | low12(NvStatus)`), `PreGspGrCtx` (with
+`Trial\PreGspGrOwn`: tag 1 `[channel, gr_ctx_fb, gr_ctx_va]`), `PreGspRunlist` (tag 1
 `[entries, runlist_fb, 0, 0]` or failure), `PreGspSub` (tag 1
 `[fence<<32|channel, put, va]`, tag 2 zero-length, tag 0 failure), and
 `PreGspChan` on SetRootPageTable/DestroyContext, `PreGspTlb` on an invalidate

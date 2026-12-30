@@ -541,3 +541,60 @@ fn bar1_v2_entries_and_pte_addresses_match_the_table_layout() {
     assert_eq!(plan.userd_pte_index(), 0);
     assert_eq!(bar1_pte_4k(0xE000_7000), Ok(0x0E00_0781));
 }
+
+#[test]
+fn private_gr_window_maps_globals_and_eight_channel_contexts_in_pde2_3() {
+    assert_eq!(GR_GLOBAL_VA_BASE, 0x0000_00ff_e020_0000);
+    assert_eq!(GR_CTX_VA_BASE, 0x0000_00ff_e400_0000);
+    assert_eq!(GR_CTX_STRIDE, 0x20_0000);
+    assert_eq!(GR_CTX_SLOTS, 8);
+    assert_eq!(GR_ROOT_TABLE_PAGES, 10);
+    assert_eq!(GR_ROOT_TABLE_BYTES, 0xa000);
+    for index in 0..GR_GLOBAL_PTE_PAGES {
+        let slot = gr_global_pde0_slot(index).unwrap();
+        let va = GR_GLOBAL_VA_BASE + index * GR_CTX_STRIDE;
+        assert_eq!((va >> 47) & 3, 0);
+        assert_eq!((va >> 38) & 0x1ff, CHANNEL_PD2_INDEX as u64);
+        assert_eq!((va >> 29) & 0x1ff, CHANNEL_PDE1_INDEX as u64);
+        assert_eq!((va >> 21) & 0xff, u64::from(slot));
+    }
+    assert!(gr_global_pde0_slot(GR_GLOBAL_PTE_PAGES).is_none());
+    for channel in 0..GR_CTX_SLOTS {
+        let va = gr_ctx_va(channel).unwrap();
+        let slot = gr_context_pde0_slot(channel).unwrap();
+        assert_eq!(va, GR_CTX_VA_BASE + u64::from(channel) * GR_CTX_STRIDE);
+        assert_eq!((va >> 47) & 3, 0);
+        assert_eq!((va >> 38) & 0x1ff, CHANNEL_PD2_INDEX as u64);
+        assert_eq!((va >> 29) & 0x1ff, CHANNEL_PDE1_INDEX as u64);
+        assert_eq!((va >> 21) & 0xff, u64::from(slot));
+        assert_eq!((va >> 12) & 0x1ff, 0);
+        assert_eq!(slot, 32 + u32::from(channel));
+        assert_ne!(slot, CHANNEL_PDE0_INDEX);
+    }
+    assert!(gr_ctx_va(GR_CTX_SLOTS).is_none());
+    assert!(gr_context_pde0_slot(GR_CTX_SLOTS).is_none());
+    // The two global and eight context leaf-table pages are distinct, 4 KiB
+    // pages inside the auxiliary block.
+    let base = 0xE000_0000u64;
+    let mut pages = Vec::new();
+    for index in 0..GR_GLOBAL_PTE_PAGES {
+        pages.push(gr_global_pte_page(base, index).unwrap());
+    }
+    for channel in 0..GR_CTX_SLOTS {
+        pages.push(gr_context_pte_page(base, channel).unwrap());
+    }
+    assert_eq!(pages.len(), GR_ROOT_TABLE_PAGES as usize);
+    for (index, &page) in pages.iter().enumerate() {
+        assert_eq!(page, base + index as u64 * PAGE_BYTES);
+    }
+    assert!(gr_global_pte_page(base, GR_GLOBAL_PTE_PAGES).is_none());
+    assert!(gr_context_pte_page(base, GR_CTX_SLOTS).is_none());
+    assert!(gr_global_pte_page(0, 0).is_none());
+    assert!(gr_global_pte_page(base + 1, 0).is_none());
+
+    let pde = gr_pde0_small_entry(0xE000_3000).unwrap();
+    assert_eq!(pde, 0x0e00_0302);
+    assert_eq!(gr_pde0_small_entry(0xE000_3001), Err(Error::Bounds));
+    assert_eq!(gr_leaf_pte(0xE000_4000), Ok(0x0e00_0481));
+    assert_eq!(gr_leaf_pte(0xE000_4001), Err(Error::Bounds));
+}

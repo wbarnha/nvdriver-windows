@@ -132,6 +132,9 @@ pub enum RunError {
     Reset,
     Init(NvStatus),
     Start(StartError),
+    /// The FECS-reported MAIN context size exceeds the mapped golden/MAIN
+    /// region capacity; refused before golden save so FECS cannot overrun it.
+    ContextTooLarge,
 }
 
 impl RunError {
@@ -144,6 +147,7 @@ impl RunError {
             Self::Reset => 0x40,
             Self::Init(status) => 0x1_0000 | status.0,
             Self::Start(error) => 0x1000 | error.detail(),
+            Self::ContextTooLarge => 0x50,
         }
     }
 }
@@ -453,10 +457,11 @@ fn cycle_gr<I: Io>(io: &mut I) -> Result<(), RunError> {
 }
 
 /// Runs PGRAPH reset/setup, the hub MMU debug-buffer programming, FECS/GPCCS
-/// start and context-size discovery, and golden-context creation over the
-/// caller-mapped GR staging VAs. The caller owns any later cleanup
-/// ([`restore_gr_state`]) and must not release the staging VRAM while FECS may
-/// still be bound to the instance.
+/// start and context-size discovery, checks the FECS MAIN context size against
+/// `main_ctx_capacity`, and creates the golden context over the caller-mapped
+/// GR staging/main VAs. The caller owns any later cleanup ([`restore_gr_state`])
+/// and must not release the staging VRAM while FECS may still be bound to the
+/// instance.
 pub fn run_gr<I: Io>(
     io: &mut I,
     lists: &NetlistInitLists<'_>,
@@ -464,6 +469,7 @@ pub fn run_gr<I: Io>(
     instance_fb: u64,
     mmu_write_fb: u64,
     mmu_read_fb: u64,
+    main_ctx_capacity: u32,
 ) -> Result<GrRunReport, RunError> {
     if !valid_init_lists(lists) {
         return Err(RunError::InvalidList);
@@ -479,6 +485,9 @@ pub fn run_gr<I: Io>(
     configure_mmu_buffers(io, mmu_write_fb, mmu_read_fb).map_err(RunError::State)?;
     let topology = gp106_gr_init::init(io, lists.sw_nonctx).map_err(RunError::Init)?;
     let context = start_fecs_gpccs(io).map_err(RunError::Start)?;
+    if context.main == 0 || context.main > main_ctx_capacity {
+        return Err(RunError::ContextTooLarge);
+    }
     let golden = gp104_gr_boot::create_golden(io, instance_fb, &topology, lists, global_cbs);
     Ok(GrRunReport {
         topology,
@@ -699,6 +708,7 @@ mod tests {
             INSTANCE,
             MMU_WRITE,
             MMU_READ,
+            MAIN,
         )
         .expect("GR bring-up on mock GP107");
         assert_eq!(
@@ -802,7 +812,15 @@ mod tests {
         };
         let mut io = Gr107::new();
         assert_eq!(
-            run_gr(&mut io, &invalid, &buffers(), INSTANCE, MMU_WRITE, MMU_READ),
+            run_gr(
+                &mut io,
+                &invalid,
+                &buffers(),
+                INSTANCE,
+                MMU_WRITE,
+                MMU_READ,
+                MAIN
+            ),
             Err(RunError::InvalidList)
         );
         assert!(io.writes.is_empty());
@@ -816,7 +834,8 @@ mod tests {
                 &no_buffers,
                 INSTANCE,
                 MMU_WRITE,
-                MMU_READ
+                MMU_READ,
+                MAIN
             ),
             Err(RunError::Buffers)
         );
@@ -827,7 +846,8 @@ mod tests {
                 &buffers(),
                 INSTANCE + 0x800,
                 MMU_WRITE,
-                MMU_READ
+                MMU_READ,
+                MAIN
             ),
             Err(RunError::InvalidAddresses)
         );
@@ -838,7 +858,8 @@ mod tests {
                 &buffers(),
                 INSTANCE,
                 MMU_WRITE,
-                1 << 37
+                1 << 37,
+                MAIN
             ),
             Err(RunError::InvalidAddresses)
         );
@@ -858,12 +879,35 @@ mod tests {
             INSTANCE,
             MMU_WRITE,
             MMU_READ,
+            MAIN,
         )
         .expect_err("mailbox 6 = 0x16 must fail");
         assert_eq!(
             error,
             RunError::Start(StartError::UnsupportedMailbox6(0x16))
         );
+
+        // A FECS MAIN size larger than the mapped golden/MAIN region is
+        // refused before the golden save.
+        let mut too_small = Gr107::new();
+        assert_eq!(
+            run_gr(
+                &mut too_small,
+                &lists.init(),
+                &buffers(),
+                INSTANCE,
+                MMU_WRITE,
+                MMU_READ,
+                MAIN - 1,
+            ),
+            Err(RunError::ContextTooLarge)
+        );
+        assert!(!too_small
+            .writes
+            .contains(&(FECS_METHOD_PUSH, FECS_METHOD_GOLDEN_SAVE)));
+        assert!(!too_small
+            .writes
+            .contains(&(FECS_METHOD_PUSH, FECS_METHOD_BIND)));
 
         // A context size below 4 KiB is refused.
         struct SizeIo {
@@ -935,6 +979,7 @@ mod tests {
             INSTANCE,
             INSTANCE + plan.mmu_write_offset,
             INSTANCE + plan.mmu_read_offset,
+            plan.golden_ctx_bytes as u32,
         )
         .expect("real GP102/GP10x netlist must run through GR bring-up");
         assert!(report.ok());
