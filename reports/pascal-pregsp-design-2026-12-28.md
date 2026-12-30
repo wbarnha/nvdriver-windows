@@ -859,6 +859,12 @@ passed; workspace lib 6148 passed / 164 ignored, miniport 530 passed, `.sys`
 `aace6b103a0bee91f63510ae7e60fc56a0ee3a28ab12a2639bbf0d763c1f87d4`, largest
 stack 1016 B, 0 SIMD.
 
+**Superseded 2026-12-30:** the unreadable-register fallbacks described below
+(`0x250000` plus VGA extra) were removed: a `0x250000` range is smaller than
+the derived minimum `0x270000`, so a driver allocation could land inside the
+display reservation. An unreadable `0x619f04` or `0x2a78` now fails publication
+with Display 6.
+
 **Stage F GP106/Pascal reserved-region derivation landed (`gp106.rs`,
 `display_plan.rs`, `stage_f.rs`, `[V]` host-tested behind `Trial\PreGspPublish`):**
 The display reservation now uses the GP106 reserved-region chain instead of a
@@ -1232,15 +1238,14 @@ discovery, `0x1_0000 | NvStatus` inventory, `0x20` no graphics engine, `0x21` du
 graphics engine), `PreGspDisp` (state 0 unreadable fuse failure, 1 callback absent, 2
 display fused off, 3 `[status|width<<32, height|pitch<<32, physical]`), `PreGspCons`
 (`[1, start, end, bytes]` or `[0, detail, 0, 0]`), `PreGspVga` (tag 1 `[raw_0x619f04,
-extra_bytes, 0]` or tag 0 `[raw, 0x100000, 0]`), `PreGspResv` (tag 1
+extra_bytes, 0]`), `PreGspResv` (tag 1
 `[reserved_base, reserved_size, hidden_bytes]` for the derived GP106/Pascal
-reserved region, or tag 0 `[raw_2a78, vga_unreadable|detail, 0]` on unreadable
-fallback/derivation failure), `PreGspHeap` (tag 1 `[ltc_count, comptag_bytes,
+reserved region, or tag 0 `[raw_2a78, raw_0x619f04, 1]` for an unreadable
+register and `[raw_2a78, detail, 0]` on a derivation failure), `PreGspHeap` (tag 1 `[ltc_count, comptag_bytes,
 heap_lower_bound]` from `0x12006c`/`0x17e3f4`, or tag 0 `[raw_ltc,
 raw_geometry, 0/1]`; diagnostic only), `PreGspDispRes` (`[1, start, end, bytes]` for the
 Pascal EVO top-of-VRAM reservation: derived reserved region + ISO heap
-`0x240000`, or fallback `0x250000` + VGA extra; tag 0 `[0, detail, 0, 0]`
-including detail 6), `PreGspUuid` (`[1, uuid_lo, uuid_hi, 0]` or
+`0x240000`; tag 0 `[0, detail, 0, 0]` including detail 6), `PreGspUuid` (`[1, uuid_lo, uuid_hi, 0]` or
 `[0, 0, 0, 0]`), `PreGspIntr` `[intr_trial_on, bar1_bound, host_present, 16]`,
 `PreGspIntrCfg` (with `Trial\PreGspIntr`: `[1, gr_bit, ce_mask | nonstall<<32, stall |
 rearm<<32 | vector_mask<<40]` or `[0, detail, 0, 0]`), `PreGspIntrEn` (completion-thread

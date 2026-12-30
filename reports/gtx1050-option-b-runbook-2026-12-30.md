@@ -43,9 +43,10 @@ driver, certificate, or GPU state was changed.**
   from LTC count `0x12006c` and geometry `0x17e3f4`, and `PreGspDispRes` for the
   combined reserved region + 4-head ISO heap top-of-VRAM reservation when
   display is fused on (baseline `0x270000`; `0x2b0000` with a 256 KiB VGA
-  workspace; fallback `0x350000` for an unreadable VGA register; unreadable
-  `0x2a78` falls back to `0x250000`; readable inputs that reach the 1 MiB
-  reserved-region limit fail closed with Display 6); if the dock GPU is not the
+  workspace; at most `0x330000`). An unreadable `0x619f04` or `0x2a78`, or
+  inputs that reach the 1 MiB reserved-region limit, fail publication with
+  Display 6 (`PreGspResv` tag 0, third word 1 for an unreadable register); if
+  the dock GPU is not the
   POST device, `DxgkCbAcquirePostDisplayOwnership` may return an empty
   framebuffer and no console range is subtracted. It also logs `PreGspUuid` tag
   1 `[uuid_lo, uuid_hi, 0]` after completing GPU init with the hardware fuse

@@ -190,6 +190,32 @@ fn fb_owner_excludes_extra_display_range_from_free_list() {
 }
 
 #[test]
+fn fb_owner_excludes_overlapping_ranges_together() {
+    let mut bus = SimBus::new();
+    let mut owner = FbOwner::discover(&mut bus).expect("4 GiB discovery");
+    // Across a WPR range, and two display reservations that overlap.
+    let ranges = [
+        (0x12_0000, 0x20_0000),
+        (FOUR_GIB - 0x33_0000, FOUR_GIB),
+        (FOUR_GIB - 0x80_0000, FOUR_GIB - 0x10_0000),
+    ];
+    for (start, end) in ranges {
+        owner.exclude(vram::Range { start, end }).unwrap();
+    }
+    for &free in owner.free_ranges() {
+        assert!(!overlaps(free, WPR_PROTECTED));
+        for reserved in ranges {
+            assert!(
+                !overlaps(free, reserved),
+                "{free:x?} overlaps {reserved:x?}"
+            );
+        }
+    }
+    let top = owner.allocate(0x1000, 0x1000).unwrap();
+    assert_eq!(top.address() + top.bytes(), FOUR_GIB - 0x80_0000);
+}
+
+#[test]
 fn fb_owner_failure_restores_selectors_and_reports_probe_or_recovery_errors() {
     // Fail on the very first read: no selector was changed, recover succeeds.
     let mut bus = SimBus::new();

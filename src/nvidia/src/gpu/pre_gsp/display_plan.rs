@@ -63,17 +63,6 @@ pub const fn pascal_evo_iso_heap_bytes(heads: u32) -> u64 {
     raw.wrapping_add(INTERNAL_DISPLAY_ALIGN_BYTES - 1) & !(INTERNAL_DISPLAY_ALIGN_BYTES - 1)
 }
 
-/// Total Pascal EVO internal display reservation: 64 KiB display-instance
-/// memory plus the 4-head ISO heap (`0x24_0000`), i.e. `0x25_0000`.
-pub const fn pascal_evo_internal_display_bytes() -> u64 {
-    PASCAL_EVO_DISPLAY_INSTANCE_BYTES + pascal_evo_iso_heap_bytes(PASCAL_EVO_DISPLAY_HEADS)
-}
-
-/// Maximum aligned VGA-workspace extra reserved when the Pascal EVO base
-/// register is unreadable. `_nv044084rm` itself returns at most `0xfffff`,
-/// which rounds to this 1 MiB contribution once aligned to 64 KiB.
-pub const PASCAL_EVO_VGA_WORKSPACE_MAX_EXTRA_BYTES: u64 = 0x10_0000;
-
 /// `true` for a display register word that did not answer: all-ones bus loss or
 /// a `0xbadXXXXX` PRI error signature.
 pub const fn vga_register_unreadable(raw: u32) -> bool {
@@ -94,26 +83,6 @@ pub const fn pascal_evo_vga_workspace_extra_bytes(fb_bytes: u64, reg: u32) -> u6
     }
     let megabytes = (fb_bytes + 0xfffff) >> 20;
     placement::vga_workspace_extra_bytes(megabytes, reg)
-}
-
-/// Conservative top-of-VRAM range for Pascal EVO display ownership: the
-/// display-instance + 4-head ISO-heap reservation (`0x25_0000`) plus the
-/// VGA-workspace extra bytes derived from `_nv044084rm`, rounded up to 64 KiB.
-pub fn pascal_evo_display_range(fb_bytes: u64, vga_extra_bytes: u64) -> Result<Range, Error> {
-    let bytes = pascal_evo_internal_display_bytes()
-        .checked_add(vga_extra_bytes)
-        .ok_or(Error::Overflow)?;
-    let rounded = bytes
-        .checked_add(CONSOLE_ALIGN_BYTES - 1)
-        .ok_or(Error::Overflow)?
-        & !(CONSOLE_ALIGN_BYTES - 1);
-    if fb_bytes < rounded {
-        return Err(Error::OutsideFramebuffer);
-    }
-    Ok(Range {
-        start: fb_bytes - rounded,
-        end: fb_bytes,
-    })
 }
 
 /// Derives the GP106/Pascal top reserved region (`_nv044065rm` display
@@ -148,17 +117,6 @@ pub fn pascal_evo_reserved_display_range(
         },
         reserved,
     ))
-}
-
-/// Conservative top-of-VRAM range covering the Pascal EVO display-instance and
-/// ISO-heap reservations without a VGA-workspace contribution. Stock GP106
-/// placement puts DisplayInstanceMemory at the top of the reserved region with
-/// BAR page tables below it and the ISO heap in the internal heap; without
-/// those placement inputs this model reserves one contiguous top range for the
-/// WDDM budget and driver-heap exclusion. [`pascal_evo_display_range`] adds the
-/// EVO VGA-workspace extra derived from register `0x619f04`.
-pub fn pascal_evo_internal_display_range(fb_bytes: u64) -> Result<Range, Error> {
-    pascal_evo_display_range(fb_bytes, 0)
 }
 
 /// Subset of WDDM `DXGK_DISPLAY_INFORMATION` needed to derive a VRAM range.
@@ -314,23 +272,11 @@ mod tests {
     }
 
     #[test]
-    fn pascal_evo_internal_display_reservations_cover_instance_and_iso_heap() {
+    fn pascal_evo_display_instance_and_iso_heap_sizes() {
         assert_eq!(pascal_evo_iso_heap_bytes(0), 0x4_0000);
         assert_eq!(pascal_evo_iso_heap_bytes(1), 0xc_0000);
         assert_eq!(pascal_evo_iso_heap_bytes(4), 0x24_0000);
         assert_eq!(PASCAL_EVO_DISPLAY_INSTANCE_BYTES, 0x1_0000);
-        assert_eq!(pascal_evo_internal_display_bytes(), 0x25_0000);
-        assert_eq!(
-            pascal_evo_internal_display_range(FOUR_GIB),
-            Ok(Range {
-                start: FOUR_GIB - 0x25_0000,
-                end: FOUR_GIB,
-            })
-        );
-        assert_eq!(
-            pascal_evo_internal_display_range(0x24_ffff),
-            Err(Error::OutsideFramebuffer)
-        );
     }
 
     #[test]
@@ -369,26 +315,6 @@ mod tests {
             pascal_evo_vga_workspace_extra_bytes(FOUR_GIB, reg_oob),
             0x1_0000
         );
-
-        // Combined range adds the VGA extra and rounds the total to 64 KiB.
-        assert_eq!(
-            pascal_evo_display_range(FOUR_GIB, 0x4_0000),
-            Ok(Range {
-                start: FOUR_GIB - 0x29_0000,
-                end: FOUR_GIB,
-            })
-        );
-        assert_eq!(
-            pascal_evo_display_range(FOUR_GIB, 0x12345),
-            Ok(Range {
-                start: FOUR_GIB - 0x27_0000,
-                end: FOUR_GIB,
-            })
-        );
-        assert_eq!(
-            pascal_evo_display_range(0x29_0000 - 1, 0x4_0000),
-            Err(Error::OutsideFramebuffer)
-        );
     }
 
     #[test]
@@ -424,11 +350,23 @@ mod tests {
             }
         );
 
+        // The largest reserved region `_nv043823rm` accepts: 0xf0000, so the
+        // range never exceeds 0x330000.
+        let (range, reserved) = pascal_evo_reserved_display_range(FOUR_GIB, 0, 0xc_0000).unwrap();
+        assert_eq!(reserved.size, 0xf_0000);
+        assert_eq!(range.start, FOUR_GIB - 0x33_0000);
+
         // A readable VGA-workspace extra that pushes the aligned reserved size
         // to >= 1 MiB hits `_nv043823rm`'s refusal and fails closed.
+        for extra in [0xd_0000, 0x10_0000] {
+            assert_eq!(
+                pascal_evo_reserved_display_range(FOUR_GIB, 0, extra),
+                Err(Error::ReservedRegion)
+            );
+        }
         assert_eq!(
-            pascal_evo_reserved_display_range(FOUR_GIB, 0, 0x10_0000),
-            Err(Error::ReservedRegion)
+            pascal_evo_reserved_display_range(0x27_0000 - 1, 0, 0),
+            Err(Error::OutsideFramebuffer)
         );
     }
 

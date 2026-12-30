@@ -5581,6 +5581,116 @@ fn pre_gsp_uuid_uses_fuse_sha1_and_falls_back_on_unreadable_reads() {
 }
 
 #[test]
+fn pre_gsp_driver_allocations_never_intersect_a_reservation() {
+    use nv_win_core::gpu::pre_gsp::display_plan::PostDisplayInfo;
+    use nv_win_core::gpu::pre_gsp::wddm_plan;
+    use nv_win_core::gpu::MmioAccess;
+
+    const BAR1_PA: u64 = 0x10_0000_0000;
+    // 2 GiB and 4 GiB GTX 1050.
+    for (memory_range, fb) in [(0x1bu32, 2u64 << 30), (0x2b, 4 << 30)] {
+        with_adapter(|ctx| {
+            let bar = nv_win_abi::wddm::PciResourceBar {
+                bar_index: 0,
+                flags: 0,
+                physical_address: 0x2000_0000,
+                size: 0x0080_0000,
+            };
+            let mut mapped = unsafe { MappedBar0::map(bar) }.expect("mock BAR0");
+            MmioAccess::write32(&mut mapped, 0x0002_240c, 2);
+            MmioAccess::write32(&mut mapped, 0x0010_0ce0, memory_range);
+            MmioAccess::write32(&mut mapped, 0x0012_006c, 2);
+            MmioAccess::write32(&mut mapped, 0x0010_0cd0, 7);
+            MmioAccess::write32(&mut mapped, 0x0010_0cd4, 5);
+            // A VGA workspace 768 KiB below the top gives the largest reserved
+            // region stock accepts, a 0x330000 display reservation.
+            let vga = (((fb - 0xc_0000) >> 16) as u32) << 8 | 0x8;
+            MmioAccess::write32(&mut mapped, 0x0061_9f04, vga);
+            let display = (fb - 0x33_0000, fb);
+            // A POST framebuffer overlapping that reservation from below.
+            let post = (fb - 0x90_0000, fb - 0x90_0000 + 0x7f_0000);
+            let info = PostDisplayInfo {
+                width: 1920,
+                height: 1080,
+                pitch: 7680,
+                color_format: 22,
+                physical_address: BAR1_PA + post.0,
+            };
+            let mut plan = wddm_plan::PublicationPlan::EMPTY;
+            let owner = PreGspRuntime::prepare_owned_with_display(
+                &mut mapped,
+                fb,
+                16 << 30,
+                None,
+                wddm_plan::GP107_RESERVED_BYTES,
+                BAR1_PA,
+                Some(&info),
+                true,
+                &mut plan,
+            )
+            .unwrap();
+            ctx.pre_gsp.activate(&plan, owner).unwrap();
+            ctx.pre_gsp.ensure_channel(false, 0x55).unwrap();
+            ctx.pre_gsp.ensure_channel(false, 0x66).unwrap();
+
+            let mut leases = std::vec![
+                (
+                    ctx.pre_gsp.userd_pool_fb(),
+                    crate::pascal_mmu::USERD_POOL_BYTES,
+                ),
+                (
+                    ctx.pre_gsp.bar1_fb(),
+                    ctx.pre_gsp.bar1_plan().allocation_bytes(),
+                ),
+                // The runlist page.
+                (ctx.pre_gsp.runlist_fb(), 0x1000),
+            ];
+            for slot in ctx.pre_gsp.roots() {
+                leases.extend([
+                    (slot.shim_fb, nv_win_core::mmu::pascal_wddm::ROOT_SHIM_BYTES),
+                    (
+                        slot.instance_fb,
+                        nv_win_core::fifo::pascal_channel::INSTANCE_BYTES,
+                    ),
+                    (
+                        slot.gpfifo_fb,
+                        nv_win_core::fifo::pascal_channel::GPFIFO_BYTES,
+                    ),
+                    (
+                        slot.completion_fb,
+                        nv_win_core::fifo::pascal_channel::COMPLETION_PAGE_BYTES,
+                    ),
+                ]);
+            }
+            // Then every byte the owner still hands out.
+            let mut bytes = fb;
+            while bytes >= 0x1000 {
+                match ctx.pre_gsp.allocate_vram(bytes, 0x1000) {
+                    Ok(lease) => leases.push((lease.address(), lease.bytes())),
+                    Err(_) => bytes /= 2,
+                }
+            }
+            for (index, &(start, bytes)) in leases.iter().enumerate() {
+                let end = start + bytes;
+                assert!(start >= plan.segments.local_bytes && end <= fb);
+                for reserved in [display, post] {
+                    assert!(
+                        end <= reserved.0 || start >= reserved.1,
+                        "lease {start:#x}..{end:#x} overlaps {reserved:x?}"
+                    );
+                }
+                for &(other, other_bytes) in &leases[index + 1..] {
+                    assert!(end <= other || start >= other + other_bytes);
+                }
+            }
+            // The exhaustion reaches the reservation boundary.
+            assert!(leases.iter().any(|&(start, bytes)| start + bytes == post.0));
+            unsafe { mapped.unmap() };
+        });
+    }
+}
+
+#[test]
 fn pre_gsp_stage_f_excludes_post_display_console_range_and_fails_closed() {
     use nv_win_core::gpu::pre_gsp::display_plan::PostDisplayInfo;
     use nv_win_core::gpu::pre_gsp::wddm_plan;
@@ -5746,47 +5856,32 @@ fn pre_gsp_stage_f_excludes_post_display_console_range_and_fails_closed() {
     .unwrap();
     assert_eq!(plan.memory.excluded_bytes, wddm_plan::VGA_DISPLAY_BYTES);
 
-    // An unreadable VGA base register reserves the 1 MiB worst case.
-    nv_win_core::gpu::MmioAccess::write32(&mut mapped, 0x0061_9f04, u32::MAX);
-    let mut plan = wddm_plan::PublicationPlan::EMPTY;
-    let _owner = PreGspRuntime::prepare_owned_with_display(
-        &mut mapped,
-        BAR1_BYTES,
-        16 << 30,
-        None,
-        wddm_plan::GP107_RESERVED_BYTES,
-        BAR1_PA,
-        Some(&none),
-        true,
-        &mut plan,
-    )
-    .unwrap();
-    assert_eq!(
-        plan.memory.excluded_bytes,
-        wddm_plan::VGA_DISPLAY_BYTES + 0x35_0000
-    );
-
-    // An unreadable fault-buffer entry register also falls back to the
-    // conservative 0x250000 display-instance + ISO-heap range.
-    nv_win_core::gpu::MmioAccess::write32(&mut mapped, 0x0061_9f04, 0);
-    nv_win_core::gpu::MmioAccess::write32(&mut mapped, 0x0000_2a78, u32::MAX);
-    let mut plan = wddm_plan::PublicationPlan::EMPTY;
-    let _owner = PreGspRuntime::prepare_owned_with_display(
-        &mut mapped,
-        BAR1_BYTES,
-        16 << 30,
-        None,
-        wddm_plan::GP107_RESERVED_BYTES,
-        BAR1_PA,
-        Some(&none),
-        true,
-        &mut plan,
-    )
-    .unwrap();
-    assert_eq!(
-        plan.memory.excluded_bytes,
-        wddm_plan::VGA_DISPLAY_BYTES + 0x25_0000
-    );
+    // The layout is derived from both discovery words: an unreadable one
+    // refuses publication instead of guessing a smaller range.
+    for (vga, fault) in [
+        (u32::MAX, 0),
+        (0xbadf_1238, 0),
+        (0, u32::MAX),
+        (0, 0xbad0_0000),
+        (u32::MAX, u32::MAX),
+    ] {
+        nv_win_core::gpu::MmioAccess::write32(&mut mapped, 0x0061_9f04, vga);
+        nv_win_core::gpu::MmioAccess::write32(&mut mapped, 0x0000_2a78, fault);
+        assert!(matches!(
+            PreGspRuntime::prepare_owned_with_display(
+                &mut mapped,
+                BAR1_BYTES,
+                16 << 30,
+                None,
+                wddm_plan::GP107_RESERVED_BYTES,
+                BAR1_PA,
+                Some(&none),
+                true,
+                &mut wddm_plan::PublicationPlan::default(),
+            ),
+            Err(crate::stage_f::StageFError::Display(6))
+        ));
+    }
     nv_win_core::gpu::MmioAccess::write32(&mut mapped, 0x0000_2a78, 0);
 
     // A readable VGA workspace base at top - 0xF0000 yields extra 0xF0000;

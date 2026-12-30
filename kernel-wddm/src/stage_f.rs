@@ -119,9 +119,9 @@ fn display_error_detail(error: display_plan::Error) -> u32 {
 
 /// Reads the Pascal EVO VGA-workspace base (`0x619f04`) and GP106 fault-buffer
 /// entry count (`0x2a78`), logs `PreGspVga`/`PreGspResv`, and returns the
-/// top-of-VRAM display reservation. Unreadable register words fall back to the
-/// conservative `0x250000` + VGA-extra range; readable words use the GP106
-/// reserved-region chain (derived reserved region + 4-head ISO heap).
+/// top-of-VRAM display reservation: the GP106 reserved-region chain plus the
+/// 4-head ISO heap. The layout is derived from both words, so an unreadable one
+/// refuses publication.
 #[inline(never)]
 fn pascal_evo_display_reservation(
     bar0: &MappedBar0,
@@ -129,34 +129,22 @@ fn pascal_evo_display_reservation(
 ) -> Result<Range, display_plan::Error> {
     let raw_vga =
         nv_win_core::gpu::MmioAccess::read32(bar0, display_plan::PASCAL_EVO_VGA_WORKSPACE_BASE);
-    let vga_unreadable = display_plan::vga_register_unreadable(raw_vga);
-    let vga_extra = if vga_unreadable {
-        crate::klog::record(
-            b"PreGspVga",
-            0,
-            u64::from(raw_vga),
-            display_plan::PASCAL_EVO_VGA_WORKSPACE_MAX_EXTRA_BYTES,
-            0,
-        );
-        display_plan::PASCAL_EVO_VGA_WORKSPACE_MAX_EXTRA_BYTES
-    } else {
-        let extra = display_plan::pascal_evo_vga_workspace_extra_bytes(fb_bytes, raw_vga);
-        crate::klog::record(b"PreGspVga", 1, u64::from(raw_vga), extra, 0);
-        extra
-    };
     let raw_fault =
         nv_win_core::gpu::MmioAccess::read32(bar0, nv_win_core::mmu::gp106::FAULT_BUFFER_ENTRIES);
-    let fault_unreadable = display_plan::vga_register_unreadable(raw_fault);
-    if vga_unreadable || fault_unreadable {
+    if display_plan::vga_register_unreadable(raw_vga)
+        || display_plan::vga_register_unreadable(raw_fault)
+    {
         crate::klog::record(
             b"PreGspResv",
             0,
             u64::from(raw_fault),
-            u64::from(vga_unreadable),
-            0,
+            u64::from(raw_vga),
+            1,
         );
-        return display_plan::pascal_evo_display_range(fb_bytes, vga_extra);
+        return Err(display_plan::Error::ReservedRegion);
     }
+    let vga_extra = display_plan::pascal_evo_vga_workspace_extra_bytes(fb_bytes, raw_vga);
+    crate::klog::record(b"PreGspVga", 1, u64::from(raw_vga), vga_extra, 0);
     match display_plan::pascal_evo_reserved_display_range(fb_bytes, raw_fault, vga_extra) {
         Ok((range, reserved)) => {
             crate::klog::record(
@@ -663,9 +651,9 @@ impl PreGspRuntime {
     /// instance blocks + BAR2 page levels + `_nv044084rm` VGA extra) plus the
     /// 4-head ISO heap and log `PreGspVga`/`PreGspResv`. When the reserved
     /// region derives, a diagnostic `PreGspHeap` lower bound is computed from
-    /// the LTC count (`0x12006c`) and geometry (`0x17e3f4`). Unreadable words
-    /// fall back to the conservative `0x250000` + VGA-extra range; fused-off
-    /// display skips the reads. `plan` is written only on success, in
+    /// the LTC count (`0x12006c`) and geometry (`0x17e3f4`). An unreadable
+    /// word or an underivable region fails closed; fused-off display skips
+    /// the reads. `plan` is written only on success, in
     /// place: it is too large to be copied through a return value on a kernel
     /// stack.
     #[inline(never)]
