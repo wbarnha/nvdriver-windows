@@ -5410,107 +5410,95 @@ const POST_MODE: DxgkDisplayInformation = DxgkDisplayInformation {
     acpi_id: 0x8001_0400,
 };
 
+/// No connectivity source exists (no hot-plug or DDC read), so the release
+/// refuses whatever the acquired mode, the requested target or the software
+/// display state say, and leaves the output and the adapter alone.
 #[test]
-fn post_display_release_returns_exactly_the_acquired_display() {
-    with_adapter(|ctx| {
-        ctx.post_display = POST_MODE;
-        assert_eq!(release_post_display(ctx, 0x2200), (0, POST_MODE));
-        // Ownership is handed back once: a second call has nothing to return.
-        assert_eq!(
-            release_post_display(ctx, 0x2200),
-            (NtStatus::NOT_SUPPORTED.raw(), DISPLAY_SENTINEL)
-        );
-    });
-    // After a boot the system has no target or ACPI identifier yet. The
-    // target comes from the release call; an absent ACPI identifier stays 0.
-    with_adapter(|ctx| {
-        ctx.post_display = DxgkDisplayInformation {
+fn post_display_release_refuses_without_a_connectivity_source() {
+    let acquired = [
+        POST_MODE,
+        // After a boot the system has no target or ACPI identifier yet.
+        DxgkDisplayInformation {
             target_id: u32::MAX,
             acpi_id: 0,
             ..POST_MODE
-        };
-        let expected = DxgkDisplayInformation {
-            target_id: 0x2200,
-            acpi_id: 0,
-            ..POST_MODE
-        };
-        assert_eq!(release_post_display(ctx, 0x2200), (0, expected));
-    });
-}
-
-#[test]
-fn post_display_release_without_valid_display_refuses_before_stopping() {
-    let refused = [
+        },
         DxgkDisplayInformation::default(),
-        // Width 0: the system reported no POST display.
+        // Pitch below the width of a 32-bit mode.
         DxgkDisplayInformation {
-            target_id: u32::MAX,
-            ..DxgkDisplayInformation::default()
-        },
-        DxgkDisplayInformation {
-            width: 0,
+            pitch: 1920,
             ..POST_MODE
         },
-        DxgkDisplayInformation {
-            pitch: 0,
-            ..POST_MODE
-        },
-        DxgkDisplayInformation {
-            physical_address: 0,
-            ..POST_MODE
-        },
-        // D3DDDIFMT_R8G8B8 may not be handed back.
+        // D3DDDIFMT_R8G8B8.
         DxgkDisplayInformation {
             color_format: 20,
             ..POST_MODE
         },
     ];
-    for info in refused {
-        with_adapter(|ctx| {
-            ctx.post_display = info;
-            ctx.fb_bytes = 0x1234_0000;
-            assert_eq!(
-                release_post_display(ctx, 0x1100),
-                (NtStatus::NOT_SUPPORTED.raw(), DISPLAY_SENTINEL)
-            );
-            // Dxgkrnl calls StopDevice after a failure: nothing is torn down.
-            assert_eq!(ctx.fb_bytes, 0x1234_0000);
-        });
+    for info in acquired {
+        for requested in [0x100, 0x1100, 0x2200, u32::MAX] {
+            // Head 0 starts "connected"; neither value is evidence.
+            for connected in [true, false] {
+                with_adapter(|ctx| {
+                    ctx.post_display = info;
+                    ctx.fb_bytes = 0x1234_0000;
+                    ctx.display.heads[0].connected = connected;
+                    let accesses = device_accesses();
+                    for _ in 0..2 {
+                        assert_eq!(
+                            release_post_display(ctx, requested),
+                            (NtStatus::NOT_SUPPORTED.raw(), DISPLAY_SENTINEL)
+                        );
+                    }
+                    // Dxgkrnl calls StopDevice next: nothing was stopped.
+                    assert_eq!((ctx.post_display, ctx.fb_bytes), (info, 0x1234_0000));
+                    assert_eq!(device_accesses(), accesses);
+                });
+            }
+        }
     }
+}
+
+#[test]
+fn post_display_release_refuses_removed_adapters_and_null_output() {
     with_adapter(|ctx| {
         ctx.post_display = POST_MODE;
         ctx.surprise_removed.store(true, Ordering::Release);
         assert_eq!(
-            release_post_display(ctx, 0x1100),
+            release_post_display(ctx, 0x100),
             (NtStatus::NOT_SUPPORTED.raw(), DISPLAY_SENTINEL)
         );
-        ctx.surprise_removed.store(false, Ordering::Release);
         let null = unsafe {
             dxgk_ddi_stop_device_and_release_post_display_ownership(
                 from_mut(ctx).cast(),
-                0x1100,
+                0x100,
                 null_mut(),
             )
         };
         assert_eq!(null, NtStatus::INVALID_PARAMETER.raw());
-        assert_eq!(ctx.post_display, POST_MODE);
     });
 }
 
+/// A device that cannot stop: the release still writes nothing and touches no
+/// hardware, and the StopDevice that follows reports the failure itself.
 #[test]
-fn post_display_release_fails_when_the_device_cannot_stop() {
+fn post_display_release_leaves_a_failing_stop_to_stop_device() {
     use nv_win_core::gpu::MmioAccess;
     with_adapter(|ctx| {
         pre_gsp_running_context(ctx);
         ctx.post_display = POST_MODE;
         // The runlist update never leaves the pending state.
         MmioAccess::write32(&mut ctx.bar0_map, 0x2284, 0x0010_0000);
+        let accesses = device_accesses();
         assert_eq!(
-            release_post_display(ctx, 0x1100),
-            (NtStatus::UNSUCCESSFUL.raw(), DISPLAY_SENTINEL)
+            release_post_display(ctx, 0x100),
+            (NtStatus::NOT_SUPPORTED.raw(), DISPLAY_SENTINEL)
         );
-        // Kept for the retry.
-        assert_eq!(ctx.post_display, POST_MODE);
+        assert_eq!(device_accesses(), accesses);
+        assert_eq!(
+            unsafe { dxgk_ddi_stop_device(from_mut(ctx).cast()) },
+            NtStatus::UNSUCCESSFUL.raw()
+        );
         unsafe { ctx.bar0_map.unmap() };
     });
 }

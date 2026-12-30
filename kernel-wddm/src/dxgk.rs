@@ -338,12 +338,6 @@ const _: () = {
 };
 
 impl DxgkDisplayInformation {
-    /// `D3DDDI_ID_UNINITIALIZED`: the usual `TargetId` after a system boot.
-    const TARGET_UNINITIALIZED: u32 = u32::MAX;
-    /// `D3DDDIFMT_A8R8G8B8` and `D3DDDIFMT_X8R8G8B8`, the only two formats a
-    /// driver may hand back when it releases the POST display.
-    const RELEASE_FORMATS: [u32; 2] = [21, 22];
-
     fn geometry(&self) -> nv_win_core::gpu::pre_gsp::display_plan::PostDisplayInfo {
         nv_win_core::gpu::pre_gsp::display_plan::PostDisplayInfo {
             width: self.width,
@@ -352,26 +346,6 @@ impl DxgkDisplayInformation {
             color_format: self.color_format,
             physical_address: self.physical_address,
         }
-    }
-
-    /// What the driver returns when it releases the display it acquired, or
-    /// `None` when it holds no display information it could truthfully return.
-    /// The driver never changes the POST mode, so the acquired mode is still
-    /// the current one. A `TargetId` the system never initialized is replaced
-    /// by the target the system names in the release call.
-    fn released(&self, target_id: u32) -> Option<Self> {
-        let scanned_out = matches!(self.geometry().reservation_bytes(), Ok(bytes) if bytes != 0);
-        if !scanned_out || !Self::RELEASE_FORMATS.contains(&self.color_format) {
-            return None;
-        }
-        Some(Self {
-            target_id: if self.target_id == Self::TARGET_UNINITIALIZED {
-                target_id
-            } else {
-                self.target_id
-            },
-            ..*self
-        })
     }
 }
 
@@ -11959,11 +11933,12 @@ unsafe extern "system" fn dxgk_ddi_set_power_p_state(
     NtStatus::SUCCESS.raw()
 }
 
-/// PASSIVE_LEVEL. `STATUS_SUCCESS` means the device is stopped and
-/// `display_info` describes the display that stays visible: Dxgkrnl does not
-/// call StopDevice afterwards. Any failure leaves `display_info` untouched and
-/// makes Dxgkrnl call StopDevice itself, so a driver without POST display
-/// information refuses before it stops anything.
+/// PASSIVE_LEVEL. `STATUS_SUCCESS` would hand Dxgkrnl a display that stays
+/// visible on a connected target. The DDI requires checking that connection
+/// first, and this driver cannot: it has no hot-plug or DDC read, and
+/// `ctx.display` is software state that starts with head 0 "connected". So it
+/// refuses before stopping anything and leaves `display_info` untouched, and
+/// Dxgkrnl calls StopDevice.
 unsafe extern "system" fn dxgk_ddi_stop_device_and_release_post_display_ownership(
     miniport_device_context: Pvoid,
     target_id: u32,
@@ -11972,20 +11947,8 @@ unsafe extern "system" fn dxgk_ddi_stop_device_and_release_post_display_ownershi
     if miniport_device_context.is_null() || display_info.is_null() {
         return NtStatus::INVALID_PARAMETER.raw();
     }
-    let ctx = miniport_device_context.cast::<WddmAdapterContext>();
-    // A removed adapter scans nothing out.
-    if unsafe { adapter_removed(ctx) } {
-        return NtStatus::NOT_SUPPORTED.raw();
-    }
-    let Some(released) = (unsafe { (*ctx).post_display }).released(target_id) else {
-        klog::record(b"PostRelNo", u64::from(target_id), 0, 0, 0);
-        return NtStatus::NOT_SUPPORTED.raw();
-    };
-    let status = unsafe { dxgk_ddi_stop_device(miniport_device_context) };
-    if status == NtStatus::SUCCESS.raw() {
-        unsafe { display_info.write(released) };
-    }
-    status
+    klog::record(b"PostRelNo", u64::from(target_id), 0, 0, 0);
+    NtStatus::NOT_SUPPORTED.raw()
 }
 
 unsafe extern "system" fn dxgk_ddi_system_display_enable(
