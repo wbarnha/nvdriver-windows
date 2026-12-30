@@ -91,7 +91,8 @@ pub(crate) enum StageFError {
     Bar1(u32),
     /// Pascal channel submission failure detail: 1 channel not bound/enabled,
     /// 2 ring full, 3 GPFIFO entry encoding, 4 PRAMIN/GP_GET, 5 doorbell write,
-    /// 6 submission queue full.
+    /// 6 submission queue full, 7 paging commands without a paging engine,
+    /// 8 a GPFIFO list in private data.
     Submit(u32),
     /// Pascal runlist submission failure detail: 1 invalid shape, 2 PRAMIN
     /// upload/flush, 3 runlist submit/pending timeout.

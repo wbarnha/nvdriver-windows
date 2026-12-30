@@ -8861,24 +8861,26 @@ fn wake_at_exit(miniport_device_context: Pvoid) -> intr::WakeAtExit {
     })
 }
 
-/// Pre-GSP `DxgkDdiSubmitCommand` path. Every fence for which this returns
-/// success has a completion record, and the lane's submitted fence advances
-/// only then. Work that cannot be issued completes as a fault.
+/// Pre-GSP submission from either submit DDI. Every fence for which this
+/// returns success has a completion record, and the lane's submitted fence
+/// advances only then, so the fences of a node complete in order.
+/// `pushbuffer` is the GPU VA and length of the DMA buffer, or why it cannot
+/// be issued; such work completes as a fault.
 ///
 /// `STATUS_UNSUCCESSFUL` means that no record could be kept. Windows answers
 /// it with bugcheck 0x119, which is the intended end of a broken invariant: it
 /// takes more packets than the reported `HwQueuePacketCap` allows, and
 /// success would lose the fence without a trace.
 #[inline(never)]
-unsafe fn pre_gsp_submit_command(
+unsafe fn pre_gsp_submit(
     ctx: &mut WddmAdapterContext,
     ch: u32,
     node_ord: u32,
-    arg: &DxgkArgSubmitCommand,
+    engine_ord: u32,
+    fence: u32,
+    pushbuffer: Result<(u64, u32), crate::stage_f::StageFError>,
 ) -> NtStatusRaw {
     use crate::stage_f::{StageFError, SubmissionOutcome};
-    let fence = arg.submission_fence_id;
-    let engine_ord = arg.engine_ordinal;
     if ctx.removed() {
         // Nothing is issued and nothing will complete. The fence counts as
         // submitted, so that an adapter reset ends it with the others.
@@ -8888,19 +8890,9 @@ unsafe fn pre_gsp_submit_command(
         return NtStatus::SUCCESS.raw();
     }
     let packed = (u64::from(fence) << 32) | u64::from(ch);
-    let start = arg.dma_buffer_submission_start_offset;
-    let range = arg
-        .dma_buffer_submission_end_offset
-        .checked_sub(start)
-        .and_then(|len| {
-            let va = arg
-                .dma_buffer_virtual_address
-                .checked_add(u64::from(start))?;
-            Some((va, len))
-        });
-    let va = range.map_or(0, |(va, _)| va);
-    let recorded = match range {
-        Some((va, len)) => ctx.pre_gsp.submit_command_atomic(
+    let va = pushbuffer.map_or(0, |(va, _)| va);
+    let recorded = match pushbuffer {
+        Ok((va, len)) => ctx.pre_gsp.submit_command_atomic(
             &mut ctx.bar0_map,
             ch,
             va,
@@ -8909,10 +8901,10 @@ unsafe fn pre_gsp_submit_command(
             node_ord,
             engine_ord,
         ),
-        None => ctx
+        Err(refused) => ctx
             .pre_gsp
             .submit_failed_command(fence, node_ord, engine_ord)
-            .map(|()| SubmissionOutcome::Faulted(StageFError::Submit(3))),
+            .map(|()| SubmissionOutcome::Faulted(refused)),
     };
     let code = |error: StageFError| (u64::from(error.code()) << 32) | u64::from(error.detail());
     match recorded {
@@ -8967,7 +8959,18 @@ unsafe extern "system" fn dxgk_ddi_submit_command(
         )
     };
     if ctx.pre_gsp.published {
-        return unsafe { pre_gsp_submit_command(ctx, ch, node_ord, arg) };
+        let start = arg.dma_buffer_submission_start_offset;
+        let pushbuffer = arg
+            .dma_buffer_submission_end_offset
+            .checked_sub(start)
+            .and_then(|len| {
+                let va = arg.dma_buffer_virtual_address;
+                Some((va.checked_add(u64::from(start))?, len))
+            })
+            .ok_or(crate::stage_f::StageFError::Submit(3));
+        return unsafe {
+            pre_gsp_submit(ctx, ch, node_ord, arg.engine_ordinal, fence_id, pushbuffer)
+        };
     }
     let eng_ord = arg.engine_ordinal;
     let start = arg.dma_buffer_submission_start_offset;
@@ -9140,6 +9143,41 @@ unsafe extern "system" fn dxgk_ddi_submit_command(
     NtStatus::SUCCESS.raw()
 }
 
+/// The pushbuffer of a pre-GSP virtual submission: the DMA buffer, run as on
+/// the `DxgkDdiSubmitCommand` path. A null-rendering or empty submission has
+/// nothing to run. Refused: a paging buffer with commands, since pre-GSP has no
+/// paging engine, and a stock user-mode driver's GPFIFO list in private data,
+/// which pre-GSP does not read.
+///
+/// # Safety
+/// `arg`'s private data pointer covers its advertised size.
+unsafe fn pre_gsp_virtual_pushbuffer(
+    arg: &DxgkArgSubmitCommandVirtual,
+) -> Result<(u64, u32), crate::stage_f::StageFError> {
+    use crate::stage_f::StageFError;
+    const PAGING: u32 = 1;
+    const NULL_RENDERING: u32 = 1 << 3;
+    let va = arg.dma_buffer_virtual_address;
+    if arg.flags & NULL_RENDERING != 0 {
+        return Ok((va, 0));
+    }
+    if arg.flags & PAGING != 0 {
+        return match arg.dma_buffer_size {
+            0 => Ok((va, 0)),
+            _ => Err(StageFError::Submit(7)),
+        };
+    }
+    let umd = arg
+        .dma_buffer_umd_private_data_size
+        .min(arg.dma_buffer_private_data_size);
+    if unsafe { private_kind(arg.dma_buffer_private_data, umd) }
+        == nv_win_abi::wddm::NVL_ESC_SIGNATURE
+    {
+        return Err(StageFError::Submit(8));
+    }
+    Ok((va, arg.dma_buffer_size))
+}
+
 unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
     miniport_device_context: Pvoid,
     args: *const DxgkArgSubmitCommandVirtual,
@@ -9180,6 +9218,11 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
     let Some(lane) = gp_lane(node_ord, physical) else {
         return NtStatus::INVALID_PARAMETER.raw();
     };
+    if ctx.pre_gsp.published {
+        let pushbuffer = unsafe { pre_gsp_virtual_pushbuffer(arg) };
+        let (engine, fence) = (arg.engine_ordinal, arg.submission_fence_id);
+        return unsafe { pre_gsp_submit(ctx, ch, node_ord, engine, fence, pushbuffer) };
+    }
     let submitter = ch;
     let fence_id = arg.submission_fence_id;
     let mut indexed = false;

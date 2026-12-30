@@ -12751,6 +12751,116 @@ fn pre_gsp_consume(ctx: &mut WddmAdapterContext, count: u32) {
     pre_gsp_release(ctx, 0x55, count);
 }
 
+/// A `DxgkDdiSubmitCommandVirtual` call for `context`, with empty private data.
+fn pre_gsp_virtual_args(
+    context: *mut WddmContextWrapper,
+    private: &mut [u32; 4],
+    fence: u32,
+    bytes: u32,
+) -> DxgkArgSubmitCommandVirtual {
+    let mut a: DxgkArgSubmitCommandVirtual = unsafe { core::mem::zeroed() };
+    a.h_context = context.cast();
+    a.node_ordinal = 3;
+    a.dma_buffer_virtual_address = 0x20000;
+    a.dma_buffer_size = bytes;
+    a.dma_buffer_private_data = private.as_mut_ptr().cast();
+    a.dma_buffer_private_data_size = 16;
+    a.submission_fence_id = fence;
+    a
+}
+
+fn pre_gsp_submit_virtual(ctx: &mut WddmAdapterContext, a: &DxgkArgSubmitCommandVirtual) {
+    assert_eq!(
+        unsafe { dxgk_ddi_submit_command_virtual(from_mut(ctx).cast(), a) },
+        0
+    );
+}
+
+/// The GP_PUT of context 0x55's ring, as written through BAR1.
+fn pre_gsp_ring_put(ctx: &WddmAdapterContext) -> u32 {
+    let channel = ctx.pre_gsp.root_for_handle(0x55).unwrap().channel;
+    let offset = nv_win_core::fifo::pascal_channel::userd_put_offset(channel).unwrap();
+    ctx.pre_gsp.bar1_window_word(offset).unwrap()
+}
+
+#[test]
+fn pre_gsp_virtual_submission_runs_the_dma_buffer_and_completes_on_its_release() {
+    use nv_win_core::gpu::MmioAccess;
+    with_adapter(|ctx| {
+        let raw = pre_gsp_running_context(ctx);
+        let mut trace = InterruptTrace::default();
+        set_trace(ctx, &mut trace);
+        // StartDevice allocates the GSP executor on every path, pre-GSP too.
+        ctx.hw_exec = unsafe { HwExecManager::alloc_uninit() };
+        let mut private = [0; 4];
+        let a = pre_gsp_virtual_args(raw, &mut private, 11, 16);
+        pre_gsp_submit_virtual(ctx, &a);
+        // The DMA buffer's GPU VA is the ring entry, and its release follows.
+        let slot = ctx.pre_gsp.root_for_handle(0x55).unwrap();
+        let entry = 0x0070_0000 + (slot.gpfifo_fb & 0xffff) as u32;
+        assert_eq!(MmioAccess::read32(&ctx.bar0_map, entry), 0x20000);
+        assert_eq!(MmioAccess::read32(&ctx.bar0_map, entry + 4), (16 / 4) << 10);
+        assert_eq!(pre_gsp_ring_put(ctx), 2);
+        assert_eq!(ctx.d3d_q_tail.load(Ordering::Acquire), 0);
+        pre_gsp_fetch(ctx, 0x55, 2);
+        assert!(unsafe { service_pre_gsp_completions(ctx) });
+        assert!(trace.packets.is_empty());
+        pre_gsp_release(ctx, 0x55, 1);
+        assert!(!unsafe { service_pre_gsp_completions(ctx) });
+        assert_eq!(trace.packets, [[1, 11, 3, 0, 0, 0]]);
+        assert_eq!(ctx.lanes[3 * 8].submitted.load(Ordering::Acquire), 11);
+        unsafe { ExFreePoolWithTag(ctx.hw_exec.cast(), NVWIN_POOL_TAG) };
+        ctx.hw_exec = null_mut();
+    });
+}
+
+#[test]
+fn pre_gsp_virtual_submissions_complete_in_order_and_fault_what_cannot_run() {
+    with_adapter(|ctx| {
+        let raw = pre_gsp_running_context(ctx);
+        let mut trace = InterruptTrace::default();
+        set_trace(ctx, &mut trace);
+        let mut private = [0; 4];
+        let work = pre_gsp_virtual_args(raw, &mut private, 11, 16);
+        pre_gsp_submit_virtual(ctx, &work);
+        // An empty paging buffer, and the switch to the null context that
+        // Windows submits before it moves memory, wait behind the work.
+        let mut paging = pre_gsp_virtual_args(raw, &mut private, 12, 0);
+        paging.flags = 1;
+        pre_gsp_submit_virtual(ctx, &paging);
+        let mut switch = pre_gsp_virtual_args(null_mut(), &mut private, 13, 0);
+        switch.flags = 0x40;
+        pre_gsp_submit_virtual(ctx, &switch);
+        assert!(unsafe { service_pre_gsp_completions(ctx) });
+        assert!(trace.packets.is_empty());
+        pre_gsp_release(ctx, 0x55, 1);
+        assert!(!unsafe { service_pre_gsp_completions(ctx) });
+        assert_eq!(
+            trace.packets,
+            [11, 12, 13].map(|fence| [1, fence, 3, 0, 0, 0])
+        );
+
+        // Copy commands in a paging buffer, a stock driver's GPFIFO list in
+        // private data: neither reaches the ring, both fault.
+        let put = pre_gsp_ring_put(ctx);
+        let mut paging = pre_gsp_virtual_args(raw, &mut private, 14, 0x40);
+        paging.flags = 1;
+        pre_gsp_submit_virtual(ctx, &paging);
+        private[0] = nv_win_abi::wddm::NVL_ESC_SIGNATURE;
+        let mut list = pre_gsp_virtual_args(raw, &mut private, 15, 16);
+        list.dma_buffer_umd_private_data_size = 16;
+        pre_gsp_submit_virtual(ctx, &list);
+        // Null rendering completes without running the DMA buffer.
+        let mut null = pre_gsp_virtual_args(raw, &mut private, 16, 16);
+        null.flags = 1 << 3;
+        pre_gsp_submit_virtual(ctx, &null);
+        assert_eq!(pre_gsp_ring_put(ctx), put);
+        assert!(!unsafe { service_pre_gsp_completions(ctx) });
+        let tail: std::vec::Vec<_> = trace.packets[3..].iter().map(|p| (p[0], p[1])).collect();
+        assert_eq!(tail, [(9, 14), (9, 15), (1, 16)]);
+    });
+}
+
 #[test]
 fn pre_gsp_root_move_leaves_the_old_root_untouched_and_installs_the_new_one() {
     with_adapter(|ctx| {
