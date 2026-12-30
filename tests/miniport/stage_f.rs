@@ -467,9 +467,38 @@ fn channel_root_tables_share_per_root_and_bar1_userd_drives_submission() {
     let first = runtime
         .submit_gpfifo(&mut mapped, 0, 0x1000, 16, false)
         .unwrap();
+    // The DMA buffer's entry, then the entry of its release.
     assert_eq!(first.gpfifo_offset, 0);
-    assert_eq!(first.put, 1);
+    assert_eq!(first.put, 2);
     assert_eq!(first.entry, [0x1000, 0x1100]);
+    // Payload 1 uses release segment 1 of the channel's completion page.
+    let release_va = pascal_wddm::channel_completion_va(0).unwrap() + 48;
+    assert_eq!(
+        nv_win_core::gpu::MmioAccess::read32(
+            &mapped,
+            0x0070_0000 + (system.gpfifo_fb & 0xffff) as u32 + 8
+        ),
+        release_va as u32
+    );
+    assert_eq!(
+        nv_win_core::gpu::MmioAccess::read32(
+            &mapped,
+            0x0070_0000 + (system.gpfifo_fb & 0xffff) as u32 + 12
+        ),
+        (release_va >> 32) as u32 | (12 << 10)
+    );
+    let segment =
+        pascal_channel::release_segment(pascal_wddm::channel_completion_va(0).unwrap() + 0xc00, 1)
+            .unwrap();
+    for (word, &expected) in segment.iter().enumerate() {
+        assert_eq!(
+            nv_win_core::gpu::MmioAccess::read32(
+                &mapped,
+                pr(system.completion_fb + 48 + 4 * word as u64)
+            ),
+            expected
+        );
+    }
     let gpfifo_pramin = 0x0070_0000 + (system.gpfifo_fb & 0xffff) as u32;
     assert_eq!(
         nv_win_core::gpu::MmioAccess::read32(&mapped, gpfifo_pramin),
@@ -481,18 +510,18 @@ fn channel_root_tables_share_per_root_and_bar1_userd_drives_submission() {
     );
     assert_eq!(
         runtime.bar1_window_word(pascal_channel::userd_put_offset(0).unwrap()),
-        Some(1)
+        Some(2)
     );
-    // Second entry at offset 8; GP_PUT doorbell advances to 2.
+    // Second DMA buffer at entry 2; GP_PUT doorbell advances to 4.
     let second = runtime
         .submit_gpfifo(&mut mapped, 0, 0x2000, 8, true)
         .unwrap();
-    assert_eq!(second.gpfifo_offset, 8);
-    assert_eq!(second.put, 2);
+    assert_eq!(second.gpfifo_offset, 16);
+    assert_eq!(second.put, 4);
     assert_eq!(second.entry, [0x2000, 0x8000_0900]);
     assert_eq!(
         runtime.bar1_window_word(pascal_channel::userd_put_offset(0).unwrap()),
-        Some(2)
+        Some(4)
     );
     assert_eq!(
         runtime.submit_gpfifo(&mut mapped, 0x77, 0x3000, 4, false),
@@ -503,17 +532,19 @@ fn channel_root_tables_share_per_root_and_bar1_userd_drives_submission() {
         Err(StageFError::Submit(3))
     );
 
-    // Fence tracking: consume the two raw entries (GP_GET = 2), then a tracked
-    // submission at slot 2 stays pending until GP_GET advances past it.
-    nv_win_core::gpu::MmioAccess::write32(&mut mapped, pr(system.userd_fb + 0x88), 2);
+    // Fence tracking: finish the two raw submissions, then a tracked one at
+    // entry 4 stays pending until its release has executed.
+    let semaphore = pr(system.completion_fb + pascal_channel::COMPLETION_SEMAPHORE_OFFSET);
+    nv_win_core::gpu::MmioAccess::write32(&mut mapped, pr(system.userd_fb + 0x88), 4);
+    nv_win_core::gpu::MmioAccess::write32(&mut mapped, semaphore, 2);
     let SubmissionOutcome::Submitted(tracked) = runtime
         .submit_command_atomic(&mut mapped, 0, 0x4000, 16, 21, 1, 0)
         .unwrap()
     else {
         panic!("not issued");
     };
-    assert_eq!(tracked.gpfifo_offset, 16);
-    assert_eq!(tracked.put, 3);
+    assert_eq!(tracked.gpfifo_offset, 32);
+    assert_eq!(tracked.put, 6);
     assert_eq!(tracked.entry, [0x4000, 0x1100]);
     assert_eq!(runtime.pending_count(), 1);
     let mut batch = [CompletedFence::EMPTY; 4];
@@ -521,7 +552,13 @@ fn channel_root_tables_share_per_root_and_bar1_userd_drives_submission() {
         runtime.poll_completions(&mut mapped, &mut batch).unwrap(),
         0
     );
-    nv_win_core::gpu::MmioAccess::write32(&mut mapped, pr(system.userd_fb + 0x88), 3);
+    // Fetched is not executed.
+    nv_win_core::gpu::MmioAccess::write32(&mut mapped, pr(system.userd_fb + 0x88), 6);
+    assert_eq!(
+        runtime.poll_completions(&mut mapped, &mut batch).unwrap(),
+        0
+    );
+    nv_win_core::gpu::MmioAccess::write32(&mut mapped, semaphore, 3);
     assert_eq!(
         runtime.poll_completions(&mut mapped, &mut batch).unwrap(),
         1
@@ -862,7 +899,7 @@ fn bar1_host_aperture_owner_maps_unmaps_and_invalidates_big_pages() {
 }
 
 #[test]
-fn pre_gsp_interrupt_wake_completes_tracked_fence_after_gp_get_advances() {
+fn pre_gsp_interrupt_wake_completes_tracked_fence_after_its_release() {
     use nv_win_abi::wddm::PciResourceBar;
     use nv_win_core::gpu::gp102_nonstall::{IrqResult, Routing, MAX_LCE};
     use nv_win_core::gpu::pre_gsp::intr_plan::Rearm;
@@ -903,14 +940,14 @@ fn pre_gsp_interrupt_wake_completes_tracked_fence_after_gp_get_advances() {
         .bind_bar1(&mut mapped, 0x5000_0000, 256 << 20)
         .unwrap();
 
-    // Submit one tracked fence; GP_GET still equals its slot, so it is pending.
+    // Submit one tracked fence; its release has not executed, so it is pending.
     let SubmissionOutcome::Submitted(tracked) = runtime
         .submit_command_atomic(&mut mapped, 0, 0x4000, 16, 21, 1, 0)
         .unwrap()
     else {
         panic!("not issued");
     };
-    assert_eq!((tracked.gpfifo_offset, tracked.put), (0, 1));
+    assert_eq!((tracked.gpfifo_offset, tracked.put), (0, 2));
     assert_eq!(runtime.pending_count(), 1);
     let mut batch = [CompletedFence::EMPTY; 4];
     assert_eq!(
@@ -950,13 +987,17 @@ fn pre_gsp_interrupt_wake_completes_tracked_fence_after_gp_get_advances() {
         "DPC wake event must be signaled"
     );
 
-    // Woken worker reads GP_GET through PRAMIN; hardware advanced past slot 0.
+    // Woken worker reads the semaphore through PRAMIN; the release executed.
     let pr = |address: u64| 0x0070_0000u32 + (address & 0xffff) as u32;
-    nv_win_core::gpu::MmioAccess::write32(&mut mapped, pr(system.userd_fb + 0x88), 1);
+    nv_win_core::gpu::MmioAccess::write32(
+        &mut mapped,
+        pr(system.completion_fb + nv_win_core::fifo::pascal_channel::COMPLETION_SEMAPHORE_OFFSET),
+        1,
+    );
     assert_eq!(
         runtime.poll_completions(&mut mapped, &mut batch).unwrap(),
         1,
-        "fence completes after the interrupt wake and GP_GET advance"
+        "fence completes after the interrupt wake and the release"
     );
     assert_eq!(batch[0].fence, 21);
     assert_eq!((batch[0].node, batch[0].engine), (1, 0));
@@ -1502,6 +1543,49 @@ fn runtime_with_bound_system_channel(root_pa: u64) -> (PreGspRuntime, MappedBar0
         .bind_bar1(&mut mapped, 0x5000_0000, 256 << 20)
         .unwrap();
     (runtime, mapped)
+}
+
+#[test]
+fn release_payloads_wrap_through_zero_without_using_all_ones() {
+    use nv_win_core::fifo::pascal_channel::{self, COMPLETION_SEMAPHORE_OFFSET};
+    let (mut runtime, mut mapped) = runtime_with_bound_system_channel(0x1234_5000);
+    runtime.open_submissions(0).unwrap();
+    let pr = |address: u64| 0x0070_0000u32 + (address & 0xffff) as u32;
+    let page = runtime.root_for_handle(0).unwrap().completion_fb;
+    let semaphore = pr(page + COMPLETION_SEMAPHORE_OFFSET);
+    // The channel is two releases before the payload wraps.
+    runtime.roots[0].issued = u32::MAX - 2;
+    nv_win_core::gpu::MmioAccess::write32(&mut mapped, semaphore, u32::MAX - 2);
+    let payloads = [u32::MAX - 1, 0, 1];
+    for (fence, payload) in (31..).zip(payloads) {
+        assert!(matches!(
+            runtime.submit_command_atomic(&mut mapped, 0, 0x4000, 16, fence, 1, 0),
+            Ok(SubmissionOutcome::Submitted(_))
+        ));
+        // Word 10 of the release segment is its payload.
+        let segment = page + u64::from(payload % pascal_channel::RELEASE_SLOTS) * 48;
+        assert_eq!(
+            nv_win_core::gpu::MmioAccess::read32(&mapped, pr(segment + 40)),
+            payload
+        );
+    }
+    let mut batch = [CompletedFence::EMPTY; 4];
+    assert_eq!(
+        runtime.poll_completions(&mut mapped, &mut batch).unwrap(),
+        0
+    );
+    for (fence, payload) in (31..).zip(payloads) {
+        nv_win_core::gpu::MmioAccess::write32(&mut mapped, semaphore, payload);
+        assert_eq!(
+            runtime.poll_completions(&mut mapped, &mut batch).unwrap(),
+            1
+        );
+        assert_eq!(batch[0].fence, fence);
+        runtime.ack_completions(&[batch[0].seq]);
+    }
+    assert_eq!(runtime.pending_count(), 0);
+    runtime.unpublish(&mut mapped).unwrap();
+    unsafe { mapped.unmap() };
 }
 
 #[test]

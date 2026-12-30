@@ -35,7 +35,8 @@ pub const INSTANCE_BYTES: u64 = 4096;
 pub const WDDM_VA_LIMIT: u64 = (1u64 << 47) - 1;
 /// Private KMD channel GPU VA window inside the 40-bit GPFIFO segment:
 /// `0x0000_00ff_e000_0000..0x0000_0100_0000_0000` (PDE2 index 3, PDE1 index
-/// 511, PDE0 index 0, PTE indices `2 * slot` and `2 * slot + 1`). The Pascal
+/// 511, PDE0 index 0, PTE indices `2 * slot` and `2 * slot + 1` for the
+/// GPFIFO and USERD pages, `16 + slot` for the completion page). The Pascal
 /// RAMFC/GP-entry address fields are 40 bits wide, so the channel GPFIFO and
 /// USERD mapping must stay below 1 TiB; WDDM's PDE2 entry 3 is the driver's
 /// private subtree (same window as the existing KMD private mapping).
@@ -50,6 +51,11 @@ pub const CHANNEL_PDE0_INDEX: u32 = 0;
 pub const CHANNEL_SLOT_STRIDE: u64 = 0x2000;
 /// Offset of a channel's USERD mapping inside its VA slot.
 pub const CHANNEL_USERD_OFFSET: u64 = 0x1000;
+/// PTE index of channel 0's completion page, after the eight channel slots.
+pub const CHANNEL_COMPLETION_PTE_INDEX: u64 = 16;
+/// GPU VA of channel 0's completion page; channel `n` follows `n` pages later.
+pub const CHANNEL_COMPLETION_VA_BASE: u64 =
+    CHANNEL_VA_BASE + CHANNEL_COMPLETION_PTE_INDEX * PAGE_BYTES;
 /// Per-root driver table pages: PDE1, PDE0, 4 KiB PTE.
 pub const CHANNEL_TABLE_PAGES: u64 = 3;
 pub const CHANNEL_TABLE_BYTES: u64 = CHANNEL_TABLE_PAGES * PAGE_BYTES;
@@ -103,6 +109,9 @@ const _: () = {
     assert!(GR_GLOBAL_VA_BASE + GR_GLOBAL_BYTES <= GR_CTX_VA_BASE);
     assert!(GR_CTX_VA_BASE + GR_CTX_SLOTS as u64 * GR_CTX_STRIDE <= 1u64 << 40);
     assert!(GR_ROOT_TABLE_PAGES == 10);
+    let channels = crate::fifo::pascal_channel::USERD_SLOTS as u64;
+    assert!(channels * CHANNEL_SLOT_STRIDE <= CHANNEL_COMPLETION_PTE_INDEX * PAGE_BYTES);
+    assert!(CHANNEL_COMPLETION_PTE_INDEX + channels <= 512);
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -297,6 +306,26 @@ pub const fn channel_pte_offset(channel: u16) -> Option<u64> {
     }
 }
 
+/// GPU virtual address of channel `channel`'s completion page, or `None` past
+/// the eight CCSR channel slots.
+pub const fn channel_completion_va(channel: u16) -> Option<u64> {
+    if channel as u32 >= crate::fifo::pascal_channel::USERD_SLOTS {
+        None
+    } else {
+        Some(CHANNEL_COMPLETION_VA_BASE + channel as u64 * PAGE_BYTES)
+    }
+}
+
+/// Byte offset inside the per-root PTE page of channel `channel`'s completion
+/// page PTE.
+pub const fn channel_completion_pte_offset(channel: u16) -> Option<u64> {
+    if channel as u32 >= crate::fifo::pascal_channel::USERD_SLOTS {
+        None
+    } else {
+        Some((CHANNEL_COMPLETION_PTE_INDEX + channel as u64) * 8)
+    }
+}
+
 /// Single Pascal PDE2 entry installed in the WDDM root at [`CHANNEL_PD2_INDEX`]
 /// pointing at the driver's PDE1 page in the VRAM aperture.
 pub fn channel_root_entry(tables_fb: u64) -> Result<u64, Error> {
@@ -333,7 +362,7 @@ pub fn channel_root_tables(tables_fb: u64) -> Result<RootTableWords, Error> {
     })
 }
 
-/// The two 4 KiB leaf PTEs of one channel slot inside a root-table set.
+/// The three 4 KiB leaf PTEs of one channel slot inside a root-table set.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SlotPtes {
     /// Absolute VRAM byte address of the GPFIFO PTE word.
@@ -342,16 +371,22 @@ pub struct SlotPtes {
     /// Absolute VRAM byte address of the USERD PTE word.
     pub userd_address: u64,
     pub userd_word: u64,
+    /// Absolute VRAM byte address of the completion page PTE word.
+    pub completion_address: u64,
+    pub completion_word: u64,
 }
 
-/// Encodes the Pascal v2 4 KiB PTEs mapping `gpfifo_page` and `userd_page` at
-/// channel `channel`'s slot (`2 * channel` and `2 * channel + 1`) in `tables_fb`'s
-/// PTE page. Both physical pages are in the VRAM aperture.
+/// Encodes the Pascal v2 4 KiB PTEs of channel `channel` in `tables_fb`'s PTE
+/// page: `gpfifo_page` and `userd_page` at its slot (`2 * channel` and
+/// `2 * channel + 1`), `completion_page` at `16 + channel`. All physical pages
+/// are in the VRAM aperture. The completion page is uncached: the CPU reads its
+/// semaphore through PRAMIN.
 pub fn channel_slot_ptes(
     tables_fb: u64,
     channel: u16,
     gpfifo_page: u64,
     userd_page: u64,
+    completion_page: u64,
 ) -> Result<SlotPtes, Error> {
     let offset = channel_pte_offset(channel).ok_or(Error::Bounds)?;
     let pte_page = tables_fb
@@ -367,11 +402,21 @@ pub fn channel_slot_ptes(
     }
     let gpfifo_word = encode_leaf(gpfifo_page, PAGE_BYTES, LeafAperture::Video, false, true)?;
     let userd_word = encode_leaf(userd_page, PAGE_BYTES, LeafAperture::Video, false, true)?;
+    let completion_word = encode_leaf(
+        completion_page,
+        PAGE_BYTES,
+        LeafAperture::Video,
+        false,
+        false,
+    )?;
+    let completion_offset = channel_completion_pte_offset(channel).ok_or(Error::Bounds)?;
     Ok(SlotPtes {
         gpfifo_address: pte_page + offset,
         gpfifo_word,
         userd_address: pte_page + offset + 8,
         userd_word,
+        completion_address: pte_page + completion_offset,
+        completion_word,
     })
 }
 

@@ -20,7 +20,8 @@ use crate::pci::MappedBar0;
 use core::sync::atomic::AtomicU32;
 use nv_win_abi::NvStatus;
 use nv_win_core::fifo::pascal_channel::{
-    self, GPFIFO_BYTES, GPFIFO_ENTRIES, USERD_BYTES, USERD_SLOTS,
+    self, COMPLETION_PAGE_BYTES, COMPLETION_SEMAPHORE_OFFSET, GPFIFO_BYTES, GPFIFO_ENTRIES,
+    RELEASE_BYTES, USERD_BYTES, USERD_SLOTS,
 };
 use nv_win_core::gpu::gp106_gr_init::Topology;
 use nv_win_core::gpu::pre_gsp::display_plan::{self, PostDisplayInfo};
@@ -60,7 +61,10 @@ pub(crate) const PRE_GSP_SUBMISSIONS: usize = 256;
 pub(crate) const PRE_GSP_RECORDS: usize = 2 * PRE_GSP_SUBMISSIONS;
 const _: () =
     assert!(2 * (HW_QUEUE_PACKET_CAP as usize) * (SCHEDULER_NODES as usize) <= PRE_GSP_SUBMISSIONS);
-/// Pending-fence sentinel: complete immediately without waiting for GP_GET.
+// A channel carries one node's packets, so Windows leaves at most twice the
+// packet cap unexecuted on it: each of them has a release slot.
+const _: () = assert!(2 * HW_QUEUE_PACKET_CAP <= pascal_channel::RELEASE_SLOTS);
+/// Pending-fence sentinel: complete immediately without waiting for hardware.
 pub(crate) const NO_WAIT_CHANNEL: u16 = u16::MAX;
 /// Pending-fence sentinel: complete immediately with a faulted packet.
 pub(crate) const FAULT_CHANNEL: u16 = u16::MAX - 1;
@@ -302,6 +306,11 @@ pub(crate) struct RootSlot {
     pub instance_fb: u64,
     pub gpfifo_fb: u64,
     pub userd_fb: u64,
+    /// The channel's release segments and the semaphore they write.
+    pub completion_fb: u64,
+    /// Payload of the newest release given to this channel (`GP_PUT`'s twin:
+    /// both restart at 0 when an unbound channel is bound).
+    pub issued: u32,
     /// Per-channel GR MAIN context VRAM lease (`main_bytes` rounded to 4 KiB),
     /// its GPU VA in the driver's private PDE2[3] window, and whether the
     /// golden image has been cloned into it.
@@ -334,6 +343,8 @@ impl RootSlot {
         instance_fb: 0,
         gpfifo_fb: 0,
         userd_fb: 0,
+        completion_fb: 0,
+        issued: 0,
         gr_ctx_fb: 0,
         gr_ctx_bytes: 0,
         gr_ctx_va: 0,
@@ -382,8 +393,9 @@ impl RootTable {
 }
 
 /// One queued WDDM submission fence. `channel < 8` waits for the channel's
-/// `GP_GET` to advance past `slot`; [`NO_WAIT_CHANNEL`] completes immediately;
-/// [`FAULT_CHANNEL`] completes immediately as a faulted packet.
+/// completion semaphore to reach `payload`, which its release writes only
+/// after the DMA buffer has executed; [`NO_WAIT_CHANNEL`] completes
+/// immediately; [`FAULT_CHANNEL`] completes immediately as a faulted packet.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PendingFence {
     pub seq: u32,
@@ -391,7 +403,10 @@ pub(crate) struct PendingFence {
     pub node: u32,
     pub engine: u32,
     pub channel: u16,
+    /// GPFIFO ring index of the DMA buffer's entry.
     pub slot: u16,
+    /// Semaphore value the channel releases once the work has executed.
+    pub payload: u32,
     /// Performance counter at admission.
     pub ticks: u64,
 }
@@ -404,6 +419,7 @@ impl PendingFence {
         engine: 0,
         channel: 0,
         slot: 0,
+        payload: 0,
         ticks: 0,
     };
 }
@@ -836,6 +852,8 @@ impl PreGspRuntime {
                 instance_fb: pages.instance_fb,
                 gpfifo_fb: pages.gpfifo_fb,
                 userd_fb: userd_pool_fb,
+                completion_fb: pages.completion_fb,
+                issued: 0,
                 gr_ctx_fb: 0,
                 gr_ctx_bytes: 0,
                 gr_ctx_va: 0,
@@ -1057,10 +1075,11 @@ impl PreGspRuntime {
 
     /// Conservative Pascal hardware quiescence check: no queued hardware
     /// fence is unverified, every used channel has fetched all submitted
-    /// GPFIFO entries (`GP_GET == GP_PUT`) and reports idle CCSR state, and
-    /// the graphics engine is idle. A zero-length/fault notification alone
-    /// does not fail this check. Returns false when any piece of evidence is
-    /// unreadable rather than assuming idle.
+    /// GPFIFO entries (`GP_GET == GP_PUT`), executed its newest release and
+    /// reports idle CCSR state, and the graphics engine is idle. A
+    /// zero-length/fault notification alone does not fail this check. Returns
+    /// false when any piece of evidence is unreadable rather than assuming
+    /// idle.
     pub(crate) fn hardware_quiescent(&mut self, bar0: &mut MappedBar0) -> bool {
         let _guard = unsafe { (&*(&raw const self.lock)).lock_raise_to_dpc() };
         for i in 0..usize::from(self.pending_len) {
@@ -1091,8 +1110,9 @@ impl PreGspRuntime {
     }
 
     /// Every bound channel that was given work of `nodes` has fetched its
-    /// whole ring and is idle in CCSR. An unbound channel fetches nothing.
-    /// `u32::MAX` includes the channels that were given none.
+    /// whole ring, executed its newest release and is idle in CCSR. An unbound
+    /// channel fetches nothing. `u32::MAX` includes the channels that were
+    /// given none.
     fn channels_idle_locked(&self, bar0: &mut MappedBar0, nodes: u32) -> bool {
         self.roots[..usize::from(self.root_count)]
             .iter()
@@ -1103,6 +1123,9 @@ impl PreGspRuntime {
                 let userd = slot.userd_fb
                     + u64::from(nv_win_core::gpu::legacy_hal::fifo::USERD_GP_GET_OFFSET);
                 crate::pascal_mmu::read_u32(bar0, userd) == Ok(slot.put)
+                    && self
+                        .observed_release(bar0, slot)
+                        .is_some_and(|done| pascal_channel::released(done, slot.issued))
                     && self.channel_idle(bar0, slot.channel)
             })
     }
@@ -1136,9 +1159,9 @@ impl PreGspRuntime {
         readable(pending) && pending & 1 == 0
     }
 
-    /// Progress of the oldest hardware work of `node` that is not finished,
-    /// for DxgkDdiQueryEngineStatus. `None` if a register needed to judge it
-    /// is unreadable.
+    /// Progress of the oldest hardware work of `node` that has not executed,
+    /// fetched or not, for DxgkDdiQueryEngineStatus. `None` if a register or
+    /// semaphore needed to judge it is unreadable.
     pub(crate) fn node_progress(
         &mut self,
         bar0: &mut MappedBar0,
@@ -1155,13 +1178,8 @@ impl PreGspRuntime {
             {
                 continue;
             }
-            let userd = self.userd_pool_fb
-                + u64::from(record.channel) * USERD_BYTES
-                + u64::from(nv_win_core::gpu::legacy_hal::fifo::USERD_GP_GET_OFFSET);
-            let gp_get = crate::pascal_mmu::read_u32(bar0, userd)
-                .ok()
-                .filter(|&value| value < GPFIFO_ENTRIES)?;
-            if gp_get == u32::from(record.slot) {
+            let done = self.observed_release(bar0, &self.roots[usize::from(record.channel)])?;
+            if !pascal_channel::released(done, record.payload) {
                 issue_ticks = Some(record.ticks);
                 break;
             }
@@ -1181,7 +1199,7 @@ impl PreGspRuntime {
 
     /// Per-engine recovery of one node. No Pascal engine reset sequence is
     /// verified, so this succeeds only if the node has nothing left to
-    /// reset: its channels have fetched everything and are idle, and so is
+    /// reset: its channels have executed everything and are idle, and so is
     /// GR. Then only software notifications remain, `commit` settles them with
     /// the node's newest recorded fence, and they are dropped. Other nodes,
     /// their channels and their records are not touched. On `false` nothing
@@ -1477,8 +1495,13 @@ impl PreGspRuntime {
     }
 
     fn allocate_channel_pages(&mut self) -> Result<ChannelAllocation, StageFError> {
-        const SIZES: [u64; 3] = [ROOT_SHIM_BYTES, INSTANCE_BYTES, GPFIFO_BYTES];
-        let mut pages = [0u64; 3];
+        const SIZES: [u64; 4] = [
+            ROOT_SHIM_BYTES,
+            INSTANCE_BYTES,
+            GPFIFO_BYTES,
+            COMPLETION_PAGE_BYTES,
+        ];
+        let mut pages = [0u64; 4];
         for (index, &bytes) in SIZES.iter().enumerate() {
             match self.allocate_vram(bytes, bytes) {
                 Ok(lease) => pages[index] = lease.address(),
@@ -1494,7 +1517,19 @@ impl PreGspRuntime {
             shim_fb: pages[0],
             instance_fb: pages[1],
             gpfifo_fb: pages[2],
+            completion_fb: pages[3],
         })
+    }
+
+    fn release_channel_pages(&mut self, pages: &ChannelAllocation) {
+        for (address, bytes) in [
+            (pages.completion_fb, COMPLETION_PAGE_BYTES),
+            (pages.gpfifo_fb, GPFIFO_BYTES),
+            (pages.instance_fb, INSTANCE_BYTES),
+            (pages.shim_fb, ROOT_SHIM_BYTES),
+        ] {
+            let _ = self.owner.release_range(address, bytes);
+        }
     }
 
     /// A quarantined slot belongs to a destroyed context: a later context that
@@ -1586,15 +1621,11 @@ impl PreGspRuntime {
         let mut gr_ctx_va = 0u64;
         if self.gr.owned {
             let Some(va) = pascal_wddm::gr_ctx_va(channel) else {
-                let _ = self.owner.release_range(pages.gpfifo_fb, GPFIFO_BYTES);
-                let _ = self.owner.release_range(pages.instance_fb, INSTANCE_BYTES);
-                let _ = self.owner.release_range(pages.shim_fb, ROOT_SHIM_BYTES);
+                self.release_channel_pages(&pages);
                 return Err(StageFError::Root(2));
             };
             let Some(ctx) = gr_ctx::MainContext::new(va, self.gr.context.main) else {
-                let _ = self.owner.release_range(pages.gpfifo_fb, GPFIFO_BYTES);
-                let _ = self.owner.release_range(pages.instance_fb, INSTANCE_BYTES);
-                let _ = self.owner.release_range(pages.shim_fb, ROOT_SHIM_BYTES);
+                self.release_channel_pages(&pages);
                 return Err(StageFError::Root(7));
             };
             let wanted = u64::from(ctx.map_bytes());
@@ -1602,9 +1633,7 @@ impl PreGspRuntime {
                 Ok(mut lease) => {
                     if lease.bytes() != wanted || lease.address() & 0xfff != 0 {
                         let _ = self.release_vram(&mut lease);
-                        let _ = self.owner.release_range(pages.gpfifo_fb, GPFIFO_BYTES);
-                        let _ = self.owner.release_range(pages.instance_fb, INSTANCE_BYTES);
-                        let _ = self.owner.release_range(pages.shim_fb, ROOT_SHIM_BYTES);
+                        self.release_channel_pages(&pages);
                         return Err(StageFError::Root(7));
                     }
                     gr_ctx_fb = lease.address();
@@ -1612,9 +1641,7 @@ impl PreGspRuntime {
                     gr_ctx_va = va;
                 }
                 Err(error) => {
-                    let _ = self.owner.release_range(pages.gpfifo_fb, GPFIFO_BYTES);
-                    let _ = self.owner.release_range(pages.instance_fb, INSTANCE_BYTES);
-                    let _ = self.owner.release_range(pages.shim_fb, ROOT_SHIM_BYTES);
+                    self.release_channel_pages(&pages);
                     return Err(error);
                 }
             }
@@ -1638,6 +1665,8 @@ impl PreGspRuntime {
             instance_fb: pages.instance_fb,
             gpfifo_fb: pages.gpfifo_fb,
             userd_fb,
+            completion_fb: pages.completion_fb,
+            issued: 0,
             gr_ctx_fb,
             gr_ctx_bytes,
             gr_ctx_va,
@@ -2094,6 +2123,7 @@ impl PreGspRuntime {
         let slot = &mut self.roots[index];
         if !slot.bound {
             slot.put = 0;
+            slot.issued = 0;
         }
         slot.bound = true;
         Ok(())
@@ -2118,6 +2148,7 @@ impl PreGspRuntime {
         self.roots[index].entries = entries;
         if !self.roots[index].bound {
             self.roots[index].put = 0;
+            self.roots[index].issued = 0;
         }
         self.roots[index].bound = true;
         self.roots[index].enabled = true;
@@ -2152,7 +2183,8 @@ impl PreGspRuntime {
     }
 
     /// Suspends, verifies idle and idle-unbinds `handle`'s channel. Its queued
-    /// hardware fences become faulted so they never wait on a recycled slot.
+    /// hardware fences stop waiting on the slot, which may be recycled: those
+    /// whose release executed stay completed, the others become faulted.
     /// Does nothing for a slot that is not bound. After any failure the slot
     /// stays bound with its pages, channel metadata and pending records held.
     #[inline(never)]
@@ -2177,9 +2209,16 @@ impl PreGspRuntime {
         crate::pascal_mmu::unbind_channel(bar0, slot.channel)?;
         let _guard = unsafe { (&*(&raw const self.lock)).lock_raise_to_dpc() };
         self.roots[index].bound = false;
+        let observed = self.observed_release(bar0, &self.roots[index]);
         for record in &mut self.pending[..usize::from(self.pending_len)] {
             if record.channel == slot.channel {
-                record.channel = FAULT_CHANNEL;
+                record.channel = if observed
+                    .is_some_and(|done| pascal_channel::released(done, record.payload))
+                {
+                    NO_WAIT_CHANNEL
+                } else {
+                    FAULT_CHANNEL
+                };
             }
         }
         Ok(())
@@ -2244,6 +2283,7 @@ impl PreGspRuntime {
             self.root_count -= 1;
         }
         let mut ranges = [
+            (slot.completion_fb, COMPLETION_PAGE_BYTES),
             (slot.gpfifo_fb, GPFIFO_BYTES),
             (slot.instance_fb, INSTANCE_BYTES),
             (slot.shim_fb, ROOT_SHIM_BYTES),
@@ -2500,9 +2540,11 @@ impl PreGspRuntime {
         Ok(())
     }
 
-    /// Programs one Pascal GPFIFO entry for `pushbuffer_va`/`length_bytes` at
-    /// the channel's current production index, advances `GP_PUT` and rings
-    /// the Pascal BAR1 USERD doorbell. Callers hold the state spinlock.
+    /// Programs two Pascal GPFIFO entries at the channel's production index:
+    /// `pushbuffer_va`/`length_bytes`, then the release segment that writes the
+    /// next payload once that work has executed. Advances `GP_PUT` past both
+    /// and rings the Pascal BAR1 USERD doorbell. Callers hold the state
+    /// spinlock.
     fn submit_gpfifo_locked(
         &mut self,
         bar0: &mut MappedBar0,
@@ -2536,7 +2578,11 @@ impl PreGspRuntime {
         if gp_get >= slot.gpfifo_entries {
             return Err(StageFError::Submit(4));
         }
-        if slot.put.wrapping_add(1) % slot.gpfifo_entries == gp_get {
+        let free = (gp_get + slot.gpfifo_entries - slot.put - 1) % slot.gpfifo_entries;
+        let observed = self
+            .observed_release(bar0, &slot)
+            .ok_or(StageFError::Submit(4))?;
+        if free < 2 || !pascal_channel::release_slot_free(observed, slot.issued) {
             return Err(StageFError::Submit(2));
         }
         let submission = pascal_channel::prepare_submission(
@@ -2549,31 +2595,63 @@ impl PreGspRuntime {
             wait_sync,
         )
         .ok_or(StageFError::Submit(3))?;
-        crate::pascal_mmu::write_gpfifo_entry(
+        let payload = pascal_channel::next_payload(slot.issued);
+        let release_va = crate::pascal_mmu::write_release_segment(
             bar0,
-            slot.gpfifo_fb,
-            submission.gpfifo_offset,
-            submission.entry,
+            slot.completion_fb,
+            slot.channel,
+            payload,
+        )?;
+        let release = pascal_channel::prepare_submission(
+            submission.put,
+            gp_get,
+            slot.gpfifo_entries,
+            release_va,
+            RELEASE_BYTES,
+            false,
+            false,
         )
-        .map_err(|_| StageFError::Submit(4))?;
+        .ok_or(StageFError::Submit(3))?;
+        for entry in [submission, release] {
+            crate::pascal_mmu::write_gpfifo_entry(
+                bar0,
+                slot.gpfifo_fb,
+                entry.gpfifo_offset,
+                entry.entry,
+            )
+            .map_err(|_| StageFError::Submit(4))?;
+        }
         if !crate::pascal_mmu::flush_posted_writes(bar0) {
             return Err(StageFError::Submit(4));
         }
         let doorbell =
             pascal_channel::userd_put_offset(slot.channel).ok_or(StageFError::Submit(1))?;
-        if !self.bar1_window.write32(doorbell, submission.put) {
+        if !self.bar1_window.write32(doorbell, release.put) {
             return Err(StageFError::Submit(5));
         }
-        self.roots[index].put = submission.put;
-        Ok(submission)
+        self.roots[index].put = release.put;
+        self.roots[index].issued = payload;
+        Ok(pascal_channel::Submission {
+            put: release.put,
+            ..submission
+        })
     }
 
-    /// Places one Pascal GPFIFO entry for `pushbuffer_va`/`length_bytes` at the
-    /// channel's current production index, advances `GP_PUT` and rings the
-    /// Pascal BAR1 USERD doorbell (write of `GP_PUT` to the channel's slot).
-    /// `GP_GET` is read from the channel's USERD slot through PRAMIN before
-    /// the ring-full check. Requires the BAR1 USERD binding and a bound,
-    /// enabled channel.
+    /// The release payload `slot`'s channel has executed up to, or `None` if
+    /// its completion semaphore cannot be read or holds an impossible value.
+    fn observed_release(&self, bar0: &mut MappedBar0, slot: &RootSlot) -> Option<u32> {
+        let word =
+            crate::pascal_mmu::read_u32(bar0, slot.completion_fb + COMPLETION_SEMAPHORE_OFFSET)
+                .ok()?;
+        pascal_channel::observed_payload(word, slot.issued)
+    }
+
+    /// Issues `pushbuffer_va`/`length_bytes` and its release on the channel,
+    /// advances `GP_PUT` and rings the Pascal BAR1 USERD doorbell (write of
+    /// `GP_PUT` to the channel's slot). `GP_GET` and the completion semaphore
+    /// are read through PRAMIN before the ring and release-slot checks.
+    /// Requires the BAR1 USERD binding and a bound, enabled channel. The
+    /// result describes the DMA buffer's entry and the new `GP_PUT`.
     #[allow(dead_code)]
     #[inline(never)]
     pub(crate) fn submit_gpfifo(
@@ -2616,6 +2694,7 @@ impl PreGspRuntime {
             engine: engine_ord,
             channel: NO_WAIT_CHANNEL,
             slot: 0,
+            payload: 0,
             ticks: performance_ticks(),
         };
         let outcome = if length_bytes == 0 {
@@ -2630,12 +2709,14 @@ impl PreGspRuntime {
                     .submit_gpfifo_locked(bar0, handle, pushbuffer_va, length_bytes, false)
                     .map(|submission| {
                         self.roots[index].nodes |= 1 << node_ord;
-                        (self.roots[index].channel, submission)
+                        let slot = self.roots[index];
+                        (slot.channel, slot.issued, submission)
                     }),
             };
             match issued {
-                Ok((channel, submission)) => {
+                Ok((channel, payload, submission)) => {
                     record.channel = channel;
+                    record.payload = payload;
                     record.slot =
                         (submission.gpfifo_offset / pascal_channel::GPFIFO_ENTRY_BYTES) as u16;
                     SubmissionOutcome::Submitted(submission)
@@ -2667,6 +2748,7 @@ impl PreGspRuntime {
             engine: engine_ord,
             channel: FAULT_CHANNEL,
             slot: 0,
+            payload: 0,
             ticks: performance_ticks(),
         });
         Ok(())
@@ -2696,8 +2778,10 @@ impl PreGspRuntime {
     /// Order is preserved per channel and per scheduler node: a fence behind an
     /// unfinished older entry on the same channel or node is never reported,
     /// because WDDM reads fence N on a node as "everything up to N is done".
-    /// A channel whose `GP_GET` cannot be read is unfinished; it holds back
-    /// neither the other channels nor the faults of other nodes.
+    /// Work is complete only once its release has written the channel's
+    /// semaphore; `GP_GET` only shows that it was fetched. A channel whose
+    /// semaphore cannot be read is unfinished; it holds back neither the other
+    /// channels nor the faults of other nodes.
     /// The caller notifies dxgkrnl and then calls [`Self::ack_completions`]
     /// with the reported sequence numbers.
     #[inline(never)]
@@ -2712,7 +2796,7 @@ impl PreGspRuntime {
         }
         let mut blocked = [false; 8];
         let mut node_blocked = [false; SCHEDULER_NODES as usize];
-        let mut gp_get = [None; 8];
+        let mut observed = [None; 8];
         let mut found = 0usize;
         for record in &self.pending[..usize::from(self.pending_len)] {
             if found >= out.len() {
@@ -2724,15 +2808,10 @@ impl PreGspRuntime {
             } else if blocked[channel] {
                 false
             } else {
-                if gp_get[channel].is_none() {
-                    let userd = self.userd_pool_fb
-                        + u64::from(record.channel) * USERD_BYTES
-                        + u64::from(nv_win_core::gpu::legacy_hal::fifo::USERD_GP_GET_OFFSET);
-                    gp_get[channel] = crate::pascal_mmu::read_u32(bar0, userd)
-                        .ok()
-                        .filter(|&value| value < GPFIFO_ENTRIES);
-                }
-                blocked[channel] = gp_get[channel].is_none_or(|get| get == u32::from(record.slot));
+                let done = *observed[channel]
+                    .get_or_insert_with(|| self.observed_release(bar0, &self.roots[channel]));
+                blocked[channel] =
+                    !done.is_some_and(|done| pascal_channel::released(done, record.payload));
                 !blocked[channel]
             };
             // Admission accepts only records of a scheduler node.
@@ -2782,6 +2861,7 @@ impl PreGspRuntime {
             instance_fb: slot.instance_fb,
             gpfifo_fb: slot.gpfifo_fb,
             userd_fb: slot.userd_fb,
+            completion_fb: slot.completion_fb,
             tables_fb,
             channel_id: slot.channel,
             gpfifo_entries: slot.gpfifo_entries,
@@ -2794,6 +2874,7 @@ struct ChannelAllocation {
     shim_fb: u64,
     instance_fb: u64,
     gpfifo_fb: u64,
+    completion_fb: u64,
 }
 
 #[cfg(test)]

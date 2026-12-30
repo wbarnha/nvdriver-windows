@@ -1766,17 +1766,22 @@ fn pre_gsp_submit_command_rings_doorbell_publishes_runlist_and_completes_fences(
             MmioAccess::read32(&ctx.bar0_map, pr(process_slot.gpfifo_fb) + 4),
             0x1000
         );
+        // The DMA buffer's entry and its release.
         assert_eq!(
             ctx.pre_gsp
                 .bar1_window_word(pascal_channel::userd_put_offset(process_slot.channel).unwrap()),
-            Some(1)
+            Some(2)
         );
         assert_eq!(ctx.pre_gsp.pending_count(), 1);
-        // GP_GET is still 0: the fence is not complete yet.
+        // Nothing fetched: the fence is not complete yet.
         assert!(unsafe { service_pre_gsp_completions(ctx) });
         assert!(trace.packets.is_empty());
-        // GPU consumes entry 0; GP_GET advances to 1.
-        MmioAccess::write32(&mut ctx.bar0_map, pr(process_slot.userd_fb + 0x88), 1);
+        // Both entries fetched, the work still executing: not complete either.
+        pre_gsp_fetch(ctx, 0x55, 2);
+        assert!(unsafe { service_pre_gsp_completions(ctx) });
+        assert!(trace.packets.is_empty());
+        // The release executes once the work has.
+        pre_gsp_release(ctx, 0x55, 1);
         assert!(!unsafe { service_pre_gsp_completions(ctx) });
         assert_eq!(trace.packets, [[1, 11, 3, 0, 0, 0]]);
         assert_eq!(trace.dpcs, 1);
@@ -1823,7 +1828,7 @@ fn pre_gsp_submit_command_rings_doorbell_publishes_runlist_and_completes_fences(
         assert_eq!(
             ctx.pre_gsp
                 .bar1_window_word(pascal_channel::userd_put_offset(process_slot.channel).unwrap()),
-            Some(1)
+            Some(2)
         );
         assert_eq!(ctx.pre_gsp.pending_count(), 0);
 
@@ -12270,7 +12275,7 @@ fn pre_gsp_failed_root_replacement_takes_no_work_against_the_old_root() {
             let slot = ctx.pre_gsp.root_for_handle(0x55).unwrap();
             assert!(slot.accepting && slot.root_pa == 0x3333_3000);
             pre_gsp_submit(ctx, raw, 12, 16);
-            assert_eq!(ctx.pre_gsp.root_for_handle(0x55).unwrap().put, slot.put + 1);
+            assert_eq!(ctx.pre_gsp.root_for_handle(0x55).unwrap().put, slot.put + 2);
             unsafe { ctx.bar0_map.unmap() };
         });
     }
@@ -12344,11 +12349,26 @@ fn pre_gsp_preempt(ctx: &mut WddmAdapterContext, fence: u32) {
     );
 }
 
-/// The GPU consumed context 0x55's ring up to `gp_get`.
-fn pre_gsp_consume(ctx: &mut WddmAdapterContext, gp_get: u32) {
-    let userd = ctx.pre_gsp.root_for_handle(0x55).unwrap().userd_fb;
+/// The GPU fetched context `handle`'s ring up to `gp_get`.
+fn pre_gsp_fetch(ctx: &mut WddmAdapterContext, handle: u32, gp_get: u32) {
+    let userd = ctx.pre_gsp.root_for_handle(handle).unwrap().userd_fb;
     let reg = 0x0070_0000 + ((userd + 0x88) & 0xffff) as u32;
     nv_win_core::gpu::MmioAccess::write32(&mut ctx.bar0_map, reg, gp_get);
+}
+
+/// The GPU wrote `value` to context `handle`'s completion semaphore.
+fn pre_gsp_release(ctx: &mut WddmAdapterContext, handle: u32, value: u32) {
+    use nv_win_core::fifo::pascal_channel::COMPLETION_SEMAPHORE_OFFSET;
+    let page = ctx.pre_gsp.root_for_handle(handle).unwrap().completion_fb;
+    let reg = 0x0070_0000 + ((page + COMPLETION_SEMAPHORE_OFFSET) & 0xffff) as u32;
+    nv_win_core::gpu::MmioAccess::write32(&mut ctx.bar0_map, reg, value);
+}
+
+/// The GPU executed the first `count` DMA buffers of context 0x55. Each one is
+/// its GPFIFO entry and the release behind it; payloads count from 1.
+fn pre_gsp_consume(ctx: &mut WddmAdapterContext, count: u32) {
+    pre_gsp_fetch(ctx, 0x55, 2 * count % 512);
+    pre_gsp_release(ctx, 0x55, count);
 }
 
 #[test]
@@ -12451,9 +12471,9 @@ fn pre_gsp_set_root_on_a_live_channel_keeps_its_pending_fence() {
             pre_gsp_consume(ctx, 2);
             assert!(!unsafe { service_pre_gsp_completions(ctx) });
             assert_eq!(trace.packets.last(), Some(&[1, 12, 3, 0, 0, 0]));
-            // The ring continues at entry 2.
+            // The ring continues at entry 4.
             pre_gsp_submit(ctx, raw, 13, 16);
-            assert_eq!(ctx.pre_gsp.root_for_handle(0x55).unwrap().put, 3);
+            assert_eq!(ctx.pre_gsp.root_for_handle(0x55).unwrap().put, 6);
             unsafe { ctx.bar0_map.unmap() };
         });
     }
@@ -12975,9 +12995,8 @@ fn pre_gsp_engine_reset_ends_only_its_own_node() {
         assert_eq!(trace.packets.len(), 1);
         pre_gsp_submit(ctx, raw, 14, 16);
         pre_gsp_consume(ctx, 3);
-        let slot = ctx.pre_gsp.root_for_handle(0x66).unwrap();
-        let reg = 0x0070_0000 + ((slot.userd_fb + 0x88) & 0xffff) as u32;
-        nv_win_core::gpu::MmioAccess::write32(&mut ctx.bar0_map, reg, 1);
+        pre_gsp_fetch(ctx, 0x66, 2);
+        pre_gsp_release(ctx, 0x66, 1);
         assert!(!unsafe { service_pre_gsp_completions(ctx) });
         assert_eq!(
             trace.packets[1..],
@@ -13038,6 +13057,141 @@ fn pre_gsp_adapter_reset_after_a_refused_engine_reset_ends_every_node() {
             unsafe { ctx.bar0_map.unmap() };
         });
     }
+}
+
+/// `GP_GET` shows only what the host fetched. Completion, preemption
+/// acknowledgement and both resets wait for the release that executes after
+/// the work.
+#[test]
+fn pre_gsp_fetched_work_completes_only_when_its_release_executes() {
+    with_adapter(|ctx| {
+        let raw = pre_gsp_running_context(ctx);
+        let mut trace = InterruptTrace::default();
+        set_trace(ctx, &mut trace);
+        pre_gsp_submit(ctx, raw, 11, 16);
+        pre_gsp_submit(ctx, raw, 12, 16);
+        pre_gsp_preempt(ctx, 77);
+        // Everything fetched (GP_GET == GP_PUT), nothing executed.
+        pre_gsp_fetch(ctx, 0x55, 4);
+        assert!(unsafe { service_pre_gsp_completions(ctx) });
+        assert!(trace.packets.is_empty());
+        assert_eq!(pre_gsp_reset_engine(ctx, 3), PRE_GSP_REFUSED);
+        assert_eq!(
+            unsafe { reset_from_timeout(from_mut(ctx).cast()) },
+            NtStatus::UNSUCCESSFUL.raw()
+        );
+        // The first buffer's release executes: only its fence completes.
+        pre_gsp_release(ctx, 0x55, 1);
+        assert!(unsafe { service_pre_gsp_completions(ctx) });
+        assert_eq!(trace.packets, [[1, 11, 3, 0, 0, 0]]);
+        // Then the second one's: its fence, then the preemption, once.
+        pre_gsp_release(ctx, 0x55, 2);
+        assert!(!unsafe { service_pre_gsp_completions(ctx) });
+        assert!(!unsafe { service_pre_gsp_completions(ctx) });
+        assert_eq!(
+            trace.packets,
+            [
+                [1, 11, 3, 0, 0, 0],
+                [1, 12, 3, 0, 0, 0],
+                [2, 77, 12, 3, 0, 0]
+            ]
+        );
+        assert_eq!(unsafe { reset_from_timeout(from_mut(ctx).cast()) }, 0);
+        unsafe { ctx.bar0_map.unmap() };
+    });
+}
+
+#[test]
+fn pre_gsp_stalled_graphics_work_does_not_hold_back_the_copy_node() {
+    with_adapter(|ctx| {
+        let raw = pre_gsp_running_context(ctx);
+        nv_win_core::gpu::MmioAccess::write32(&mut ctx.bar0_map, 0x0080_0014, 1);
+        let copy = pre_gsp_second_context(ctx, 0x66, 1, 0x4444_4000);
+        let mut trace = InterruptTrace::default();
+        set_trace(ctx, &mut trace);
+        crate::host::set_ticks(1_000);
+        pre_gsp_submit(ctx, raw, 11, 16);
+        pre_gsp_submit_on(ctx, copy, 1, 21, 16);
+        pre_gsp_fetch(ctx, 0x55, 2);
+        pre_gsp_fetch(ctx, 0x66, 2);
+        pre_gsp_release(ctx, 0x66, 1);
+        assert!(unsafe { service_pre_gsp_completions(ctx) });
+        assert_eq!(trace.packets, [[1, 21, 1, 0, 0, 0]]);
+        // 10 MHz clock: fetched graphics work that has not finished within the
+        // 2 s limit makes its node, and only its node, unresponsive.
+        crate::host::set_ticks(1_000 + 20_000_000);
+        assert_eq!(pre_gsp_engine_status(ctx, 3, 1), 0);
+        assert_eq!(pre_gsp_engine_status(ctx, 1, 0), 1);
+        pre_gsp_release(ctx, 0x55, 1);
+        assert!(!unsafe { service_pre_gsp_completions(ctx) });
+        assert_eq!(pre_gsp_engine_status(ctx, 3, 0), 1);
+        assert_eq!(trace.packets.last(), Some(&[1, 11, 3, 0, 0, 0]));
+        unsafe { ctx.bar0_map.unmap() };
+    });
+}
+
+#[test]
+fn pre_gsp_unreadable_or_impossible_semaphore_completes_nothing() {
+    with_adapter(|ctx| {
+        let raw = pre_gsp_running_context(ctx);
+        let mut trace = InterruptTrace::default();
+        set_trace(ctx, &mut trace);
+        pre_gsp_submit(ctx, raw, 11, 16);
+        pre_gsp_fetch(ctx, 0x55, 2);
+        // All ones: the device or its memory is gone. A value ahead of what was
+        // issued: not this channel's release.
+        for value in [u32::MAX, 5] {
+            pre_gsp_release(ctx, 0x55, value);
+            assert!(unsafe { service_pre_gsp_completions(ctx) });
+            assert!(trace.packets.is_empty());
+            assert_eq!(pre_gsp_engine_status(ctx, 3, 1), 0);
+            assert_eq!(pre_gsp_reset_engine(ctx, 3), PRE_GSP_REFUSED);
+        }
+        pre_gsp_release(ctx, 0x55, 1);
+        assert!(!unsafe { service_pre_gsp_completions(ctx) });
+        assert_eq!(trace.packets, [[1, 11, 3, 0, 0, 0]]);
+        unsafe { ctx.bar0_map.unmap() };
+    });
+}
+
+#[test]
+fn pre_gsp_destroy_completes_executed_fences_and_faults_the_rest() {
+    with_adapter(|ctx| {
+        let raw = pre_gsp_running_context(ctx);
+        let mut trace = InterruptTrace::default();
+        set_trace(ctx, &mut trace);
+        pre_gsp_submit(ctx, raw, 11, 16);
+        pre_gsp_submit(ctx, raw, 12, 16);
+        pre_gsp_fetch(ctx, 0x55, 4);
+        pre_gsp_release(ctx, 0x55, 1);
+        assert_eq!(unsafe { dxgk_ddi_destroy_context(raw.cast()) }, 0);
+        assert!(!unsafe { service_pre_gsp_completions(ctx) });
+        assert_eq!(pre_gsp_delivered(&trace, 3), ([11].into(), [12].into()));
+        unsafe { ctx.bar0_map.unmap() };
+    });
+}
+
+#[test]
+fn pre_gsp_rebound_channel_ignores_the_old_generation_semaphore() {
+    with_adapter(|ctx| {
+        let raw = pre_gsp_running_context(ctx);
+        let mut trace = InterruptTrace::default();
+        set_trace(ctx, &mut trace);
+        pre_gsp_submit(ctx, raw, 11, 16);
+        pre_gsp_consume(ctx, 1);
+        assert!(!unsafe { service_pre_gsp_completions(ctx) });
+        assert_eq!(unsafe { reset_from_timeout(from_mut(ctx).cast()) }, 0);
+        // The new binding restarts the ring and the semaphore at 0, so the
+        // executed release of the old one completes nothing now.
+        pre_gsp_set_root(ctx, raw, 0x2222_2000);
+        pre_gsp_submit(ctx, raw, 12, 16);
+        assert!(unsafe { service_pre_gsp_completions(ctx) });
+        assert_eq!(trace.packets, [[1, 11, 3, 0, 0, 0]]);
+        pre_gsp_consume(ctx, 1);
+        assert!(!unsafe { service_pre_gsp_completions(ctx) });
+        assert_eq!(trace.packets.last(), Some(&[1, 12, 3, 0, 0, 0]));
+        unsafe { ctx.bar0_map.unmap() };
+    });
 }
 
 #[test]
@@ -13193,15 +13347,16 @@ fn pre_gsp_overflows_deliver_every_fence_once_and_in_order() {
             }
             let last = first.wrapping_add(count - 1);
             let lane = 3 * 8;
-            // Only 256 reached the ring; every fence has a record.
-            assert_eq!(ctx.pre_gsp.root_for_handle(0x55).unwrap().put, 256);
+            // Only 64 releases can be outstanding on a channel; every fence
+            // has a record.
+            assert_eq!(ctx.pre_gsp.root_for_handle(0x55).unwrap().put, 128);
             assert_eq!(ctx.pre_gsp.pending_count(), count as usize);
             assert_eq!(ctx.lanes[lane].submitted.load(Ordering::Acquire), last);
             pre_gsp_preempt(ctx, 77);
             assert!(trace.packets.is_empty());
 
             // A failed notification loses and repeats nothing.
-            pre_gsp_consume(ctx, 256);
+            pre_gsp_consume(ctx, 64);
             trace.fail_sync = true;
             assert!(unsafe { service_pre_gsp_completions(ctx) });
             assert_eq!(ctx.pre_gsp.pending_count(), count as usize);
@@ -13214,8 +13369,8 @@ fn pre_gsp_overflows_deliver_every_fence_once_and_in_order() {
                 range.map(|n| first.wrapping_add(n)).collect()
             };
             let (done, faulted) = pre_gsp_delivered(&trace, 3);
-            assert_eq!(done, expect(0..256));
-            assert_eq!(faulted, expect(256..count));
+            assert_eq!(done, expect(0..64));
+            assert_eq!(faulted, expect(64..count));
             // The preemption waited for the last fault, not for a lost one.
             assert_eq!(trace.packets.len(), count as usize + 1);
             assert_eq!(trace.packets.last(), Some(&[2, 77, last, 3, 0, 0]));
@@ -13223,7 +13378,7 @@ fn pre_gsp_overflows_deliver_every_fence_once_and_in_order() {
 
             // The ring continues where it stopped.
             pre_gsp_submit(ctx, raw, last.wrapping_add(1), 16);
-            assert_eq!(ctx.pre_gsp.root_for_handle(0x55).unwrap().put, 257);
+            assert_eq!(ctx.pre_gsp.root_for_handle(0x55).unwrap().put, 130);
             unsafe { ctx.bar0_map.unmap() };
         });
     }
@@ -13246,31 +13401,27 @@ fn pre_gsp_overflow_on_two_nodes_after_a_partial_drain_keeps_each_order() {
             args.node_ordinal = node;
             unsafe { dxgk_ddi_submit_command(from_mut(ctx).cast(), &args) }
         };
-        // 128 of each reach the hardware, two more of each are faulted.
-        for fence in 1..=130 {
+        // 64 of each reach the hardware, two more of each are faulted.
+        for fence in 1..=66 {
             for node in [3, 4] {
                 assert_eq!(submit(ctx, node, fence), 0);
             }
         }
-        // Node 3 finishes 100. Node 4 stands still and holds back its faults.
-        pre_gsp_consume(ctx, 100);
+        // Node 3 finishes 50. Node 4 stands still and holds back its faults.
+        pre_gsp_consume(ctx, 50);
         assert!(unsafe { service_pre_gsp_completions(ctx) });
-        assert_eq!(pre_gsp_delivered(&trace, 3).0.len(), 100);
+        assert_eq!(pre_gsp_delivered(&trace, 3).0.len(), 50);
         assert_eq!(pre_gsp_delivered(&trace, 4), ([].into(), [].into()));
         // New work is issued behind the old faults, then it overflows again.
-        for fence in 131..=240 {
+        for fence in 67..=176 {
             assert_eq!(submit(ctx, 3, fence), 0);
         }
-        let issued = ctx.pre_gsp.root_for_handle(0x55).unwrap().put;
-        assert!(issued > 128 && issued < 238);
+        // Each executed release freed one slot: 50 more reached the hardware.
+        assert_eq!(ctx.pre_gsp.root_for_handle(0x55).unwrap().issued, 114);
 
-        for handle in [0x55, 0x66] {
-            let slot = ctx.pre_gsp.root_for_handle(handle).unwrap();
-            let reg = 0x0070_0000 + ((slot.userd_fb + 0x88) & 0xffff) as u32;
-            nv_win_core::gpu::MmioAccess::write32(&mut ctx.bar0_map, reg, slot.put);
-        }
+        pre_gsp_finish_all(ctx);
         assert!(!unsafe { service_pre_gsp_completions(ctx) });
-        for (node, last, issued) in [(3, 240, issued), (4, 130, 128)] {
+        for (node, last, issued) in [(3, 176, 114), (4, 66, 64)] {
             let (done, faulted) = pre_gsp_delivered(&trace, node);
             assert_eq!(done.len(), issued as usize);
             assert!(done.is_sorted() && faulted.is_sorted());
@@ -13526,12 +13677,12 @@ fn pre_gsp_removal_at_any_access_stops_the_operation_there() {
     }
 }
 
-/// The GPU has fetched all work of both contexts.
+/// The GPU has executed all work of both contexts.
 fn pre_gsp_finish_all(ctx: &mut WddmAdapterContext) {
     for handle in [0x55, 0x66] {
         let slot = ctx.pre_gsp.root_for_handle(handle).unwrap();
-        let reg = 0x0070_0000 + ((slot.userd_fb + 0x88) & 0xffff) as u32;
-        nv_win_core::gpu::MmioAccess::write32(&mut ctx.bar0_map, reg, slot.put);
+        pre_gsp_fetch(ctx, handle, slot.put);
+        pre_gsp_release(ctx, handle, slot.issued);
     }
 }
 
