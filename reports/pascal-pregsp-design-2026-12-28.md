@@ -923,6 +923,27 @@ passed; workspace lib 6151 passed / 164 ignored, miniport 530 passed, `.sys`
 `a5ff3456924bf678a3a95fab47ae2c16932c119d6c27c30cb5fe613ecb31917f`, largest
 stack 1016 B, 0 SIMD.
 
+**Stage F Pascal EVO display-instance size corrected (`display_plan.rs`,
+`gp106_tests.rs`, `contracts.rs`, `[V]` host-tested):** The earlier 64 KiB
+display-instance constant was taken from NvDisplay v03_00 `_nv037477rm`
+(`[rdx]=0x10000`, `[rcx]=0x2000`). The paired EVO function `_nv037476rm` returns
+`[rdx]=0x8000` (32 KiB) and `[rcx]=0x1000` (4 KiB); the two families also carry
+parallel range-check/hash/register-encode helpers (`_nv037482rm`/`_nv037479rm`/
+`_nv037470rm` vs `_nv037483rm`/`_nv037480rm`/`_nv037471rm`). Pascal EVO uses the
+EVO variant, so `PASCAL_EVO_DISPLAY_INSTANCE_BYTES` is now `0x8000` and
+`pascal_evo_internal_display_bytes` is `0x248000` (32 KiB + 4-head ISO heap
+`0x240000`). The fallback range still rounds that to 64 KiB (`0x250000` +
+VGA extra); the derived GP106 reserved region with hidden window `0x20000`
+becomes pre-init `0x1f000` -> `0x20000` aligned (baseline combined range
+`0x260000`; `0x2a0000` with a 256 KiB VGA extra). Host tests updated:
+`display_plan` internal/VGA/reserved-range tests, `gp106` EVO-prefix case
+(`pre_init.bar1_instance = 0x8000`, `page_directory = 0xa000`, `size = 0x1f000`),
+and miniport contracts (`0x260000`, `0x2a0000`, fallback `0x350000`/`0x250000`).
+Validation: `target\validate-after-pascal-evo-instance.log` ALL 6/6 gates passed;
+workspace lib 6151 passed / 164 ignored, miniport 530 passed, `.sys` 878,080 bytes
+SHA-256 `e28cdf99fe7a86bbcfc6e3d31fe04d996e09b484131d1f818f4e87aca56bc201`,
+largest stack 1016 B, 0 SIMD.
+
 ### Stage F - WDDM adapter publication
 Only after the pre-GSP receipt proves MC/ACR/PMU/FECS and memory are owned can StartDevice
 attempt the existing WDDM publication path (VidMm VRAM/MMU segments, BARs, interrupts,

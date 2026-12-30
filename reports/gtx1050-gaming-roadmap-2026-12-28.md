@@ -253,8 +253,8 @@ returns `STATUS_NOT_SUPPORTED` (Code 43). Everything below M0 is planned work.
   `Pitch * Height` rounded to 64 KiB and logs `PreGspDisp`/`PreGspCons`, gated by the
   Pascal display fuse (`0x21c04`), with malformed geometry/VRAM crossings failing closed
   (`PreGspPub` code 13). Pascal EVO display reservations are now derived too:
-  the GP106/Pascal reserved region is built from the 64 KiB display-instance
-  prefix, BAR1/BAR2 instance blocks, BAR2 page levels from the `0x2a78`
+  the GP106/Pascal reserved region is built from the 32 KiB EVO display-instance
+  prefix (`_nv037476rm`), BAR1/BAR2 instance blocks, BAR2 page levels from the `0x2a78`
   fault-buffer entry count, and the `_nv044084rm` VGA-workspace extra from
   register `0x619f04` (`_nv060396rm`; NvDisplay `0x625f04` remains unused for
   Pascal EVO), then combined with the 4-head ISO heap (`0x24_0000`) as a

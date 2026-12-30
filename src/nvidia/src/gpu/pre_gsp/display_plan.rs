@@ -26,8 +26,9 @@ pub const MAX_DISPLAY_DIMENSION: u32 = 16_384;
 pub const MAX_DISPLAY_PITCH: u32 = 1 << 20;
 
 /// Pascal EVO display-instance memory (`DisplayInstanceMemory+0x48`,
-/// `_nv037477rm` / GM107 `memmgrPreInitReservedMemory_GM107`): 64 KiB.
-pub const PASCAL_EVO_DISPLAY_INSTANCE_BYTES: u64 = 0x1_0000;
+/// `_nv037476rm`): 32 KiB, alignment 4 KiB. This is the EVO counterpart of
+/// NvDisplay v03_00 `_nv037477rm` (64 KiB, alignment 8 KiB).
+pub const PASCAL_EVO_DISPLAY_INSTANCE_BYTES: u64 = 0x8000;
 /// Pascal EVO display heads (`OBJDISP+0x438`, `EVO_MAX_HEADS` / Pascal
 /// `DisplayProfile::max_heads`).
 pub const PASCAL_EVO_DISPLAY_HEADS: u32 = 4;
@@ -61,8 +62,8 @@ pub const fn pascal_evo_iso_heap_bytes(heads: u32) -> u64 {
     raw.wrapping_add(INTERNAL_DISPLAY_ALIGN_BYTES - 1) & !(INTERNAL_DISPLAY_ALIGN_BYTES - 1)
 }
 
-/// Total Pascal EVO internal display reservation: 64 KiB display-instance
-/// memory plus the 4-head ISO heap (`0x24_0000`), i.e. `0x25_0000`.
+/// Total Pascal EVO internal display reservation: 32 KiB display-instance
+/// memory plus the 4-head ISO heap (`0x24_0000`), i.e. `0x24_8000`.
 pub const fn pascal_evo_internal_display_bytes() -> u64 {
     PASCAL_EVO_DISPLAY_INSTANCE_BYTES + pascal_evo_iso_heap_bytes(PASCAL_EVO_DISPLAY_HEADS)
 }
@@ -95,7 +96,7 @@ pub const fn pascal_evo_vga_workspace_extra_bytes(fb_bytes: u64, reg: u32) -> u6
 }
 
 /// Conservative top-of-VRAM range for Pascal EVO display ownership: the
-/// display-instance + 4-head ISO-heap reservation (`0x25_0000`) plus the
+/// display-instance + 4-head ISO-heap reservation (`0x24_8000`) plus the
 /// VGA-workspace extra bytes derived from `_nv044084rm`, rounded up to 64 KiB.
 pub fn pascal_evo_display_range(fb_bytes: u64, vga_extra_bytes: u64) -> Result<Range, Error> {
     let bytes = pascal_evo_internal_display_bytes()
@@ -313,8 +314,9 @@ mod tests {
         assert_eq!(pascal_evo_iso_heap_bytes(0), 0x4_0000);
         assert_eq!(pascal_evo_iso_heap_bytes(1), 0xc_0000);
         assert_eq!(pascal_evo_iso_heap_bytes(4), 0x24_0000);
-        assert_eq!(PASCAL_EVO_DISPLAY_INSTANCE_BYTES, 0x1_0000);
-        assert_eq!(pascal_evo_internal_display_bytes(), 0x25_0000);
+        assert_eq!(PASCAL_EVO_DISPLAY_INSTANCE_BYTES, 0x8000);
+        assert_eq!(pascal_evo_internal_display_bytes(), 0x24_8000);
+        // The 32 KiB instance + 0x240000 ISO heap is rounded to 64 KiB.
         assert_eq!(
             pascal_evo_internal_display_range(FOUR_GIB),
             Ok(Range {
@@ -365,7 +367,9 @@ mod tests {
             0x1_0000
         );
 
-        // Combined range adds the VGA extra and rounds the total to 64 KiB.
+        // Combined fallback range adds the VGA extra and rounds the total to
+        // 64 KiB (0x248000 + 0x40000 = 0x288000 -> 0x290000; 0x248000 +
+        // 0x12345 -> 0x260000).
         assert_eq!(
             pascal_evo_display_range(FOUR_GIB, 0x4_0000),
             Ok(Range {
@@ -376,7 +380,7 @@ mod tests {
         assert_eq!(
             pascal_evo_display_range(FOUR_GIB, 0x12345),
             Ok(Range {
-                start: FOUR_GIB - 0x27_0000,
+                start: FOUR_GIB - 0x26_0000,
                 end: FOUR_GIB,
             })
         );
@@ -388,33 +392,34 @@ mod tests {
 
     #[test]
     fn pascal_evo_reserved_display_range_uses_gp106_reserved_chain() {
-        // Display prefix 0x10000 + BAR1/BAR2 blocks + BAR2 levels with no
-        // hidden window: pre-init 0x26000 -> 0x30000 aligned reserved region;
-        // plus the 4-head ISO heap 0x240000 gives a 0x270000 top range.
+        // Display prefix 0x8000 (EVO _nv037476rm) + BAR1/BAR2 blocks + BAR2
+        // levels with no hidden window: pre-init 0x1e000 -> 0x20000 aligned
+        // reserved region; plus the 4-head ISO heap 0x240000 gives a 0x260000
+        // top range.
         let (range, reserved) = pascal_evo_reserved_display_range(FOUR_GIB, 0, 0).unwrap();
         assert_eq!(reserved.hidden_bytes, 0);
-        assert_eq!(reserved.size, 0x3_0000);
-        assert_eq!(reserved.base, FOUR_GIB - 0x3_0000);
+        assert_eq!(reserved.size, 0x2_0000);
+        assert_eq!(reserved.base, FOUR_GIB - 0x2_0000);
         assert_eq!(
             range,
             Range {
-                start: FOUR_GIB - 0x27_0000,
+                start: FOUR_GIB - 0x26_0000,
                 end: FOUR_GIB,
             }
         );
 
         // 0x1000 fault-buffer entries -> 0x20000 hidden window (17 tables),
-        // pre-init 0x27000 -> 0x30000 aligned; VGA extra 0x40000 adds to
-        // 0x70000, so the combined range is 0x2b0000.
+        // pre-init 0x1f000 -> 0x20000 aligned; VGA extra 0x40000 adds to
+        // 0x60000, so the combined range is 0x2a0000.
         let (range, reserved) =
             pascal_evo_reserved_display_range(FOUR_GIB, 0x1000, 0x4_0000).unwrap();
         assert_eq!(reserved.hidden_bytes, 0x2_0000);
-        assert_eq!(reserved.size, 0x7_0000);
-        assert_eq!(reserved.base, FOUR_GIB - 0x7_0000);
+        assert_eq!(reserved.size, 0x6_0000);
+        assert_eq!(reserved.base, FOUR_GIB - 0x6_0000);
         assert_eq!(
             range,
             Range {
-                start: FOUR_GIB - 0x2b_0000,
+                start: FOUR_GIB - 0x2a_0000,
                 end: FOUR_GIB,
             }
         );

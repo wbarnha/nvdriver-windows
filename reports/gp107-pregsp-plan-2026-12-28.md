@@ -737,6 +737,19 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
       never fails publication. Host test: core `gp106`
       `internal_heap_lower_bound_matches_stock_comptag_and_heap_chain`. Live LTC
       values and the remaining heap terms remain open.
+    - Stage F Pascal EVO display-instance size correction (`[V]` host-tested): the
+      earlier 64 KiB constant used NvDisplay v03_00 `_nv037477rm` (`[rdx]=0x10000`,
+      `[rcx]=0x2000`). The paired EVO function `_nv037476rm` returns
+      `[rdx]=0x8000` (32 KiB) and `[rcx]=0x1000` (4 KiB), with parallel
+      range-check/hash/register-encode helpers (`_nv037482rm`/`_nv037479rm`/
+      `_nv037470rm` vs `_nv037483rm`/`_nv037480rm`/`_nv037471rm`).
+      `PASCAL_EVO_DISPLAY_INSTANCE_BYTES` is now `0x8000`; internal display bytes
+      `0x248000` (rounded to 64 KiB in the fallback range, keeping `0x250000` +
+      VGA extra). Derived GP106 reserved region with hidden window `0x20000`:
+      pre-init `0x1f000` -> `0x20000` aligned (baseline combined `0x260000`;
+      `0x2a0000` with 256 KiB VGA extra). Host tests updated: `display_plan`
+      internal/VGA/reserved-range tests, `gp106` EVO-prefix case, miniport
+      contracts (`0x260000`, `0x2a0000`, fallback `0x350000`/`0x250000`).
     - Stage F hardware GPU UUID wiring (`[V]` host-tested behind `Trial\PreGspPublish`):
       `pre_gsp_publish` now calls `complete_pre_gsp_gpu_init` instead of passing `[0; 16]`.
       `dxgk::pre_gsp_gpu_uuid` reads the nine silicon fuse + PMC boot words through BAR0
@@ -1107,6 +1120,18 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
   `contracts::pre_gsp_stage_f_excludes_post_display_console_range_and_fails_closed`,
   Python stage-Pascal 31 / install-driver 25 cases, release `.sys` 878,080 bytes
   SHA-256 `a5ff3456924bf678a3a95fab47ae2c16932c119d6c27c30cb5fe613ecb31917f`, PE gate
+  `passed: true`, largest stack 1016 B, 0 SIMD, 0 errors; kernel build has only the
+  pre-existing LNK4216 linker-info warning). `Trial\PreGspStageERun`,
+  `Trial\PreGspStageE`, `Trial\PreGspPublish`, `Trial\PreGspIntr` and
+  `Trial\PreGspGrOwn` remain host-tested only and are not enabled on the dock.
+- Validation after Pascal EVO display-instance size correction (`[V]`,
+  `target\validate-after-pascal-evo-instance.log`): `tools\validate_all.ps1` with
+  LLVM on `PATH` **ALL 6/6 GATES PASSED** (fmt, clippy `-D warnings`, workspace lib
+  6151 passed / 164 ignored incl. updated `display_plan` and `gp106` tests,
+  miniport 530 tests incl. updated
+  `contracts::pre_gsp_stage_f_excludes_post_display_console_range_and_fails_closed`,
+  Python stage-Pascal 31 / install-driver 25 cases, release `.sys` 878,080 bytes
+  SHA-256 `e28cdf99fe7a86bbcfc6e3d31fe04d996e09b484131d1f818f4e87aca56bc201`, PE gate
   `passed: true`, largest stack 1016 B, 0 SIMD, 0 errors; kernel build has only the
   pre-existing LNK4216 linker-info warning). `Trial\PreGspStageERun`,
   `Trial\PreGspStageE`, `Trial\PreGspPublish`, `Trial\PreGspIntr` and
