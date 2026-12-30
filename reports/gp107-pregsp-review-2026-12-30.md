@@ -481,3 +481,100 @@ of a disposable VFIO VM with KDNET are a reasonable next step, after the Windows
 gate has passed. Publication (`Trial\PreGspPublish`) still needs its own review:
 the items under "Blockers before first VFIO VM run" and the limitations
 above are open, and TDR recovery of a hung engine must be expected to fail.
+
+## Third review: corrective round 3
+
+Branch `fix/gp107-pregsp-review-round-3`, based on `fix/gp107-pregsp-review-round-2`
+(`0f0d4ac`) with `feat/gp107-pregsp` (`1e1538d`) integrated (merge `cc5b72c`).
+Every result is offline `[V]`; no hardware, driver load, registry change or GPU was
+involved. The round-3 changes supersede the earlier fallback/completion limitations
+where noted below.
+
+1. **Display reservation fallback (P1).** The `0x290000`/`0x390000` fallback omitted
+   the BAR1/BAR2 instance blocks and page tables and could overlap USERD. The fallback
+   helpers (`PASCAL_EVO_VGA_WORKSPACE_MAX_EXTRA_BYTES`,
+   `pascal_evo_conservative_display_range`) are removed. An unreadable `0x619f04`
+   VGA or `0x2a78` fault-entry register now fails Stage F publication closed with
+   `StageFError::Display(9)` / `PreGspPub` code 13 and publishes no fallback range.
+   Readable geometry keeps the derived GP106 reserved region + 4-head ISO heap:
+   baseline `0x2a0000`, `0x2e0000` with a 256 KiB VGA workspace, `0x330000` with a
+   `0x90000` VGA extra (reserved `0xf0000`), and `Display(6)` at/above the 1 MiB
+   reserved-region refusal. Hidden-byte, megabyte-rounding and `init_reserved` top
+   calculations are checked; the 1 MiB limit remains on the reserved region only.
+   Tests cover 2 GiB/4 GiB, zero/nonzero fault entries, hidden BAR2 windows needing
+   more page tables, VGA extras `0x40000`/`0x90000`/`0xa0000`/`0xf0000`, unreadable
+   bus-loss/PRI words, fused-off display, overflow/capacity, overlap/adjacent merging,
+   WPR/VPR exclusions, and actual driver allocations (USERD/BAR1/runlist/channel/root
+   shim/later leases) never overlapping display memory.
+
+2. **GPU execution completion (P1).** `GP_GET` advancement proves GPFIFO consumption,
+   not GPU execution completion, and no verified Pascal pre-GSP completion signal
+   exists. Non-zero-length `DxgkDdiSubmitCommand` work now fails closed as a faulted
+   fence (`Submit(7)`, `PreGspSub` tag 0) without GPFIFO/doorbell writes; zero-length
+   software fences still complete immediately. `poll_completions` never retires a
+   hardware-backed record from `GP_GET`, keeps its node blocked in order, and ignores
+   unreadable hardware state for completion; `node_progress` does not report a node
+   responsive while a hardware-backed record is pending. Tests cover GP_GET advancing
+   while execution remains outstanding, ring wrap/full ring, multiple pending records,
+   other-node progress, unreadable GP_GET, reset/teardown with outstanding execution,
+   and duplicate prevention.
+
+3. **Root ownership after failed replacement (P1).** `RootSlot` now carries an
+   explicit `RootTransition` (`None`/`Replacing`/`Stable`/`Failed`). Any failure in
+   `DxgkDdiSetRootPageTable` after closing submissions calls
+   `abort_root_transition`: it stops the channel when possible (otherwise leaves it
+   bound/quarantined), retires the slot's table reference (`users`, `live_users`,
+   `retired`), clears `root_pa`/`tables_fb`, and never touches a former WDDM root
+   page. Shared tables stay owned by other live contexts; rollback clears the new
+   root PDE for shared targets too; a subsequent successful SetRootPageTable recovers
+   the slot with a fresh table. Failure-injection tests cover mapping, validation,
+   suspension, allocation, PDE write/readback, GR mapping preparation, root-shim,
+   posted flush, PDB invalidate, channel rebind, shared roots and physical-address
+   reuse.
+
+4. **Removal reset synchronization (P1).** `PreGspRuntime::end_removed()` now returns
+   the synchronized commit result and clears pending fences only after success;
+   `reset_from_timeout()` refuses (`RstTmoWhy 5`) on callback failure or missing
+   `DxgkCbSynchronizeExecution` while preserving pending records, lanes and reset
+   epoch for retry. Tests cover successful synchronization, callback failure, missing
+   synchronization support, retry, duplicate prevention and surprise removal with
+   pending fences.
+
+5. **Multi-GPU installer targeting (P2).** `Set-NvAdapterUmdPaths` resolves each
+   matched device instance through `Enum\<InstanceId>\Driver` to its exact display
+   class key, verifies `InfPath` against the installed package and nvdriver identity
+   for every intended destination before making any change, and never enumerates or
+   modifies unrelated/stale nvdriver class keys. `Test-NvUmdWiringAllowed` requires
+   non-empty instance/INF identity and preserves Code 43, failed-start and
+   restart-pending safeguards. Mocked PowerShell tests cover two GPUs on different
+   nvdriver versions, one matching/one mismatched, unknown identity, stale class
+   keys, missing device/class mappings, foreign provider, Expected Code 43,
+   restart-pending states and multiple matching GPUs.
+
+6. **POST-display connectivity before release (P2).**
+   `DxgkDdiStopDeviceAndReleasePostDisplayOwnership` now refuses with
+   `STATUS_NOT_SUPPORTED` (leaving output untouched) unless the acquired mode is
+   valid, the release target is initialized and matches the acquired target (when
+   initialized), the tracked child remains connected, the display fuse is readable
+   and enabled, BAR1 is readable and consistent with the published binding (a
+   translated BAR1 block without our published binding is refused, even when the
+   block register reports translation disabled), the device is still POSTed, the
+   current VRAM size and BAR1/VRAM range contain the framebuffer, and the published
+   plan still excludes that exact range. Surprise removal clears child connectivity
+   and refuses. Tests cover valid/matching release, uninitialized target, mismatched
+   target, disconnected child, fused-off/unreadable fuse, unreadable BAR1 block,
+   translated BAR1 without published binding, stale VRAM/address/POST state, stale
+   published-plan range, unsupported format/geometry, surprise removal and failed
+   stop. Limitation:
+   pre-GSP has no verified HPD/DDC path, so a physical disconnect after acquisition
+   is only observable through the tracked child state; the release still requires all
+   current hardware/framebuffer/plan evidence above.
+
+Validation after round 3 (`target\validate-after-round3-final.log`,
+`tools\validate_all.ps1` with LLVM on `PATH`): **ALL 6/6 gates passed**;
+workspace lib 6153 passed / 164 ignored, miniport 564 passed, Python
+stage-Pascal 31 / install-driver 27 cases, release `.sys` 911,360 bytes SHA-256
+`3355fc9b99b96c1acc495e91dffba02508dddddbefb0a4d3d4c57a447623d506`, PE gate
+`passed: true`, largest stack 904 B, 0 SIMD, 0 errors; kernel build has only
+the pre-existing LNK4216 linker-info warning. No hardware, VM, driver load,
+registry change or live GPU test was performed.

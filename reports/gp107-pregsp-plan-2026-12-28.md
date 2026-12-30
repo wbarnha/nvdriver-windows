@@ -381,28 +381,38 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
       spinlock around the shared `0x1700` window (initialized once from `DriverEntry`).
     - `stage_f`: activation reserves a 4 KiB runlist page; `PreGspRuntime` has a state
       spinlock + runlist spinlock, `publish_runlist`/`remove_channel_from_runlist`,
-      `submit_command` (GPFIFO entry + doorbell + pending fence), zero-length immediate
-      fences, `queue_failed_submission` (faulted packet), `poll_completions`/`ack_completions`
-      (per-channel FIFO order from `GP_GET` via PRAMIN, 256 entries), and `RootPage`-based
-      attach/release so no `MmMapIoSpace*` runs under a spinlock.
+      zero-length immediate fences, faulted completion records, `poll_completions`/
+      `ack_completions` (per-scheduler-node order, 512 records; software-only records
+      complete immediately while hardware-backed records are never retired from `GP_GET`),
+      and `RootPage`-based attach/release so no `MmMapIoSpace*` runs under a spinlock.
+      Round 3: because no verified Pascal execution-completion mechanism exists yet,
+      `DxgkDdiSubmitCommand` non-zero-length (hardware-backed) work fails closed with a
+      faulted completion (`Submit(7)`, no GPFIFO/doorbell write); `GP_GET` advancement is
+      never treated as execution completion.
     - `dxgk`: `DxgkDdiSubmitCommand` routes published pre-GSP adapters to
-      `pre_gsp_submit_command` (logs `PreGspSub`, queues faulted fences on any error, still
-      returns SUCCESS); `finish_start` starts `pre_gsp_completion_poller`; the poller calls
-      `service_pre_gsp_completions` (8-entry batches -> `DxgkCbSynchronizeExecution` ->
-      `DXGK_INTERRUPT_DMA_COMPLETED`/faulted packets + `DxgkCbQueueDpc`, advances
-      `ctx.lanes[node*8].completed` for `QueryCurrentFence`, acks after delivery);
-      `SetRootPageTable` publishes runlist 0 and rolls back disable/unbind on failure;
-      `DestroyContext` removes the channel from runlist 0 before unbind/release.
+      `pre_gsp_submit_command` (logs `PreGspSub`, queues faulted fences for unavailable
+      hardware work and any error, still returns SUCCESS); `finish_start` starts
+      `pre_gsp_completion_poller`; the poller calls `service_pre_gsp_completions`
+      (8-entry batches -> `DxgkCbSynchronizeExecution` -> faulted/software packets +
+      `DxgkCbQueueDpc`, advances `ctx.lanes[node*8].completed` for `QueryCurrentFence`,
+      acks after delivery); `SetRootPageTable` uses an explicit `RootTransition`
+      transaction (`Replacing`/`Stable`/`Failed`), publishes runlist 0, and on any failure
+      aborts the transition (stops the channel when possible, retires old/new table
+      ownership, clears the slot root and forbids reuse); `DestroyContext` removes the
+      channel from runlist 0 before unbind/release.
     - Host tests: core `pascal_channel` now 5; `pascal_mmu` 9 (submit_runlist); `stage_f`
-      covers runlist descriptors/registers, `submit_command`, zero-length/failed fences,
-      `poll_completions`/`ack_completions`; contracts cover full SetRoot -> runlist ->
-      `DxgkDdiSubmitCommand` -> GP_GET completion -> notify/DPC -> `QueryCurrentFence` ->
-      faulted 40-bit+ VA fence -> DestroyContext runlist removal.
-    - Live caveat: the pre-GSP channel is placed on runlist 0 and fences complete from
-      `GP_GET` polling; engine/FIFO/GR bring-up and hardware interrupts are still open, so
-      submitted work is not expected to execute on real hardware yet. Pushbuffer VAs must be
-      below 1 TiB (Pascal 40-bit GP entry field); higher VAs fail closed with a faulted
-      fence. All PRAMIN/MMIO/runlist/root writes remain host-mocked only; keep
+      covers runlist descriptors/registers, software/faulted fences, hardware record
+      blocking, ring wrap, reset/teardown, and root-transition injection; contracts cover
+      full SetRoot -> runlist -> faulted hardware submission -> notify/DPC ->
+      `QueryCurrentFence` -> malformed VA fault -> DestroyContext runlist removal, plus
+      root failure injection, shared-root preservation, end_removed synchronization, and
+      POST-display release validation.
+    - Live caveat: hardware-backed WDDM submissions are intentionally unavailable until
+      a verified execution-completion condition exists; zero-length software fences still
+      complete. Engine/FIFO/GR bring-up and hardware interrupts remain open, so submitted
+      work is not expected to execute on real hardware yet. Pushbuffer VAs must be below
+      1 TiB (Pascal 40-bit GP entry field); higher VAs fail closed with a faulted fence.
+      All PRAMIN/MMIO/runlist/root writes remain host-mocked only; keep
       `Trial\PreGspPublish` disabled on the dock.
   - Eleventh follow-up (Pascal BAR1 host-aperture table owner + Map/UnmapCpuHostAperture,
     `[V]` host tests):
@@ -684,16 +694,14 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
       `_nv060370rm`/`_nv044084rm` decode (`base = ((reg >> 8) & 0xffffff) << 16`, valid
       bit 3, extra `fb - base` clamped to 64 KiB above `0xfffff`).
       `prepare_owned_with_display` reads `0x619f04` when display is fused on, logs
-      `PreGspVga` tag 1 `[raw, extra, 0]` or tag 0 `[raw, 0x100000, 0]` for an unreadable
-      register (conservative 1 MiB worst case), adds the extra to the `0x250000`
-      display-instance + ISO-heap reservation, rounds the combined top-of-VRAM range to
-      64 KiB, excludes it from the driver heap, and logs the combined size in
-      `PreGspDispRes`; fused-off display skips the read. NvDisplay `0x625f04` is still not
-      used for Pascal EVO. Host tests: core `display_plan` 5 (new
-      `pascal_evo_vga_workspace_register_derivation_matches_stock`); miniport
-      `contracts::pre_gsp_stage_f_excludes_post_display_console_range_and_fails_closed`
-      now covers valid workspace (`0x290000`), fused-off ignore, and unreadable worst case
-      (`0x350000`). Live register value/placement remains unverified on silicon.
+      `PreGspVga` tag 1 `[raw, extra, 0]` for a readable register; an unreadable register
+      logs tag 0 `[raw, 0, 0]` and fails publication closed with `Display(9)` (the earlier
+      `0x100000` worst-case fallback was removed in round 3). The VGA extra is added to
+      the derived reserved-region extra, the combined top-of-VRAM range is excluded from
+      the driver heap, and logged in `PreGspDispRes`; fused-off display skips the read.
+      NvDisplay `0x625f04` is still not used for Pascal EVO. Host tests cover valid
+      workspace, fused-off ignore, and unreadable registers failing closed. Live register
+      value/placement remains unverified on silicon.
     - Stage F GP106/Pascal reserved-region derivation (`[V]` host-tested behind
       `Trial\PreGspPublish`): `gp106::reserved_region` computes `_nv039315rm` hidden
       BAR2 bytes from the `0x2a78` fault-buffer entry count
@@ -707,18 +715,23 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
       region with the 4-head ISO heap `0x240000`. Stage F reads `0x2a78` when display
       is fused on: readable `0x619f04`/`0x2a78` words log `PreGspResv` tag 1
       `[reserved_base, reserved_size, hidden_bytes]` and use the derived range
-      (baseline `0x270000` with no hidden window, `0x2b0000` with a 256 KiB VGA
-      extra); unreadable words log `PreGspResv` tag 0 `[raw_2a78, vga_unreadable, 0]`
-      and fall back to `0x250000` + VGA extra (`0x350000` for unreadable VGA).
-      Readable inputs that fail derivation log `PreGspResv` tag 0 and fail closed as
-      `StageFError::Display(6)` (`PreGspPub` code 13). Host tests: core `gp106`
+      (after the round-3 console-max/EVO corrections: baseline `0x2a0000` with no
+      hidden window, `0x2e0000` with a 256 KiB VGA extra); unreadable words log
+      `PreGspResv` tag 0 `[raw_2a78, vga_unreadable, 9]` and fail closed with
+      `StageFError::Display(9)` (no fallback reservation; the earlier `0x250000` +
+      VGA-extra fallback was removed in round 3). Readable inputs that fail
+      derivation (including an aligned reserved region reaching the 1 MiB limit)
+      log `PreGspResv` tag 0 and fail closed as `StageFError::Display(6)`
+      (`PreGspPub` code 13). Host tests: core `gp106`
       `reserved_region_matches_stock_chain_for_display_and_vga_extra` and
       `display_plan` `pascal_evo_reserved_display_range_uses_gp106_reserved_chain`;
-      miniport contracts test covers baseline `0x270000`, 256 KiB VGA -> `0x2b0000`,
-      fused-off ignore, unreadable VGA -> `0x350000`, unreadable `0x2a78` ->
-      `0x250000`, and `0xf0000` extra -> Display 6. Live `0x2a78`/reserved values on
-      the dock remain unverified; the `GPU+0x98e` display-console top-extra path and
-      full internal-heap/attribute sizing remain open.
+      miniport contracts cover baseline `0x2a0000`, 256 KiB VGA -> `0x2e0000`,
+      `0x90000` VGA -> `0x330000` (reserved `0xf0000`), `0xa0000`/`0xf0000` ->
+      Display 6, fused-off ignore, unreadable VGA/fault registers -> Display 9,
+      and driver allocations not overlapping the display range. Live
+      `0x2a78`/reserved values on the dock remain unverified; the `GPU+0x98e`
+      display-console top-extra path and full internal-heap/attribute sizing remain
+      open.
     - Stage F comptag/internal-heap lower-bound preview (`[V]` host-tested behind
       `Trial\PreGspPublish`): `gp106::internal_heap_lower_bound` runs the stock
       comptag and internal-heap producers on the live LTC count (`0x12006c` low 5
@@ -744,24 +757,43 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
       range-check/hash/register-encode helpers (`_nv037482rm`/`_nv037479rm`/
       `_nv037470rm` vs `_nv037483rm`/`_nv037480rm`/`_nv037471rm`).
       `PASCAL_EVO_DISPLAY_INSTANCE_BYTES` is now `0x8000`; internal display bytes
-      `0x248000` (rounded to 64 KiB in the fallback range, keeping `0x250000` +
-      VGA extra). Derived GP106 reserved region with hidden window `0x20000`:
-      pre-init `0x1f000` -> `0x20000` aligned (baseline combined `0x260000`;
-      `0x2a0000` with 256 KiB VGA extra). Host tests updated: `display_plan`
-      internal/VGA/reserved-range tests, `gp106` EVO-prefix case, miniport
-      contracts (`0x260000`, `0x2a0000`, fallback `0x350000`/`0x250000`).
+      `0x248000` (rounded to 64 KiB only in the legacy internal-display helper).
+      Derived GP106 reserved region with hidden window `0x20000`:
+      pre-init `0x1f000` -> `0x20000` aligned; after the round-3 console-max
+      inclusion the baseline combined range is `0x2a0000` (`0x2e0000` with a
+      256 KiB VGA extra). Host tests updated: `display_plan` internal/VGA/
+      reserved-range tests, `gp106` EVO-prefix case, and miniport contracts.
     - Stage F display-console maximum top extra included conservatively (`[V]`
       host-tested): `_nv044084rm` reads console size/alignment from
       `OBJDISP+0x1068`, rejects sizes >0x40000, inserts bottom `[0,size)` when
       `GPU+0x990` set, and adds size to `MemorySystem+0x1388` when `GPU+0x98e`
       set. Slot binding/GPU flags not derived pre-GSP, so
-      `PASCAL_EVO_CONSOLE_MAX_BYTES=0x40000` is added to derived reserved extra
-      and unreadable-register fallback; bottom `[0,size)` remains covered by
-      fixed 256 KiB `VGA_DISPLAY_RANGE`. Baseline `0x20000+0x40000=0x60000`
-      reserved + 0x240000 ISO = 0x2a0000; 256 KiB VGA extra -> 0x2e0000;
-      fallback 0x290000 (no VGA extra) / 0x390000 (unreadable VGA). Tests
-      updated: `display_plan` reserved/conservative ranges, miniport contracts
-      (`0x2a0000`, `0x2e0000`, `0x390000`, `0x290000`, huge extra -> Display 6).
+      `PASCAL_EVO_CONSOLE_MAX_BYTES=0x40000` is added to the derived reserved
+      extra; bottom `[0,size)` remains covered by fixed 256 KiB
+      `VGA_DISPLAY_RANGE`. Baseline `0x20000+0x40000=0x60000` reserved +
+      0x240000 ISO = 0x2a0000; 256 KiB VGA extra -> 0x2e0000; 0x90000 VGA extra
+      -> reserved 0xf0000 + ISO = 0x330000; at/above the 1 MiB reserved limit
+      -> Display 6; unreadable reservation registers -> Display 9 (fail closed,
+      no fallback). Tests updated: `display_plan` reserved-range tests, miniport
+      contracts (`0x2a0000`, `0x2e0000`, `0x330000`, `0xa0000`/`0xf0000` ->
+      Display 6, unreadable -> Display 9, overlap/adjacent/allocations).
+    - Round-3 corrective pass (`[V]` host-tested, branch
+      `fix/gp107-pregsp-review-round-3`): unreadable reservation geometry no longer
+      falls back to an under-sized range (`0x290000`/`0x390000` removed); it fails
+      publication closed with `Display(9)`. Reserved-region derivation uses checked
+      arithmetic (`hidden` bytes, megabyte rounding, `init_reserved` top calculation)
+      and keeps the 1 MiB refusal on the reserved region separate from the ISO heap.
+      Hardware-backed WDDM submissions fail closed as faulted (`Submit(7)`) without
+      GPFIFO/doorbell writes and `GP_GET` never retires hardware fences; zero-length
+      software fences, per-node ordering, wrap, reset and duplicate prevention remain.
+      Root replacement is transactional (`RootTransition`, `abort_root_transition`,
+      shared-root preservation, fresh-table reuse after failure). `end_removed`
+      propagates synchronization failure and clears pending fences only after commit.
+      Installer UMD wiring resolves each matched device instance through
+      `Enum\<InstanceId>\Driver` to its exact display class key and validates every
+      destination before writing. POST-display release revalidates target id, tracked
+      child connectivity, display fuse, BAR1/published binding, POSTed state, current
+      VRAM/BAR1 range and published exclusion coverage before returning ownership.
     - Stage F hardware GPU UUID wiring (`[V]` host-tested behind `Trial\PreGspPublish`):
       `pre_gsp_publish` now calls `complete_pre_gsp_gpu_init` instead of passing `[0; 16]`.
       `dxgk::pre_gsp_gpu_uuid` reads the nine silicon fuse + PMC boot words through BAR0
@@ -1158,6 +1190,19 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
   SHA-256 `04aeae89e7a887c6f84c668ed962b08fd3a14b8eb900dffaaed16154285195ee`, PE gate
   `passed: true`, largest stack 1016 B, 0 SIMD, 0 errors; kernel build has only the
   pre-existing LNK4216 linker-info warning). `Trial\PreGspStageERun`,
+  `Trial\PreGspStageE`, `Trial\PreGspPublish`, `Trial\PreGspIntr` and
+  `Trial\PreGspGrOwn` remain host-tested only and are not enabled on the dock.
+- Validation after round-3 corrective pass (`[V]`,
+  `target\validate-after-round3-final.log`): `tools\validate_all.ps1` with LLVM
+  on `PATH` **ALL 6/6 GATES PASSED** (fmt, clippy `-D warnings`, workspace lib
+  6153 passed / 164 ignored incl. updated `display_plan`/`gp106` tests, miniport
+  564 tests incl. display reservation fail-closed/limit/allocation, execution
+  completion, root-transition failure injection, end_removed synchronization and
+  POST-display release validation, Python stage-Pascal 31 / install-driver 27
+  cases, release `.sys` 911,360 bytes SHA-256
+  `3355fc9b99b96c1acc495e91dffba02508dddddbefb0a4d3d4c57a447623d506`, PE gate
+  `passed: true`, largest stack 904 B, 0 SIMD, 0 errors; kernel build has only
+  the pre-existing LNK4216 linker-info warning). `Trial\PreGspStageERun`,
   `Trial\PreGspStageE`, `Trial\PreGspPublish`, `Trial\PreGspIntr` and
   `Trial\PreGspGrOwn` remain host-tested only and are not enabled on the dock.
 

@@ -294,10 +294,15 @@ stock), update `wddm_state` CPU-aperture counters, and log `HostApMap`/
 SetRootPageTable publishes bound channels on runlist 0 as single-channel
 Pascal TSGs (`0x2270`/`0x2274`, `0x2284` pending poll) and DestroyContext
 removes them before unbinding. `DxgkDdiSubmitCommand` for a published pre-GSP
-adapter writes the GPFIFO entry, rings the BAR1 USERD `GP_PUT` doorbell and
-queues the fence; the pre-GSP poller reads `GP_GET` via PRAMIN and delivers
-`DMA_COMPLETED`/faulted packets through `DxgkCbSynchronizeExecution` +
-`DxgkCbQueueDpc`, advancing `QueryCurrentFence`. `PreGspPublish` now also runs
+adapter fails closed for hardware-backed (non-zero-length) work: because no
+verified Pascal execution-completion signal exists yet, it does not write the
+GPFIFO entry or ring the doorbell and completes the fence as a faulted
+notification (`PreGspSub` tag 0, code 8 detail 7). Zero-length submissions
+still complete as software notifications; `poll_completions` never retires a
+hardware-backed record from `GP_GET` advancement and keeps its node blocked.
+Faulted/software notifications are delivered through
+`DxgkCbSynchronizeExecution` + `DxgkCbQueueDpc`, advancing
+`QueryCurrentFence`. `PreGspPublish` now also runs
 the read-only PTOP/FIFO engine discovery (`0x2004`, `0x2390..`, `0x22700..`)
 and fails closed (`PreGspPub` code 10) if no valid engine inventory/GR engine
 is found; the discovered `EngineInventory` is stored in `ctx.rm_server.engines`.
@@ -327,7 +332,8 @@ enable/mask and DPC wake-event delivery to the completion worker. Live silicon
 interrupt delivery, persistent golden-context ownership and per-channel GR
 MAIN context binding/execution over it remain unverified on silicon (creation,
 cloning, mapping and release are host-mocked), so submitted work is not expected
-to execute on silicon yet; WDDM FlushTlb passes its VA range through but Pascal
+to execute on silicon yet and the WDDM hardware submission path is intentionally
+unavailable/faulted; WDDM FlushTlb passes its VA range through but Pascal
 GMMU v2 has no per-VA range trigger, so it is host-mocked to issue a per-PDB
 all-VA invalidate (`0x8000_00c1`) for each channel root shim attached to the
 requested root, falling back to global `flush_all` when no slot matches, and
@@ -364,14 +370,15 @@ fused off, 3 callback result `[status|width<<32, height|pitch<<32, physical]`),
 `PreGspCons` (`[1, start, end, bytes]` for a BAR1-mapped POST console range or
 `[0, detail, 0, 0]` for no range/failure), `PreGspVga` (when display is fused
 on: tag 1 `[raw_0x619f04, extra_bytes, 0]` for a readable Pascal EVO
-VGA-workspace base register, or tag 0 `[raw, 0x100000, 0]` when unreadable and
-the 1 MiB worst case is reserved; `extra_bytes` is 0 for an invalid bit 3 or
-PRI word, otherwise `fb_bytes - base` clamped to 64 KiB), `PreGspResv` (tag 1
+VGA-workspace base register, or tag 0 `[raw, 0, 0]` when unreadable;
+`extra_bytes` is 0 for an invalid bit 3 or PRI word, otherwise `fb_bytes - base`
+clamped to 64 KiB), `PreGspResv` (tag 1
 `[reserved_base, reserved_size, hidden_bytes]` for the derived GP106/Pascal
 reserved region: `_nv044065rm` display instance + `_nv044075rm` BAR1/BAR2
 instance blocks and BAR2 page levels from fault-buffer entries `0x2a78` +
-`_nv043997rm` VGA extra; tag 0 `[raw_2a78, vga_unreadable, 0]` when either
-register is unreadable and the conservative fallback range is used, or
+`_nv043997rm` VGA extra; tag 0 `[raw_2a78, vga_unreadable, 9]` when either
+reservation register is unreadable, which fails publication closed with
+`PreGspPub` code 13 / `Display(9)` and publishes no fallback reservation; or
 `[raw_2a78, detail, 0]` on derivation failure), `PreGspHeap` (diagnostic after
 a derived reserved region: tag 1 `[ltc_count, comptag_bytes, heap_lower_bound]`
 from `0x12006c`/`0x17e3f4` using `_nv045238rm`/`_nv044284rm` comptag sizing
@@ -385,9 +392,11 @@ reserved region + 4-head ISO heap `0x240000` when the registers are readable
 `0x40000` console top extra because the `OBJDISP+0x1068` slot binding and GPU
 console flags are not derived pre-GSP; EVO display prefix `0x8000` -> baseline
 `0x60000 + 0x240000 = 0x2a0000` with no hidden window; `0x2e0000` with a
-256 KiB VGA extra), or fallback `0x290000` with no VGA extra / `0x390000` for
-an unreadable VGA register when a register is unreadable; tag 0 `[0, detail,
-0, 0]` on failure, including detail 6 for a reserved region reaching 1 MiB),
+256 KiB VGA extra; `0x330000` with a 0x90000 VGA extra, the largest accepted
+reserved region `0xf0000`); tag 0 `[0, detail, 0, 0]` on failure, including
+detail 6 for a reserved region reaching 1 MiB and detail 9 for an unreadable
+reservation register. There is no `0x290000`/`0x390000` fallback: an
+unreadable `0x619f04` or `0x2a78` refuses publication),
 `PreGspPub` tag 1 `[fb_bytes, local_bytes, aperture_bytes]` (on a flat mock
 4 GiB board with the 256 MiB GP107 reserve, `local_bytes = 3840 MiB - 256 KiB`
 for the VGA/display aperture; real discovery also subtracts both WPR ranges and
@@ -410,7 +419,13 @@ context copy/header/map failures log code 6 detail 7/8 and a TLB flush failure
 logs code 6 detail `0x1000 | low12(NvStatus)`), `PreGspGrCtx` (with
 `Trial\PreGspGrOwn`: tag 1 `[channel, gr_ctx_fb, gr_ctx_va]`), `PreGspRunlist` (tag 1
 `[entries, runlist_fb, 0, 0]` or failure), `PreGspSub` (tag 1
-`[fence<<32|channel, put, va]`, tag 2 zero-length, tag 0 failure), and
+`[fence<<32|channel, put, va]`, tag 2 zero-length, tag 0 failure; non-zero-length
+hardware work logs failure code 8 detail 7 with no GPFIFO/doorbell write and
+delivers a faulted completion packet), `PreGspRoot` failure logs and aborts the
+root transition (retiring old/new table ownership; a later successful SetRoot
+recovers the slot), `PostRelNo` (`[target_id, 0, 0, 0]` for invalid/mismatched
+target/geometry or `[target_id, 1, 0, 0]` for stale/disconnected/current-state
+failure) when POST-display release refuses with `STATUS_NOT_SUPPORTED`, and
 `PreGspChan` on SetRootPageTable/DestroyContext, `PreGspTlb` on a per-PDB or
 global-fallback invalidate failure, and `PreGspUnpub` on stop; a failed
 precondition logs `PreGspPub` tag 0 and still returns Code 43.

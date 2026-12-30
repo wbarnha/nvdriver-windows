@@ -39,24 +39,27 @@ driver, certificate, or GPU state was changed.**
   `_nv060396rm`; NvDisplay `0x625f04` is not used), `PreGspResv` for the derived
   GP106/Pascal reserved region (`0x2a78` fault-buffer entries -> hidden BAR2
   bytes + BAR2 page levels + BAR1/BAR2 instance blocks + display prefix +
-  VGA extra), `PreGspHeap` for the diagnostic comptag/internal-heap lower bound
+  VGA extra + conservative 0x40000 console max), `PreGspHeap` for the diagnostic comptag/internal-heap lower bound
   from LTC count `0x12006c` and geometry `0x17e3f4`, and `PreGspDispRes` for the
   combined reserved region + 4-head ISO heap top-of-VRAM reservation when
   display is fused on (EVO display prefix `0x8000`; the derived reserved
   region conservatively includes the `_nv044084rm` maximum `0x40000` console
   top extra: baseline `0x2a0000`; `0x2e0000` with a 256 KiB VGA workspace;
-  fallback `0x390000` for an unreadable VGA register; unreadable `0x2a78`
-  falls back to `0x290000`; readable inputs that reach the 1 MiB
-  reserved-region limit fail closed with Display 6); if the dock GPU is not the
-  POST device, `DxgkCbAcquirePostDisplayOwnership` may return an empty
-  framebuffer and no console range is subtracted. It also logs `PreGspUuid` tag
+  `0x330000` with a 0x90000 VGA extra, the largest accepted reserved region
+  `0xf0000`; readable inputs at or above the 1 MiB reserved-region limit fail
+  closed with Display 6; an unreadable `0x619f04` or `0x2a78` reservation
+  register fails closed with Display 9, with no `0x290000`/`0x390000`
+  fallback). If the dock GPU is not the POST device,
+  `DxgkCbAcquirePostDisplayOwnership` may return an empty framebuffer and no
+  console range is subtracted. It also logs `PreGspUuid` tag
   1 `[uuid_lo, uuid_hi, 0]` after completing GPU init with the hardware fuse
   SHA-1 UUID (tag 0 means a fuse/PMC read was unreadable and the zero
-  placeholder was kept; publication still succeeds). Validated build:
-  `.sys` 878,080 bytes SHA-256
-  `04aeae89e7a887c6f84c668ed962b08fd3a14b8eb900dffaaed16154285195ee` (see
-  `target\validate-after-pascal-console-max.log`); re-run
-  `tools\validate_all.ps1` at start and record the current hash in `HANDOFF.md`.
+  placeholder was kept; publication still succeeds). Validated build after
+  round 3: `.sys` 911,360 bytes SHA-256
+  `3355fc9b99b96c1acc495e91dffba02508dddddbefb0a4d3d4c57a447623d506` (see
+  `target\validate-after-round3-final.log`, ALL 6/6 gates, largest stack 904 B,
+  0 SIMD); re-run `tools\validate_all.ps1` at start and record the current hash
+  in `HANDOFF.md`.
 - No `NvdriverBootGuard` scheduled task or state directory exists.
 - Free space on C: ~59 GiB (enough for the ~80 MiB host-UMD package).
 
@@ -88,6 +91,19 @@ driver, certificate, or GPU state was changed.**
    Tests: `tools/test_install_driver.ps1` 27 cases passed.
 4. This runbook records the Option B host-specific steps, the expected Code 43
    install behavior, the real Trial registry path, and rollback details.
+5. Round-3 hardening: `Set-NvAdapterUmdPaths` resolves each matched device
+   instance through `HKLM\SYSTEM\CurrentControlSet\Enum\<InstanceId>\Driver`
+   (`{4d36e968-e325-11ce-bfc1-08002be10318}\NNNN`) to its exact display class
+   key, validates the package INF and nvdriver identity for every intended
+   destination before writing, and never scans or modifies unrelated/stale
+   nvdriver class keys. `Set-NvAdapterUmdPaths` (gated by `Test-NvUmdWiringAllowed`)
+   still refuses Code 43, failed-start, unknown-identity and non-started
+   states. POST-display release revalidates target id, tracked child
+   connectivity, display fuse, BAR1/published binding, POSTed state, current
+   VRAM/BAR1 range and published exclusion coverage, returning
+   `STATUS_NOT_SUPPORTED` when ownership cannot be established. Hardware-backed
+   WDDM submissions fail closed as faulted `Submit(7)` and unreadable
+   reservation registers fail Stage F publication with `Display(9)`.
 
 ## Prerequisites (do not start until the user is present)
 

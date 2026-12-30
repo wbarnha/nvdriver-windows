@@ -263,9 +263,16 @@ returns `STATUS_NOT_SUPPORTED` (Code 43). Everything below M0 is planned work.
   (`PreGspVga`/`PreGspResv`/`PreGspDispRes`), removed from the driver heap; a
   diagnostic `PreGspHeap` record derives the comptag store and internal-heap
   lower bound from `0x12006c`/`0x17e3f4` when the reserved region derives.
-  Unreadable register words fall back to the conservative display range
-  including the `0x40000` console max, and a derived reserved region reaching
-  1 MiB fails closed. Stage F publication now also reads the nine silicon fuse/PMC words through
+  Unreadable reservation register words fail Stage F publication closed
+  (`Display(9)`, no fallback range; the earlier `0x290000`/`0x390000` fallback
+  was removed in round 3), a derived reserved region reaching 1 MiB fails
+  closed (`Display(6)`), and the 1 MiB limit applies to the reserved region
+  separately from the ISO heap (baseline `0x2a0000`, `0x2e0000` with 256 KiB
+  VGA extra, `0x330000` at the largest accepted reserved region `0xf0000`).
+  POST-display release now revalidates the target id, tracked child
+  connectivity, display fuse, BAR1/published binding, POSTed state, current
+  VRAM/BAR1 range and published exclusion coverage before returning ownership.
+  Stage F publication now also reads the nine silicon fuse/PMC words through
   BAR0 and completes GPU init with the 580.178.04 `_nv048788rm` SHA-1 hardware GPU UUID
   (`PreGspUuid` tag 1 `[uuid_lo, uuid_hi, 0]`), falling back to the zero placeholder
   (`PreGspUuid` tag 0, UUID/GID controls `NOT_READY`) when any read is a PRI-error or
@@ -275,20 +282,22 @@ returns `STATUS_NOT_SUPPORTED` (Code 43). Everything below M0 is planned work.
   the completion worker); it is not silicon-verified yet.
 - Pre-GSP `DxgkDdiSubmitCommand` + fence/runlist plumbing landed host-tested: published
   channels are added to runlist 0 as single-channel Pascal TSGs (`0x2270`/`0x2274`,
-  `0x2284` pending poll); `SubmitCommand` writes the GPFIFO entry, rings the BAR1 USERD
-  `GP_PUT` doorbell and queues the fence; a pre-GSP completion poller reads `GP_GET` through
-  PRAMIN and delivers `DMA_COMPLETED`/faulted packets via `DxgkCbSynchronizeExecution` +
-  `DxgkCbQueueDpc`, advancing `QueryCurrentFence`; zero-length submissions complete
-  immediately and failed submissions (including pushbuffer VAs above the 40-bit GP-entry
-  limit) complete faulted. PRAMIN/state/runlist spinlocks serialize PASSIVE setup with
-  DISPATCH submissions.
+  `0x2284` pending poll); round 3 keeps the hardware-backed submission path explicitly
+  unavailable because `GP_GET` advancement does not establish GPU execution completion:
+  non-zero-length submissions fault closed (`Submit(7)`, no GPFIFO/doorbell write) and
+  `poll_completions` never retires a hardware-backed fence from `GP_GET`; zero-length
+  software submissions complete immediately and faulted/software notifications are delivered
+  via `DxgkCbSynchronizeExecution` + `DxgkCbQueueDpc`, advancing `QueryCurrentFence`.
+  Root replacement is transactional (`RootTransition`/abort/retire, shared roots preserved,
+  fresh table reuse), and `end_removed` propagates synchronization failure. PRAMIN/state/
+  runlist spinlocks serialize PASSIVE setup with DISPATCH operations.
   Remaining blockers for a real published Pascal adapter: live silicon verification of
   per-channel GR context binding/execution over the host-mocked persistent golden context and
   of GR/interrupt delivery (PTOP/FIFO engine discovery, Stage E netlist/GR buffer prepare, the
   host-mocked FECS/GPCCS start + golden-context sequence, `Trial\PreGspGrOwn` persistent
   ownership + per-channel cloned MAIN contexts, and the host-mocked `Trial\PreGspIntr` path
-  exist; channels sit on runlist 0, complete from `GP_GET` polling or a decoded hardware
-  interrupt wake, and submitted work is not expected to execute on silicon yet), WDDM
+  exist; channels sit on runlist 0, hardware-backed WDDM work is faulted closed and
+  submitted work is not expected to execute on silicon yet), WDDM
   large-page allocation behaviour on silicon beyond the host-tested 2 MiB PTE encoding,
   live validation of the host-tested Pascal EVO display-instance/ISO + VGA-workspace
   (`0x619f04`) reservations alongside the VGA/display aperture, discovered WPR protected
