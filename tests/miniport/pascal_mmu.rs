@@ -882,11 +882,19 @@ fn bind_bar1_refuses_bad_state_and_rolls_back() {
 fn enable_and_disable_channel_use_pascal_ccsr_status_sequence() {
     let mut mapped = unsafe { MappedBar0::map(test_bar()) }.expect("mock MmMapIoSpace allocates");
     let status_reg = 0x0080_0004 + 2 * 8;
-    MmioAccess::write32(&mut mapped, status_reg, 0x1100_0001);
+    MmioAccess::write32(&mut mapped, status_reg, 0x0000_0001);
     crate::pascal_mmu::enable_channel(&mut mapped, 2).unwrap();
-    assert_eq!(MmioAccess::read32(&mapped, status_reg), 0x1100_0401);
+    assert_eq!(MmioAccess::read32(&mapped, status_reg), 0x0000_0401);
     crate::pascal_mmu::disable_channel(&mut mapped, 2).unwrap();
-    assert_eq!(MmioAccess::read32(&mapped, status_reg), 0x1100_0c01);
+    assert_eq!(MmioAccess::read32(&mapped, status_reg), 0x0000_0c01);
+    // A busy or engine-loaded channel is not accepted as stopped: the
+    // bounded disable poll fails closed with Root(6).
+    let busy_reg = 0x0080_0004 + 5 * 8;
+    MmioAccess::write32(&mut mapped, busy_reg, 0x1700_0001);
+    assert_eq!(
+        crate::pascal_mmu::disable_channel(&mut mapped, 5),
+        Err(StageFError::Root(6))
+    );
 
     // Status never reports enabled: bounded poll fails closed.
     let timeout_reg = 0x0080_0004 + 3 * 8;

@@ -234,13 +234,48 @@ pub fn script_register_after_send(offset: u32, value: u32) {
     AFTER_SEND.set(Some((offset, value)))
 }
 
+std::thread_local! {
+    /// Pages kept by physical address, once `keep_io_pages` was called.
+    static IO_PAGES: core::cell::RefCell<Option<std::collections::HashMap<u64, std::boxed::Box<[u64; 512]>>>> =
+        const { core::cell::RefCell::new(None) };
+}
+
+/// From here on this thread's `MmMapIoSpaceEx` returns the same page for the
+/// same physical address, so a test can read back what a root page holds.
+pub fn keep_io_pages() {
+    IO_PAGES.set(Some(std::collections::HashMap::new()));
+}
+
+pub fn io_page_word(pa: u64, index: usize) -> u64 {
+    IO_PAGES.with_borrow(|pages| pages.as_ref().unwrap()[&pa][index])
+}
+
 #[unsafe(no_mangle)]
-unsafe extern "system" fn MmMapIoSpaceEx(_: u64, n: usize, _: u32) -> crate::nt::Pvoid {
-    unsafe { ExAllocatePool2(0, n, 0) }
+unsafe extern "system" fn MmMapIoSpaceEx(pa: u64, n: usize, _: u32) -> crate::nt::Pvoid {
+    let kept = IO_PAGES.with_borrow_mut(|pages| {
+        let page = pages.as_mut()?.entry(pa);
+        Some(
+            page.or_insert_with(|| std::boxed::Box::new([0; 512]))
+                .as_mut_ptr(),
+        )
+    });
+    match kept {
+        Some(page) => page.cast(),
+        None => unsafe { ExAllocatePool2(0, n, 0) },
+    }
 }
 
 #[unsafe(no_mangle)]
 unsafe extern "system" fn MmUnmapIoSpace(p: crate::nt::Pvoid, _: usize) {
+    if IO_PAGES.with_borrow(|pages| {
+        pages.as_ref().is_some_and(|pages| {
+            pages
+                .values()
+                .any(|page| page.as_ptr().cast() == p.cast_const())
+        })
+    }) {
+        return;
+    }
     if MAPPING.get().0 == p.cast() {
         REPLIES.set(None);
         AFTER_SEND.set(None);

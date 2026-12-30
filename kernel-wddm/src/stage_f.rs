@@ -31,8 +31,13 @@ use nv_win_core::mmu::pascal_wddm::{
 };
 use nv_win_core::mmu::vram::Range;
 use nv_win_core::segments::HostAperture;
+use nv_win_core::wddm_state::{scheduler_node, SCHEDULER_NODES};
 
 const MAX_ROOTS: usize = 8;
+/// Maximum per-root channel table sets retained or quarantined by the driver.
+/// A table set is never freed while a WDDM root physical page may still point
+/// at it; root moves therefore retire old sets until unpublish drops the owner.
+const MAX_ROOT_TABLES: usize = 32;
 /// Outstanding pre-GSP submission fences kept in the completion queue.
 pub(crate) const PRE_GSP_SUBMISSIONS: usize = 256;
 /// Pending-fence sentinel: complete immediately without waiting for GP_GET.
@@ -51,8 +56,9 @@ pub(crate) enum StageFError {
     Reserve,
     /// Pascal channel/root-shim failure detail: 1 invalid root/channel/alignment,
     /// 2 slot/table exhaustion, 3 shim/table/RAMFC encoding, 4 PRAMIN write,
-    /// 5 WDDM root-table mapping/write, 6 channel enable poll, 7 GR context or
-    /// GR table layout/geometry, 8 GR table/context PRAMIN write.
+    /// 5 WDDM root-table mapping/write, 6 CCSR status/enable, 7 GR context or
+    /// GR table layout/geometry, 8 GR table/context PRAMIN write,
+    /// `0x1000 | status` TLB invalidate.
     Root(u32),
     /// Pascal BAR1 host-aperture/USERD table owner failure detail: 1 existing/
     /// unreadable register state or unbound owner, 2 geometry/layout/range,
@@ -66,6 +72,9 @@ pub(crate) enum StageFError {
     /// Pascal runlist submission failure detail: 1 invalid shape, 2 PRAMIN
     /// upload/flush, 3 runlist submit/pending timeout.
     Runlist(u32),
+    /// Teardown could not establish hardware quiescence; GPU-visible memory
+    /// and mappings were retained for a safe retry.
+    Teardown(u32),
 }
 
 impl StageFError {
@@ -84,6 +93,7 @@ impl StageFError {
             Self::Bar1(_) => 7,
             Self::Submit(_) => 8,
             Self::Runlist(_) => 9,
+            Self::Teardown(_) => 10,
         }
     }
 
@@ -104,7 +114,8 @@ impl StageFError {
             Self::Root(detail)
             | Self::Bar1(detail)
             | Self::Submit(detail)
-            | Self::Runlist(detail) => detail,
+            | Self::Runlist(detail)
+            | Self::Teardown(detail) => detail,
         }
     }
 }
@@ -138,6 +149,10 @@ pub(crate) struct RootSlot {
     pub gr_ctx_bytes: u64,
     pub gr_ctx_va: u64,
     pub gr_ctx_ready: bool,
+    /// The WDDM context was destroyed while its channel could not be stopped.
+    /// The slot's channel/pages stay owned, but it no longer keeps a root
+    /// table's WDDM-root ownership alive for physical-address reuse checks.
+    pub orphaned: bool,
 }
 
 impl RootSlot {
@@ -161,6 +176,7 @@ impl RootSlot {
         gr_ctx_bytes: 0,
         gr_ctx_va: 0,
         gr_ctx_ready: false,
+        orphaned: false,
     };
 }
 
@@ -175,10 +191,18 @@ pub(crate) struct RootTable {
     pub tables_fb: u64,
     /// Encoded single Pascal video-memory PDE2 word installed in the root.
     pub pde: u64,
+    /// Slots whose PTEs still live in this table set (live and orphaned).
     pub users: u8,
+    /// Slots attached for live WDDM contexts. A table set with zero live
+    /// users is retired and is never matched to a later root at the same PA.
+    pub live_users: u8,
+    /// Retired table sets keep their pages alive because a WDDM root page at
+    /// `root_pa` may still reference the PDE; they are never reused or
+    /// matched by `root_entry_for_pa`.
+    pub retired: bool,
     /// Auxiliary per-root GR leaf-table block (`GR_ROOT_TABLE_BYTES`): two
     /// global PTE pages plus one PTE page per channel slot, allocated when GR
-    /// ownership is active and released with the base table set.
+    /// ownership is active and retained with the base table set.
     pub gr_tables_fb: u64,
 }
 
@@ -189,6 +213,8 @@ impl RootTable {
         tables_fb: 0,
         pde: 0,
         users: 0,
+        live_users: 0,
+        retired: false,
         gr_tables_fb: 0,
     };
 }
@@ -214,6 +240,59 @@ impl PendingFence {
         engine: 0,
         channel: 0,
         slot: 0,
+    };
+}
+
+/// Outcome of one atomic pre-GSP submission admission. Every variant that
+/// returns `Ok` has already reserved a completion slot; `Faulted` carries the
+/// error that prevented the GPFIFO entry from being issued while the fence is
+/// retained as a faulted completion.
+pub(crate) enum SubmissionOutcome {
+    Submitted(pascal_channel::Submission),
+    CompleteImmediately,
+    Faulted(StageFError),
+}
+
+/// Advances a 32-bit WDDM fence cursor using signed wrap-aware ordering.
+/// Equal or older fences never move the cursor backwards. A zero cursor is
+/// the "no fence completed yet" state, so a first completion near `u32::MAX`
+/// (the high half of a wrap window) is accepted rather than treated as an
+/// older fence than the initial zero.
+pub(crate) fn advance_fence(cell: &core::sync::atomic::AtomicU32, fence: u32) {
+    use core::sync::atomic::Ordering;
+    cell.update(Ordering::AcqRel, Ordering::Acquire, |old| {
+        if (old == 0 && fence != 0) || (fence.wrapping_sub(old) as i32) > 0 {
+            fence
+        } else {
+            old
+        }
+    });
+}
+
+/// One bounded per-node faulted overflow fence. When the 256-entry queue is
+/// full a new submission is not issued to hardware; its fence is retained as
+/// a faulted completion here (never overwritten by a non-faulted record).
+/// Repeated overflows on one node coalesce to the newest fence, which is safe
+/// because WDDM fences advance monotonically per node. The latch is merged
+/// into the completion stream by its submission sequence so per-node order is
+/// preserved even if the normal queue drains partially and later submissions
+/// are admitted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct OverflowFence {
+    pub used: bool,
+    pub seq: u32,
+    pub fence: u32,
+    pub node: u32,
+    pub engine: u32,
+}
+
+impl OverflowFence {
+    const EMPTY: Self = Self {
+        used: false,
+        seq: 0,
+        fence: 0,
+        node: 0,
+        engine: 0,
     };
 }
 
@@ -277,7 +356,7 @@ pub(crate) struct PreGspRuntime {
     gr: GrOwner,
     roots: [RootSlot; MAX_ROOTS],
     root_count: u8,
-    root_tables: [RootTable; MAX_ROOTS],
+    root_tables: [RootTable; MAX_ROOT_TABLES],
     userd_pool_fb: u64,
     /// BAR1 table block base (PD3/PD2/PD1/PD0/big tables, small table, instance).
     bar1_fb: u64,
@@ -295,6 +374,7 @@ pub(crate) struct PreGspRuntime {
     runlist_lock: crate::sync::SpinLock,
     pending: [PendingFence; PRE_GSP_SUBMISSIONS],
     pending_len: u16,
+    overflow: [OverflowFence; SCHEDULER_NODES as usize],
     next_seq: u32,
 }
 
@@ -312,7 +392,7 @@ impl PreGspRuntime {
         gr: GrOwner::EMPTY,
         roots: [RootSlot::EMPTY; MAX_ROOTS],
         root_count: 0,
-        root_tables: [RootTable::EMPTY; MAX_ROOTS],
+        root_tables: [RootTable::EMPTY; MAX_ROOT_TABLES],
         userd_pool_fb: 0,
         bar1_fb: 0,
         bar1_plan: Bar1Plan::EMPTY,
@@ -326,6 +406,7 @@ impl PreGspRuntime {
         runlist_lock: crate::sync::SpinLock::uninit(),
         pending: [PendingFence::EMPTY; PRE_GSP_SUBMISSIONS],
         pending_len: 0,
+        overflow: [OverflowFence::EMPTY; SCHEDULER_NODES as usize],
         next_seq: 0,
     };
 
@@ -345,6 +426,7 @@ impl PreGspRuntime {
             && self.runlist_fb == 0
             && self.runlist_entries == 0
             && self.pending_len == 0
+            && self.overflow.iter().all(|entry| !entry.used)
     }
 
     /// Pure plan builder: requires a POSTed card and a valid VRAM/BAR1 budget.
@@ -450,7 +532,7 @@ impl PreGspRuntime {
         self.gr = GrOwner::EMPTY;
         self.root_count = 0;
         self.roots = [RootSlot::EMPTY; MAX_ROOTS];
-        self.root_tables = [RootTable::EMPTY; MAX_ROOTS];
+        self.root_tables = [RootTable::EMPTY; MAX_ROOT_TABLES];
         self.bar1_plan = bar1_plan;
         self.bar1_bound = false;
         self.previous_block = 0;
@@ -493,22 +575,57 @@ impl PreGspRuntime {
                 gr_ctx_bytes: 0,
                 gr_ctx_va: 0,
                 gr_ctx_ready: false,
+                orphaned: false,
             };
             self.root_count = 1;
             Ok(())
         })();
         if let Err(error) = result {
             let mut unmapped = MappedBar0::unmapped();
-            self.unpublish(&mut unmapped);
+            let _ = self.unpublish(&mut unmapped);
             return Err(error);
         }
         Ok(())
     }
 
-    /// Removes publication state, restores the BAR1 USERD registers if bound,
-    /// unmaps the BAR1 window and drops the persistent VRAM owner. Active
-    /// reservations live in that owner and disappear with it.
-    pub(crate) fn unpublish(&mut self, bar0: &mut MappedBar0) {
+    /// Stops every bound channel and only then restores GR/BAR1 and drops the
+    /// persistent VRAM owner. If any channel cannot be proved stopped, GR is
+    /// left running, BAR1 remains bound, all channel metadata and the owner are
+    /// retained, and the error is returned so StopDevice/RemoveDevice fails
+    /// safely and can be retried. Idempotent after a successful call.
+    #[inline(never)]
+    pub(crate) fn unpublish(&mut self, bar0: &mut MappedBar0) -> Result<(), StageFError> {
+        if !self.published && self.owner.is_empty() && !self.bar1_window.is_mapped() {
+            return Ok(());
+        }
+        let mut first_error: Option<StageFError> = None;
+        for index in 0..MAX_ROOTS {
+            let slot = self.roots[index];
+            if !slot.used || !slot.bound {
+                continue;
+            }
+            if let Err(error) = self.stop_channel(bar0, slot.handle) {
+                crate::klog::record(
+                    b"PreGspChan",
+                    u64::MAX,
+                    u64::from(error.code()),
+                    u64::from(error.detail()),
+                    u64::from(slot.handle),
+                );
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+        }
+        if let Some(error) = first_error {
+            // Keep GR, BAR1, runlist and every VRAM lease intact. Channels
+            // already stopped remain stopped (bound=false); a retry retries
+            // only the remaining ones.
+            return Err(error);
+        }
+        // Channels are off the runlist before GR is taken down. A GR restore
+        // failure leaves the owner and BAR1 binding intact: the GPU may still
+        // walk the saved staging/table memory until restore verifies.
         if self.gr.owned {
             let detail = {
                 let mut io = crate::gr::GrIo::new(bar0);
@@ -521,37 +638,73 @@ impl PreGspRuntime {
             };
             if detail != 0 {
                 crate::klog::record(b"PreGspGrOwn", 4, u64::from(detail), 0, 0);
+            } else {
+                self.gr = GrOwner::EMPTY;
+            }
+            if detail != 0 {
+                return Err(StageFError::Teardown(detail));
             }
         }
-        self.gr = GrOwner::EMPTY;
-        if self.bar1_bound
-            && crate::pascal_mmu::restore_userd_bar1(bar0, self.previous_block, self.previous_userd)
-                .is_err()
-        {
-            crate::klog::record(
-                b"PreGspBar1",
-                0,
-                u64::from(self.previous_block),
-                u64::from(self.previous_userd),
-                0,
-            );
+        if self.bar1_bound {
+            if let Err(error) = crate::pascal_mmu::restore_userd_bar1(
+                bar0,
+                self.previous_block,
+                self.previous_userd,
+            ) {
+                crate::klog::record(
+                    b"PreGspBar1",
+                    0,
+                    u64::from(self.previous_block),
+                    u64::from(self.previous_userd),
+                    0,
+                );
+                return Err(error);
+            }
+            self.bar1_bound = false;
+            self.previous_block = 0;
+            self.previous_userd = 0;
         }
         unsafe { self.bar1_window.unmap() };
-        self.bar1_bound = false;
-        self.previous_block = 0;
-        self.previous_userd = 0;
         self.published = false;
         self.plan = PublicationPlan::EMPTY;
         self.owner = FbOwner::empty();
         self.root_count = 0;
         self.roots = [RootSlot::EMPTY; MAX_ROOTS];
-        self.root_tables = [RootTable::EMPTY; MAX_ROOTS];
+        self.root_tables = [RootTable::EMPTY; MAX_ROOT_TABLES];
+        self.userd_pool_fb = 0;
+        self.bar1_fb = 0;
+        self.bar1_plan = Bar1Plan::EMPTY;
+        self.gr = GrOwner::EMPTY;
+        self.runlist_fb = 0;
+        self.runlist_entries = 0;
+        self.pending_len = 0;
+        self.overflow = [OverflowFence::EMPTY; SCHEDULER_NODES as usize];
+        self.next_seq = 0;
+        Ok(())
+    }
+
+    /// Surprise removal: hardware is physically gone. Release driver-owned
+    /// software state and VRAM bookkeeping without any MMIO access. No
+    /// hardware-visible memory is reused because the device cannot return.
+    pub(crate) fn abandon_after_surprise_removal(&mut self) {
+        unsafe { self.bar1_window.unmap() };
+        self.published = false;
+        self.plan = PublicationPlan::EMPTY;
+        self.owner = FbOwner::empty();
+        self.gr = GrOwner::EMPTY;
+        self.bar1_bound = false;
+        self.previous_block = 0;
+        self.previous_userd = 0;
+        self.root_count = 0;
+        self.roots = [RootSlot::EMPTY; MAX_ROOTS];
+        self.root_tables = [RootTable::EMPTY; MAX_ROOT_TABLES];
         self.userd_pool_fb = 0;
         self.bar1_fb = 0;
         self.bar1_plan = Bar1Plan::EMPTY;
         self.runlist_fb = 0;
         self.runlist_entries = 0;
         self.pending_len = 0;
+        self.overflow = [OverflowFence::EMPTY; SCHEDULER_NODES as usize];
         self.next_seq = 0;
     }
 
@@ -605,7 +758,218 @@ impl PreGspRuntime {
     #[allow(dead_code)]
     pub(crate) fn has_pending(&self) -> bool {
         let _guard = unsafe { (&*(&raw const self.lock)).lock_raise_to_dpc() };
-        self.pending_len != 0
+        self.pending_len != 0 || self.overflow.iter().any(|entry| entry.used)
+    }
+
+    /// Records a submission that could not be admitted because the completion
+    /// queue was full. It is never issued to hardware and is delivered only as
+    /// a faulted completion in node order. Bounded per scheduler node: a newer
+    /// overflow on the same node replaces the older faulted latch so the
+    /// highest faulted fence is eventually notified.
+    pub(crate) fn record_overflow_fault(&mut self, fence_id: u32, node: u32, engine: u32) -> bool {
+        let _guard = unsafe { (&*(&raw const self.lock)).lock_raise_to_dpc() };
+        if !self.published
+            || node as usize >= SCHEDULER_NODES as usize
+            || scheduler_node(node, engine).is_none()
+        {
+            return false;
+        }
+        let seq = self.next_seq.wrapping_add(1);
+        self.next_seq = seq;
+        self.overflow[node as usize] = OverflowFence {
+            used: true,
+            seq,
+            fence: fence_id,
+            node,
+            engine,
+        };
+        true
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn overflow_pending(&self) -> bool {
+        let _guard = unsafe { (&*(&raw const self.lock)).lock_raise_to_dpc() };
+        self.overflow.iter().any(|entry| entry.used)
+    }
+
+    /// True while at least one queued fence still represents work that may
+    /// execute on hardware. Zero-length and failed submissions are software
+    /// notifications only and must not by themselves block a reset.
+    #[allow(dead_code)]
+    pub(crate) fn has_hardware_pending(&self) -> bool {
+        let _guard = unsafe { (&*(&raw const self.lock)).lock_raise_to_dpc() };
+        self.pending[..usize::from(self.pending_len)]
+            .iter()
+            .any(|record| record.channel < USERD_SLOTS as u16)
+    }
+
+    /// Number of queued software-only (zero-length or faulted) notifications.
+    #[allow(dead_code)]
+    pub(crate) fn notification_pending(&self) -> usize {
+        let _guard = unsafe { (&*(&raw const self.lock)).lock_raise_to_dpc() };
+        self.pending[..usize::from(self.pending_len)]
+            .iter()
+            .filter(|record| record.channel == NO_WAIT_CHANNEL || record.channel == FAULT_CHANNEL)
+            .count()
+    }
+
+    /// Reads the channel's CCSR status through the current mapping.
+    fn channel_idle(&self, bar0: &mut MappedBar0, channel: u16) -> bool {
+        let Ok(status) = crate::pascal_mmu::read_channel_status(bar0, channel) else {
+            return false;
+        };
+        crate::pascal_mmu::channel_status_idle(status)
+    }
+
+    /// Conservative Pascal hardware quiescence check: no queued hardware
+    /// fence is unverified, every used channel has fetched all submitted
+    /// GPFIFO entries (`GP_GET == GP_PUT`) and reports idle CCSR state, and
+    /// the graphics engine is idle. A zero-length/fault notification alone
+    /// does not fail this check. Returns false when any piece of evidence is
+    /// unreadable rather than assuming idle.
+    pub(crate) fn hardware_quiescent(&mut self, bar0: &mut MappedBar0) -> bool {
+        let _guard = unsafe { (&*(&raw const self.lock)).lock_raise_to_dpc() };
+        for i in 0..usize::from(self.pending_len) {
+            let record = self.pending[i];
+            if record.channel >= USERD_SLOTS as u16 {
+                continue;
+            }
+            let Some(slot) = self
+                .roots
+                .iter()
+                .find(|slot| slot.used && slot.channel == record.channel)
+            else {
+                return false;
+            };
+            let userd =
+                slot.userd_fb + u64::from(nv_win_core::gpu::legacy_hal::fifo::USERD_GP_GET_OFFSET);
+            let Ok(gp_get) = crate::pascal_mmu::read_u32(bar0, userd) else {
+                return false;
+            };
+            if gp_get >= GPFIFO_ENTRIES
+                || gp_get == u32::from(record.slot)
+                || !self.channel_idle(bar0, slot.channel)
+            {
+                return false;
+            }
+        }
+        for slot in &self.roots[..usize::from(self.root_count)] {
+            if !slot.used {
+                continue;
+            }
+            let userd =
+                slot.userd_fb + u64::from(nv_win_core::gpu::legacy_hal::fifo::USERD_GP_GET_OFFSET);
+            let Ok(gp_get) = crate::pascal_mmu::read_u32(bar0, userd) else {
+                return false;
+            };
+            if gp_get >= GPFIFO_ENTRIES || gp_get != slot.put {
+                return false;
+            }
+            if !self.channel_idle(bar0, slot.channel) {
+                return false;
+            }
+        }
+        self.gr_quiescent(bar0)
+    }
+
+    /// Checks the discovered graphics engine state without writing any
+    /// register. This mirrors the nonblocking core of the referenced
+    /// `_nv033729rm` idle check (`gr_golden::wait_gr_idle`): `PMC_ENABLE.GR`
+    /// clear means the engine is held in reset, otherwise
+    /// `NV_PGRAPH_STATUS`, `GR_CUR_CTX` and `GR_ACTIVITY_PENDING` must be
+    /// readable and either no context is loaded or no activity is pending.
+    /// Any unreadable register fails closed instead of assuming idle.
+    fn gr_quiescent(&self, bar0: &mut MappedBar0) -> bool {
+        use nv_win_core::gpu::MmioAccess;
+        let readable = |word: u32| word != u32::MAX && (word >> 20) != 0xbad;
+        let pmc = MmioAccess::read32(bar0, 0x0000_0200);
+        if !readable(pmc) {
+            return false;
+        }
+        if pmc & (1 << 12) == 0 {
+            return true;
+        }
+        let status = MmioAccess::read32(bar0, 0x0040_0700);
+        let cur = MmioAccess::read32(bar0, 0x0040_9b00);
+        if !readable(status) || !readable(cur) {
+            return false;
+        }
+        if cur & 0x8000_0000 == 0 {
+            return true;
+        }
+        let pending = MmioAccess::read32(bar0, 0x0040_060c);
+        readable(pending) && pending & 1 == 0
+    }
+
+    /// True while the pre-GSP hardware status registers needed to judge
+    /// engine progress are readable. Used by DxgkDdiQueryEngineStatus so an
+    /// unreadable/bus-faulted device is not reported responsive.
+    pub(crate) fn engine_status_readable(&mut self, bar0: &mut MappedBar0) -> bool {
+        use nv_win_core::gpu::MmioAccess;
+        let _guard = unsafe { (&*(&raw const self.lock)).lock_raise_to_dpc() };
+        for slot in &self.roots[..usize::from(self.root_count)] {
+            if !slot.used {
+                continue;
+            }
+            if crate::pascal_mmu::read_channel_status(bar0, slot.channel).is_err() {
+                return false;
+            }
+        }
+        let readable = |word: u32| word != u32::MAX && (word >> 20) != 0xbad;
+        let pmc = MmioAccess::read32(bar0, 0x0000_0200);
+        if !readable(pmc) {
+            return false;
+        }
+        if pmc & (1 << 12) != 0 {
+            let status = MmioAccess::read32(bar0, 0x0040_0700);
+            let cur = MmioAccess::read32(bar0, 0x0040_9b00);
+            if !readable(status) || !readable(cur) {
+                return false;
+            }
+            if cur & 0x8000_0000 != 0 {
+                let pending = MmioAccess::read32(bar0, 0x0040_060c);
+                if !readable(pending) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Stops every bound channel for timeout recovery and clears queued
+    /// notifications only after hardware quiescence is verified. If a channel
+    /// cannot be proved stopped the caller must fail the reset conservatively;
+    /// memory and metadata stay intact.
+    pub(crate) fn quiesce_for_reset(&mut self, bar0: &mut MappedBar0) -> bool {
+        if !self.hardware_quiescent(bar0) {
+            return false;
+        }
+        for index in 0..MAX_ROOTS {
+            let slot = self.roots[index];
+            if !slot.used || !slot.bound {
+                continue;
+            }
+            if self.stop_channel(bar0, slot.handle).is_err() {
+                return false;
+            }
+        }
+        if self.runlist_entries != 0 && self.publish_runlist(bar0).is_err() {
+            return false;
+        }
+        if !self.hardware_quiescent(bar0) {
+            return false;
+        }
+        self.discard_pending_notifications();
+        true
+    }
+
+    /// Drops software-queued completion notifications after the OS reset has
+    /// taken ownership of the scheduler state. Hardware-complete fences are
+    /// never advanced to a fabricated value.
+    pub(crate) fn discard_pending_notifications(&mut self) {
+        let _guard = unsafe { (&*(&raw const self.lock)).lock_raise_to_dpc() };
+        self.pending_len = 0;
+        self.overflow = [OverflowFence::EMPTY; SCHEDULER_NODES as usize];
     }
 
     #[allow(dead_code)]
@@ -838,7 +1202,12 @@ impl PreGspRuntime {
     }
 
     /// PDE2 entry that must stay installed at `root_pa`'s private channel
-    /// index, used by the pre-GSP CPU page-table update path.
+    /// index, used by the pre-GSP CPU page-table update path. Only a live,
+    /// non-retired table with at least one live WDDM context proves that the
+    /// physically addressed root still belongs to the allocation this driver
+    /// installed it into. A retired table or one held only by orphaned
+    /// DestroyContext quarantine is deliberately skipped so a reused physical
+    /// root page never inherits stale ownership from matching PDE content.
     pub(crate) fn root_entry_for_pa(&self, root_pa: u64) -> Option<u64> {
         let _guard = unsafe { (&*(&raw const self.lock)).lock_raise_to_dpc() };
         if !self.published || root_pa == 0 {
@@ -846,7 +1215,13 @@ impl PreGspRuntime {
         }
         self.root_tables
             .iter()
-            .find(|table| table.used && table.root_pa == root_pa && table.users > 0)
+            .find(|table| {
+                table.used
+                    && !table.retired
+                    && table.root_pa == root_pa
+                    && table.users > 0
+                    && table.live_users > 0
+            })
             .map(|table| table.pde)
     }
 
@@ -935,6 +1310,7 @@ impl PreGspRuntime {
             gr_ctx_bytes,
             gr_ctx_va,
             gr_ctx_ready: false,
+            orphaned: false,
         };
         if index >= usize::from(self.root_count) {
             self.root_count = (index + 1) as u8;
@@ -1027,6 +1403,48 @@ impl PreGspRuntime {
         Ok(())
     }
 
+    /// Rolls back a target table prepared during a failed root transition.
+    /// Newly installed root PDEs are cleared only through a freshly supplied
+    /// new-root mapping; pages are released only after the clear is verified.
+    /// A shared target table only drops this channel's GR mapping.
+    fn rollback_attach_target(
+        &mut self,
+        bar0: &mut MappedBar0,
+        root: &mut crate::pascal_mmu::RootPage,
+        table_index: usize,
+        channel: u16,
+        new_table: bool,
+    ) {
+        let table = self.root_tables[table_index];
+        if new_table {
+            if root.write_channel_entry(0).is_ok() {
+                let _ = self
+                    .owner
+                    .release_range(table.tables_fb, CHANNEL_TABLE_BYTES);
+                if table.gr_tables_fb != 0 {
+                    let _ = self
+                        .owner
+                        .release_range(table.gr_tables_fb, pascal_wddm::GR_ROOT_TABLE_BYTES);
+                }
+                self.root_tables[table_index] = RootTable::EMPTY;
+            } else {
+                // The new root may still point at the table pages. Keep them
+                // allocated and mark the set quarantined until unpublish.
+                self.root_tables[table_index].root_pa = 0;
+                self.root_tables[table_index].users = 0;
+                self.root_tables[table_index].live_users = 0;
+                self.root_tables[table_index].retired = true;
+            }
+        } else if table.gr_tables_fb != 0 {
+            let _ = crate::pascal_mmu::clear_gr_context(
+                bar0,
+                table.tables_fb,
+                table.gr_tables_fb,
+                channel,
+            );
+        }
+    }
+
     fn attach_root_locked(
         &mut self,
         bar0: &mut MappedBar0,
@@ -1041,42 +1459,46 @@ impl PreGspRuntime {
             return Err(StageFError::Root(2));
         };
         let slot = self.roots[index];
-        if slot.root_pa == root_pa && slot.tables_fb != 0 {
+        // Repeated SetRoot for the same live root: the callback's root page is
+        // valid and resident. Re-install the same PDE in case the physical
+        // page now holds a newly allocated root, without touching any old root.
+        if slot.root_pa == root_pa
+            && slot.tables_fb != 0
+            && let Some(table_index) = self.root_tables.iter().position(|table| {
+                table.used
+                    && !table.retired
+                    && table.live_users > 0
+                    && table.root_pa == root_pa
+                    && table.tables_fb == slot.tables_fb
+            })
+        {
+            let pde = self.root_tables[table_index].pde;
+            root.write_channel_entry(pde)?;
             if self.gr.owned {
-                if let Some(table_index) = self.root_tables.iter().position(|table| {
-                    table.used && table.root_pa == root_pa && table.tables_fb == slot.tables_fb
-                }) {
-                    self.prepare_gr_channel_locked(bar0, index, table_index)?;
-                }
+                self.prepare_gr_channel_locked(bar0, index, table_index)?;
             }
             return Ok(slot.tables_fb);
         }
-        if slot.root_pa != 0 {
-            let error = self.detach_root_of_slot(bar0, Some(root), slot);
-            self.roots[index].root_pa = 0;
-            self.roots[index].tables_fb = 0;
-            if let Some(error) = error {
-                return Err(error);
+        // Reuse a table set only while a live WDDM context still proves the
+        // allocation behind root_pa is the same root. A retired set or one
+        // held only by a destroyed-context quarantine is never reused.
+        let existing = self.root_tables.iter().position(|table| {
+            table.used && !table.retired && table.root_pa == root_pa && table.live_users > 0
+        });
+        let new_table = existing.is_none();
+        let table_index = match existing {
+            Some(found) => found,
+            None => {
+                let Some(found) = self.root_tables.iter().position(|table| !table.used) else {
+                    return Err(StageFError::Root(2));
+                };
+                found
             }
-        }
-        let table_index = if let Some(found) = self
-            .root_tables
-            .iter()
-            .position(|table| table.used && table.root_pa == root_pa)
-        {
-            let users = self.root_tables[found].users;
-            if users == 0 {
-                // A previous clear failed and kept the table set allocated;
-                // re-install the same PDE2 word for the new user.
-                let pde = self.root_tables[found].pde;
-                root.write_channel_entry(pde)?;
-            }
-            self.root_tables[found].users = users.saturating_add(1);
-            found
+        };
+        if !new_table {
+            let pde = self.root_tables[table_index].pde;
+            root.write_channel_entry(pde)?;
         } else {
-            let Some(table_index) = self.root_tables.iter().position(|table| !table.used) else {
-                return Err(StageFError::Root(2));
-            };
             let tables_fb = self.allocate_vram(CHANNEL_TABLE_BYTES, 0x1000)?.address();
             let prepared = (|| -> Result<u64, StageFError> {
                 crate::pascal_mmu::write_root_tables(bar0, tables_fb)?;
@@ -1085,41 +1507,130 @@ impl PreGspRuntime {
                 root.write_channel_entry(pde)?;
                 Ok(pde)
             })();
-            let pde = match prepared {
-                Ok(pde) => pde,
+            match prepared {
+                Ok(pde) => {
+                    self.root_tables[table_index] = RootTable {
+                        used: true,
+                        root_pa,
+                        tables_fb,
+                        pde,
+                        users: 0,
+                        live_users: 0,
+                        retired: false,
+                        gr_tables_fb: 0,
+                    };
+                }
                 Err(error) => {
-                    let _ = self.owner.release_range(tables_fb, CHANNEL_TABLE_BYTES);
+                    // If the PDE write was attempted and failed its readback,
+                    // the write may have landed. Keep the pages quarantined in
+                    // the table slot rather than releasing a possibly dangling
+                    // pointer. Errors before any root access still leak only
+                    // until unpublish, never into another allocation.
+                    self.root_tables[table_index] = RootTable {
+                        used: true,
+                        root_pa: 0,
+                        tables_fb,
+                        pde: 0,
+                        users: 0,
+                        live_users: 0,
+                        retired: true,
+                        gr_tables_fb: 0,
+                    };
                     return Err(error);
                 }
+            }
+        }
+        if self.gr.owned
+            && let Err(error) = self.prepare_gr_channel_locked(bar0, index, table_index)
+        {
+            self.rollback_attach_target(bar0, root, table_index, slot.channel, new_table);
+            return Err(error);
+        }
+        // Detach the old table reference only after the new root's PDE and
+        // GR mappings are ready. The old WDDM root physical page is never
+        // mapped or written here; its table set is retired with its pages held.
+        if slot.root_pa != 0 && slot.tables_fb != 0 {
+            let Some(old_index) = self.root_tables.iter().position(|table| {
+                table.used && table.root_pa == slot.root_pa && table.tables_fb == slot.tables_fb
+            }) else {
+                self.rollback_attach_target(bar0, root, table_index, slot.channel, new_table);
+                return Err(StageFError::Root(1));
             };
-            self.root_tables[table_index] = RootTable {
-                used: true,
-                root_pa,
-                tables_fb,
-                pde,
-                users: 1,
-                gr_tables_fb: 0,
-            };
-            table_index
-        };
+            let old_table = self.root_tables[old_index];
+            let shared_live = old_table.live_users > u8::from(!slot.orphaned);
+            if shared_live {
+                if old_table.gr_tables_fb != 0
+                    && let Err(error) = crate::pascal_mmu::clear_gr_context(
+                        bar0,
+                        old_table.tables_fb,
+                        old_table.gr_tables_fb,
+                        slot.channel,
+                    )
+                {
+                    if slot.gr_ctx_fb != 0 && slot.gr_ctx_bytes != 0 {
+                        let _ = crate::pascal_mmu::map_gr_context(
+                            bar0,
+                            old_table.tables_fb,
+                            old_table.gr_tables_fb,
+                            slot.channel,
+                            slot.gr_ctx_fb,
+                            slot.gr_ctx_bytes,
+                        );
+                    }
+                    self.rollback_attach_target(bar0, root, table_index, slot.channel, new_table);
+                    return Err(error);
+                }
+                if let Err(error) =
+                    crate::pascal_mmu::clear_slot_mappings(bar0, old_table.tables_fb, slot.channel)
+                {
+                    // Restore the old slot mappings best effort; the slot stays
+                    // attached to the old root so no dangling state is created.
+                    let pages = Self::channel_pages(&slot, old_table.tables_fb);
+                    let _ = crate::pascal_mmu::write_slot_mappings(bar0, &pages);
+                    if old_table.gr_tables_fb != 0 && slot.gr_ctx_fb != 0 && slot.gr_ctx_bytes != 0
+                    {
+                        let _ = crate::pascal_mmu::map_gr_context(
+                            bar0,
+                            old_table.tables_fb,
+                            old_table.gr_tables_fb,
+                            slot.channel,
+                            slot.gr_ctx_fb,
+                            slot.gr_ctx_bytes,
+                        );
+                    }
+                    self.rollback_attach_target(bar0, root, table_index, slot.channel, new_table);
+                    return Err(error);
+                }
+            }
+            if !slot.orphaned {
+                self.root_tables[old_index].live_users =
+                    self.root_tables[old_index].live_users.saturating_sub(1);
+            }
+            self.root_tables[old_index].users = self.root_tables[old_index].users.saturating_sub(1);
+            if self.root_tables[old_index].live_users == 0 {
+                self.root_tables[old_index].retired = true;
+            }
+            // Deliberately keep old_table.tables_fb/gr_tables_fb allocated:
+            // the old WDDM root page may still contain its PDE and cannot be
+            // safely cleared through a cached physical address.
+        }
+        self.root_tables[table_index].users = self.root_tables[table_index].users.saturating_add(1);
+        if !slot.orphaned {
+            self.root_tables[table_index].live_users =
+                self.root_tables[table_index].live_users.saturating_add(1);
+        }
         let tables_fb = self.root_tables[table_index].tables_fb;
         self.roots[index].root_pa = root_pa;
         self.roots[index].tables_fb = tables_fb;
-        if let Err(error) = self.prepare_gr_channel_locked(bar0, index, table_index) {
-            let attached = self.roots[index];
-            self.roots[index].root_pa = 0;
-            self.roots[index].tables_fb = 0;
-            let _ = self.detach_root_of_slot(bar0, Some(root), attached);
-            return Err(error);
-        }
         Ok(tables_fb)
     }
 
     /// Attaches the slot for `handle` to the channel table set of the WDDM
     /// root `root_pa`, creating and installing the per-root 12 KiB table set
-    /// on first use. A context already attached to the same root returns its
-    /// existing table set; moving to another root detaches from the old one.
-    /// The WDDM root page is mapped/unmapped outside the state spinlock.
+    /// on first use. A context already attached to the same root reinstalls
+    /// the same PDE in the freshly supplied root; moving to another root
+    /// detaches from the old table set without ever touching the old root
+    /// physical page. Only the new root page, valid during the DDI, is mapped.
     #[inline(never)]
     pub(crate) fn attach_root(
         &mut self,
@@ -1144,80 +1655,84 @@ impl PreGspRuntime {
         result
     }
 
-    /// Detaches one slot's root-table reference. Returns the first failure but
-    /// always removes the slot's reference so the caller can continue cleanup.
+    /// Detaches one slot's in-table PTE references. The WDDM root page is
+    /// never touched; when the last live reference leaves, the table set is
+    /// retired with its pages held until unpublish. On any clear failure the
+    /// table reference counts and slot stay untouched so callers can
+    /// quarantine the slot and its pages safely.
     fn detach_root_of_slot(
         &mut self,
         bar0: &mut MappedBar0,
-        root: Option<&mut crate::pascal_mmu::RootPage>,
         slot: RootSlot,
     ) -> Option<StageFError> {
         if slot.root_pa == 0 || slot.tables_fb == 0 {
             return None;
         }
-        let Some(index) = self.root_tables.iter().position(|table| {
+        let index = self.root_tables.iter().position(|table| {
             table.used && table.root_pa == slot.root_pa && table.tables_fb == slot.tables_fb
-        }) else {
-            return None;
-        };
+        })?;
         let table = self.root_tables[index];
-        let mut error = None;
-        if table.gr_tables_fb != 0 {
-            if let Err(fail) = crate::pascal_mmu::clear_gr_context(
+        if table.gr_tables_fb != 0
+            && let Err(fail) = crate::pascal_mmu::clear_gr_context(
                 bar0,
                 table.tables_fb,
                 table.gr_tables_fb,
                 slot.channel,
-            ) {
-                error = Some(fail);
+            )
+        {
+            // Best effort restore of the slot's GR mapping on failure.
+            if slot.gr_ctx_fb != 0 && slot.gr_ctx_bytes != 0 {
+                let _ = crate::pascal_mmu::map_gr_context(
+                    bar0,
+                    table.tables_fb,
+                    table.gr_tables_fb,
+                    slot.channel,
+                    slot.gr_ctx_fb,
+                    slot.gr_ctx_bytes,
+                );
             }
+            return Some(fail);
         }
-        if table.users > 1 {
-            self.root_tables[index].users = table.users - 1;
-            if let Err(fail) =
+        // Clear this slot's PTEs whenever another live slot may still walk
+        // the same table set. On the last live slot the whole set is retired
+        // and never reused, so its PTEs need no rewrite and no old root access.
+        let shared_live = table.live_users > u8::from(!slot.orphaned);
+        if shared_live
+            && let Err(fail) =
                 crate::pascal_mmu::clear_slot_mappings(bar0, table.tables_fb, slot.channel)
-            {
-                if error.is_none() {
-                    error = Some(fail);
-                }
+        {
+            // Restore both the slot mappings and its GR context entry so a
+            // retry starts from the original live mapping.
+            let pages = Self::channel_pages(&slot, table.tables_fb);
+            let _ = crate::pascal_mmu::write_slot_mappings(bar0, &pages);
+            if table.gr_tables_fb != 0 && slot.gr_ctx_fb != 0 && slot.gr_ctx_bytes != 0 {
+                let _ = crate::pascal_mmu::map_gr_context(
+                    bar0,
+                    table.tables_fb,
+                    table.gr_tables_fb,
+                    slot.channel,
+                    slot.gr_ctx_fb,
+                    slot.gr_ctx_bytes,
+                );
             }
-        } else {
-            let cleared = match root {
-                Some(page) => page.write_channel_entry(0),
-                None => Err(StageFError::Root(5)),
-            };
-            match cleared {
-                Ok(()) => {
-                    if let Err(fail) = self
-                        .owner
-                        .release_range(table.tables_fb, CHANNEL_TABLE_BYTES)
-                    {
-                        error = Some(StageFError::Fb(fail));
-                    }
-                    if table.gr_tables_fb != 0 {
-                        if let Err(fail) = self
-                            .owner
-                            .release_range(table.gr_tables_fb, pascal_wddm::GR_ROOT_TABLE_BYTES)
-                        {
-                            if error.is_none() {
-                                error = Some(StageFError::Fb(fail));
-                            }
-                        }
-                    }
-                    self.root_tables[index] = RootTable::EMPTY;
-                }
-                Err(fail) => {
-                    // Keep the table pages alive so the WDDM root entry can
-                    // never dangle into released VRAM.
-                    self.root_tables[index].users = 0;
-                    error = Some(fail);
-                }
-            }
+            return Some(fail);
         }
-        error
+        self.root_tables[index].users = table.users.saturating_sub(1);
+        if !slot.orphaned {
+            self.root_tables[index].live_users = table.live_users.saturating_sub(1);
+        }
+        if self.root_tables[index].live_users == 0 {
+            self.root_tables[index].retired = true;
+        }
+        // Table pages and any auxiliary GR pages stay allocated until the
+        // owner is dropped. Releasing them could leave a PDE dangling in a
+        // WDDM root allocation whose physical lifetime is VidMm's.
+        None
     }
 
     /// Records the WDDM root table and bound channel state for a context slot.
+    /// A newly bound channel starts at `GP_PUT` 0; one that was already bound
+    /// keeps its ring position.
     pub(crate) fn record_root(
         &mut self,
         system: bool,
@@ -1231,28 +1746,104 @@ impl PreGspRuntime {
         };
         self.roots[index].root_pa = root_pa;
         self.roots[index].entries = entries;
-        self.roots[index].put = 0;
+        if !self.roots[index].bound {
+            self.roots[index].put = 0;
+        }
         self.roots[index].bound = true;
         self.roots[index].enabled = true;
         Ok(())
     }
 
-    /// Marks a slot unbound/unenabled after a post-bind failure so the next
-    /// SetRootPageTable retries cleanly.
-    pub(crate) fn mark_unbound(&mut self, handle: u32) {
+    /// Disables a bound channel in CCSR, verifies it is idle via CCSR status,
+    /// and publishes the runlist without it. Its ring, USERD and queued fences
+    /// stay valid. A disable or runlist failure leaves the slot bound, because
+    /// the GPU can still own its memory.
+    #[inline(never)]
+    pub(crate) fn suspend_channel(
+        &mut self,
+        bar0: &mut MappedBar0,
+        handle: u32,
+    ) -> Result<(), StageFError> {
+        let channel = {
+            let _guard = unsafe { (&*(&raw const self.lock)).lock_raise_to_dpc() };
+            let index = self.handle_index(handle).ok_or(StageFError::Root(2))?;
+            self.roots[index].channel
+        };
+        crate::pascal_mmu::disable_channel(bar0, channel)?;
+        {
+            let _guard = unsafe { (&*(&raw const self.lock)).lock_raise_to_dpc() };
+            if let Some(index) = self.handle_index(handle)
+                && self.roots[index].channel == channel
+            {
+                self.roots[index].enabled = false;
+            }
+        }
+        self.publish_runlist(bar0)
+    }
+
+    /// Suspends, verifies idle and idle-unbinds `handle`'s channel. Its queued
+    /// hardware fences become faulted so they never wait on a recycled slot.
+    /// Does nothing for a slot that is not bound. After any failure the slot
+    /// stays bound with its pages, channel metadata and pending records held.
+    #[inline(never)]
+    pub(crate) fn stop_channel(
+        &mut self,
+        bar0: &mut MappedBar0,
+        handle: u32,
+    ) -> Result<(), StageFError> {
+        let Some(slot) = self.root_for_handle(handle).filter(|slot| slot.bound) else {
+            return Ok(());
+        };
+        self.suspend_channel(bar0, handle)?;
+        crate::pascal_mmu::unbind_channel(bar0, slot.channel)?;
         let _guard = unsafe { (&*(&raw const self.lock)).lock_raise_to_dpc() };
-        if let Some(index) = self.handle_index(handle) {
-            self.roots[index].bound = false;
-            self.roots[index].enabled = false;
+        let Some(index) = self.handle_index(handle) else {
+            return Ok(());
+        };
+        self.roots[index].bound = false;
+        self.roots[index].enabled = false;
+        for record in &mut self.pending[..usize::from(self.pending_len)] {
+            if record.channel == slot.channel {
+                record.channel = FAULT_CHANNEL;
+            }
+        }
+        Ok(())
+    }
+
+    /// Marks a destroyed WDDM context's retained slot as orphaned. The slot
+    /// keeps `bound`, its pages and queued metadata because the GPU may still
+    /// reference them, but it no longer proves ownership of its WDDM root
+    /// physical address for reuse by a later root allocation.
+    pub(crate) fn quarantine_channel(&mut self, handle: u32) {
+        let _guard = unsafe { (&*(&raw const self.lock)).lock_raise_to_dpc() };
+        let Some(index) = self.handle_index(handle) else {
+            return;
+        };
+        if self.roots[index].orphaned {
+            return;
+        }
+        let slot = self.roots[index];
+        self.roots[index].orphaned = true;
+        if slot.root_pa != 0
+            && slot.tables_fb != 0
+            && let Some(table_index) = self.root_tables.iter().position(|table| {
+                table.used && table.root_pa == slot.root_pa && table.tables_fb == slot.tables_fb
+            })
+        {
+            self.root_tables[table_index].live_users =
+                self.root_tables[table_index].live_users.saturating_sub(1);
+            if self.root_tables[table_index].live_users == 0 {
+                self.root_tables[table_index].retired = true;
+            }
         }
     }
 
-    /// Releases one context's channel slot: detaches its per-root table
-    /// reference (clearing its PTEs or the root PDE2 entry and releasing the
-    /// tables when the last user leaves) and returns its GPFIFO, instance and
-    /// root-shim pages to the persistent VRAM owner. The caller unbinds CCSR
-    /// first. Release errors leave the slot reusable and only the failed range
-    /// held until StopDevice drops the owner.
+    /// Releases one context's channel slot: detaches its in-table PTEs and
+    /// returns its GPFIFO, instance, root-shim and GR context pages to the
+    /// persistent VRAM owner. The WDDM root physical page is never mapped or
+    /// written here; retired table sets keep their pages until unpublish. The
+    /// caller stops the channel first ([`Self::stop_channel`]). A detach error
+    /// leaves the slot and all its pages held for quarantine/retry.
     #[inline(never)]
     pub(crate) fn release_root(
         &mut self,
@@ -1262,54 +1853,42 @@ impl PreGspRuntime {
         if !self.published || self.owner.is_empty() {
             return Err(StageFError::NotPublished);
         }
-        let slot = {
-            let _guard = unsafe { (&*(&raw const self.lock)).lock_raise_to_dpc() };
-            match self.handle_index(handle) {
-                Some(index) => self.roots[index],
-                None => return Ok(None),
-            }
+        let _guard = unsafe { (&*(&raw const self.lock)).lock_raise_to_dpc() };
+        let Some(index) = self.handle_index(handle) else {
+            return Ok(None);
         };
-        let mut root = if slot.root_pa != 0 {
-            unsafe { crate::pascal_mmu::RootPage::map(slot.root_pa) }.ok()
-        } else {
-            None
-        };
-        let result = (|| -> Result<Option<RootSlot>, StageFError> {
-            let _guard = unsafe { (&*(&raw const self.lock)).lock_raise_to_dpc() };
-            let Some(index) = self.handle_index(handle) else {
-                return Ok(None);
-            };
-            let slot = self.roots[index];
-            self.roots[index] = RootSlot::EMPTY;
-            while self.root_count > 0 && !self.roots[usize::from(self.root_count - 1)].used {
-                self.root_count -= 1;
-            }
-            let mut error = self.detach_root_of_slot(bar0, root.as_mut(), slot);
-            let mut ranges = [
-                (slot.gpfifo_fb, GPFIFO_BYTES),
-                (slot.instance_fb, INSTANCE_BYTES),
-                (slot.shim_fb, ROOT_SHIM_BYTES),
-                (slot.gr_ctx_fb, slot.gr_ctx_bytes),
-            ];
-            for (address, bytes) in ranges.iter_mut() {
-                if *address == 0 || *bytes == 0 {
-                    continue;
-                }
-                if let Err(fail) = self.owner.release_range(*address, *bytes) {
-                    if error.is_none() {
-                        error = Some(StageFError::Fb(fail));
-                    }
-                }
-            }
-            match error {
-                Some(fail) => Err(fail),
-                None => Ok(Some(slot)),
-            }
-        })();
-        if let Some(page) = root.as_mut() {
-            unsafe { core::ptr::read(page).unmap() };
+        let slot = self.roots[index];
+        if slot.bound {
+            return Err(StageFError::Root(6));
         }
-        result
+        if let Some(error) = self.detach_root_of_slot(bar0, slot) {
+            return Err(error);
+        }
+        self.roots[index] = RootSlot::EMPTY;
+        while self.root_count > 0 && !self.roots[usize::from(self.root_count - 1)].used {
+            self.root_count -= 1;
+        }
+        let mut ranges = [
+            (slot.gpfifo_fb, GPFIFO_BYTES),
+            (slot.instance_fb, INSTANCE_BYTES),
+            (slot.shim_fb, ROOT_SHIM_BYTES),
+            (slot.gr_ctx_fb, slot.gr_ctx_bytes),
+        ];
+        let mut error = None;
+        for (address, bytes) in ranges.iter_mut() {
+            if *address == 0 || *bytes == 0 {
+                continue;
+            }
+            if let Err(fail) = self.owner.release_range(*address, *bytes)
+                && error.is_none()
+            {
+                error = Some(StageFError::Fb(fail));
+            }
+        }
+        match error {
+            Some(fail) => Err(fail),
+            None => Ok(Some(slot)),
+        }
     }
 
     /// Binds the Pascal BAR1 address space (host aperture + USERD window) for
@@ -1541,42 +2120,6 @@ impl PreGspRuntime {
         Ok(())
     }
 
-    /// Removes `handle` from runlist 0 (marking it unbound/unenabled) and
-    /// publishes the remaining bound channels. Pending fences for the removed
-    /// channel become faulted so they never wait on a recycled slot.
-    #[inline(never)]
-    pub(crate) fn remove_channel_from_runlist(
-        &mut self,
-        bar0: &mut MappedBar0,
-        handle: u32,
-    ) -> Result<(), StageFError> {
-        let _run = unsafe { (&*(&raw const self.runlist_lock)).lock_raise_to_dpc() };
-        let mut words = [0u32; MAX_RUNLIST_CHANNELS * 4];
-        let (runlist_fb, count) = {
-            let _guard = unsafe { (&*(&raw const self.lock)).lock_raise_to_dpc() };
-            let Some(index) = self.handle_index(handle) else {
-                return Ok(());
-            };
-            let channel = self.roots[index].channel;
-            self.roots[index].bound = false;
-            self.roots[index].enabled = false;
-            for i in 0..usize::from(self.pending_len) {
-                if self.pending[i].channel == channel {
-                    self.pending[i].channel = FAULT_CHANNEL;
-                }
-            }
-            if !self.published || self.runlist_fb == 0 {
-                return Err(StageFError::NotPublished);
-            }
-            let count = self.build_runlist(&mut words)?;
-            (self.runlist_fb, count)
-        };
-        crate::pascal_mmu::submit_runlist(bar0, runlist_fb, &words[..count * 4])?;
-        let _guard = unsafe { (&*(&raw const self.lock)).lock_raise_to_dpc() };
-        self.runlist_entries = (count * 2) as u32;
-        Ok(())
-    }
-
     /// Programs one Pascal GPFIFO entry for `pushbuffer_va`/`length_bytes` at
     /// the channel's current production index, advances `GP_PUT` and rings
     /// the Pascal BAR1 USERD doorbell. Callers hold the state spinlock.
@@ -1668,6 +2211,7 @@ impl PreGspRuntime {
     /// the context's Pascal channel and queues its WDDM fence, or queues an
     /// immediate fence for a zero-length submission (no GPFIFO entry). Returns
     /// `Ok(None)` for the zero-length case, `Ok(Some(submission))` otherwise.
+    #[allow(dead_code)]
     #[inline(never)]
     pub(crate) fn submit_command(
         &mut self,
@@ -1719,8 +2263,121 @@ impl PreGspRuntime {
         Ok(Some(submission))
     }
 
+    /// Atomically admits a submission: completion capacity is reserved under
+    /// the state lock before any GPFIFO/doorbell write, and the reserved slot
+    /// is committed either as the hardware fence or as a faulted fence if the
+    /// hardware cannot be issued. No accepted submission can disappear or
+    /// advance the caller's fence bookkeeping without a queued record.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    pub(crate) fn submit_command_atomic(
+        &mut self,
+        bar0: &mut MappedBar0,
+        handle: u32,
+        pushbuffer_va: u64,
+        length_bytes: u32,
+        fence_id: u32,
+        node_ord: u32,
+        engine_ord: u32,
+    ) -> Result<SubmissionOutcome, StageFError> {
+        let _guard = unsafe { (&*(&raw const self.lock)).lock_raise_to_dpc() };
+        if !self.published || self.owner.is_empty() {
+            return Err(StageFError::NotPublished);
+        }
+        if usize::from(self.pending_len) >= PRE_GSP_SUBMISSIONS {
+            return Err(StageFError::Submit(6));
+        }
+        let seq = self.next_seq.wrapping_add(1);
+        if length_bytes == 0 {
+            self.next_seq = seq;
+            self.pending[usize::from(self.pending_len)] = PendingFence {
+                seq,
+                fence: fence_id,
+                node: node_ord,
+                engine: engine_ord,
+                channel: NO_WAIT_CHANNEL,
+                slot: 0,
+            };
+            self.pending_len += 1;
+            return Ok(SubmissionOutcome::CompleteImmediately);
+        }
+        let Some(slot_index) = self.handle_index(handle) else {
+            let error = StageFError::Submit(1);
+            self.next_seq = seq;
+            self.pending[usize::from(self.pending_len)] = PendingFence {
+                seq,
+                fence: fence_id,
+                node: node_ord,
+                engine: engine_ord,
+                channel: FAULT_CHANNEL,
+                slot: 0,
+            };
+            self.pending_len += 1;
+            return Ok(SubmissionOutcome::Faulted(error));
+        };
+        let channel = self.roots[slot_index].channel;
+        match self.submit_gpfifo_locked(bar0, handle, pushbuffer_va, length_bytes, false) {
+            Ok(submission) => {
+                self.next_seq = seq;
+                self.pending[usize::from(self.pending_len)] = PendingFence {
+                    seq,
+                    fence: fence_id,
+                    node: node_ord,
+                    engine: engine_ord,
+                    channel,
+                    slot: (submission.gpfifo_offset / pascal_channel::GPFIFO_ENTRY_BYTES) as u16,
+                };
+                self.pending_len += 1;
+                Ok(SubmissionOutcome::Submitted(submission))
+            }
+            Err(error) => {
+                self.next_seq = seq;
+                self.pending[usize::from(self.pending_len)] = PendingFence {
+                    seq,
+                    fence: fence_id,
+                    node: node_ord,
+                    engine: engine_ord,
+                    channel: FAULT_CHANNEL,
+                    slot: 0,
+                };
+                self.pending_len += 1;
+                Ok(SubmissionOutcome::Faulted(error))
+            }
+        }
+    }
+
+    /// Atomically queues a faulted fence for invalid input that never reached
+    /// the GPFIFO path. Returns `Submit(6)` when no completion slot exists.
+    pub(crate) fn submit_failed_command(
+        &mut self,
+        fence_id: u32,
+        node_ord: u32,
+        engine_ord: u32,
+    ) -> Result<(), StageFError> {
+        let _guard = unsafe { (&*(&raw const self.lock)).lock_raise_to_dpc() };
+        if !self.published || self.owner.is_empty() {
+            return Err(StageFError::NotPublished);
+        }
+        if usize::from(self.pending_len) >= PRE_GSP_SUBMISSIONS {
+            return Err(StageFError::Submit(6));
+        }
+        let seq = self.next_seq.wrapping_add(1);
+        self.next_seq = seq;
+        self.pending[usize::from(self.pending_len)] = PendingFence {
+            seq,
+            fence: fence_id,
+            node: node_ord,
+            engine: engine_ord,
+            channel: FAULT_CHANNEL,
+            slot: 0,
+        };
+        self.pending_len += 1;
+        Ok(())
+    }
+
     /// Queues an immediately-faulted fence when a submission cannot be issued
     /// (invalid DMA buffer address/length, missing channel, queue failure).
+    #[allow(dead_code)]
     pub(crate) fn queue_failed_submission(
         &mut self,
         fence_id: u32,
@@ -1746,10 +2403,11 @@ impl PreGspRuntime {
     }
 
     /// Collects up to `out.len()` completed fences without removing them.
-    /// Per-channel order is preserved: a fence behind an unconsumed older
-    /// entry on the same channel is never reported. The caller notifies
-    /// dxgkrnl and then calls [`Self::ack_completions`] with the reported
-    /// sequence numbers.
+    /// Order is preserved per channel and per scheduler node: a fence behind an
+    /// unfinished older entry on the same channel or node is never reported,
+    /// because WDDM reads fence N on a node as "everything up to N is done".
+    /// The caller notifies dxgkrnl and then calls [`Self::ack_completions`]
+    /// with the reported sequence numbers.
     #[inline(never)]
     pub(crate) fn poll_completions(
         &mut self,
@@ -1761,14 +2419,66 @@ impl PreGspRuntime {
             return Err(StageFError::NotPublished);
         }
         let mut blocked = [false; 8];
+        let mut node_blocked = [false; SCHEDULER_NODES as usize];
         let mut loaded = [false; 8];
         let mut gp_get = [0u32; 8];
         let mut found = 0usize;
-        for i in 0..usize::from(self.pending_len) {
+        let pending_len = usize::from(self.pending_len);
+        let mut next_pending = 0usize;
+        // Overflow latches are bounded software fault records. Merge them with
+        // the pending queue in submission-sequence order so a latch is always
+        // reported after older pending records on its node and before any
+        // newer record on that node, even when the queue drains partially.
+        // `NODE_COUNT <= 32`, so one bit per node suffices to mark latches
+        // already observed in this pass.
+        let mut overflow_seen = 0u64;
+        loop {
             if found >= out.len() {
                 break;
             }
-            let record = self.pending[i];
+            let mut chosen_pending = false;
+            let mut chosen_overflow: Option<usize> = None;
+            let mut have_choice = false;
+            let mut best_seq = 0u32;
+            if next_pending < pending_len {
+                best_seq = self.pending[next_pending].seq;
+                chosen_pending = true;
+                have_choice = true;
+            }
+            for (node, overflow) in self.overflow.iter().enumerate() {
+                if !overflow.used || (overflow_seen & (1u64 << node)) != 0 {
+                    continue;
+                }
+                if !have_choice || (overflow.seq.wrapping_sub(best_seq) as i32) < 0 {
+                    best_seq = overflow.seq;
+                    chosen_pending = false;
+                    chosen_overflow = Some(node);
+                    have_choice = true;
+                }
+            }
+            if !have_choice {
+                break;
+            }
+            if !chosen_pending {
+                let node = chosen_overflow.expect("chosen overflow node");
+                overflow_seen |= 1u64 << node;
+                if node_blocked[node] {
+                    continue;
+                }
+                let overflow = self.overflow[node];
+                out[found] = CompletedFence {
+                    seq: overflow.seq,
+                    fence: overflow.fence,
+                    node: overflow.node,
+                    engine: overflow.engine,
+                    faulted: true,
+                    channel: FAULT_CHANNEL,
+                };
+                found += 1;
+                continue;
+            }
+            let record = self.pending[next_pending];
+            next_pending += 1;
             let complete = if record.channel == NO_WAIT_CHANNEL || record.channel == FAULT_CHANNEL {
                 true
             } else if usize::from(record.channel) < USERD_SLOTS as usize {
@@ -1798,7 +2508,12 @@ impl PreGspRuntime {
             } else {
                 true
             };
-            if complete {
+            let node = scheduler_node(record.node, record.engine);
+            if !complete {
+                if let Some(node) = node {
+                    node_blocked[node] = true;
+                }
+            } else if node.is_none_or(|node| !node_blocked[node]) {
                 out[found] = CompletedFence {
                     seq: record.seq,
                     fence: record.fence,
@@ -1814,7 +2529,7 @@ impl PreGspRuntime {
     }
 
     /// Removes the acknowledged sequence numbers from the pending queue,
-    /// preserving chronological order.
+    /// preserving chronological order, and clears delivered overflow latches.
     pub(crate) fn ack_completions(&mut self, seqs: &[u32]) {
         let _guard = unsafe { (&*(&raw const self.lock)).lock_raise_to_dpc() };
         let mut write = 0usize;
@@ -1826,6 +2541,11 @@ impl PreGspRuntime {
             }
         }
         self.pending_len = write as u16;
+        for overflow in &mut self.overflow {
+            if overflow.used && seqs.contains(&overflow.seq) {
+                *overflow = OverflowFence::EMPTY;
+            }
+        }
     }
 
     /// Builds the PRAMIN channel page description for a slot/table set.

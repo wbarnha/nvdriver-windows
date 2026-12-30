@@ -118,7 +118,7 @@ fn plan_from_probe_builds_gp107_publication_and_rejects_bad_inputs() {
     );
     assert!(runtime.is_empty());
     let mut unmapped = MappedBar0::unmapped();
-    runtime.unpublish(&mut unmapped);
+    runtime.unpublish(&mut unmapped).unwrap();
     assert!(runtime.is_empty());
 }
 
@@ -128,7 +128,7 @@ fn activate_retains_owner_and_reserves_only_the_driver_vram_window() {
         bar_index: 0,
         flags: 0,
         physical_address: 0x2000_0000,
-        size: 0x0080_0000,
+        size: 0x0100_0000,
     };
     let mut mapped = unsafe { MappedBar0::map(bar) }.expect("mock MmMapIoSpace allocates");
     mapped.write32(0x0002_240c, 2).unwrap();
@@ -226,18 +226,18 @@ fn activate_retains_owner_and_reserves_only_the_driver_vram_window() {
         runtime.record_root(false, 9, 0x2000_0000, 512),
         Err(StageFError::Root(2))
     );
-    let mut unmapped = MappedBar0::unmapped();
-    let released = runtime.release_root(&mut unmapped, 7).unwrap().unwrap();
+    runtime.stop_channel(&mut mapped, 7).unwrap();
+    let released = runtime.release_root(&mut mapped, 7).unwrap().unwrap();
     assert_eq!(released.channel, 1);
     assert_eq!(released.instance_fb, process.instance_fb);
     assert_eq!(runtime.owner_free_ranges(), &after_pages[..]);
     assert!(runtime.root_shim(false, 7).is_none());
-    assert_eq!(runtime.release_root(&mut unmapped, 7).unwrap(), None);
+    assert_eq!(runtime.release_root(&mut mapped, 7).unwrap(), None);
     // The freed channel slot is reused without growing the table.
     let reused = runtime.ensure_channel(false, 8).unwrap();
     assert_eq!(reused.channel, 1);
     assert!(runtime.owner_free_ranges().len() <= 2);
-    runtime.release_root(&mut unmapped, 8).unwrap();
+    runtime.release_root(&mut mapped, 8).unwrap();
     assert_eq!(runtime.owner_free_ranges(), &after_pages[..]);
 
     // A lease larger than the driver window (256 MiB reserve plus the
@@ -250,7 +250,7 @@ fn activate_retains_owner_and_reserves_only_the_driver_vram_window() {
     ));
     assert_eq!(runtime.owner_free_ranges(), &before_fail[..]);
 
-    runtime.unpublish(&mut mapped);
+    runtime.unpublish(&mut mapped).unwrap();
     assert!(runtime.is_empty());
     assert!(runtime.root_shim(true, 0).is_none());
     assert_eq!(runtime.owner_bytes(), 0);
@@ -354,7 +354,7 @@ fn channel_root_tables_share_per_root_and_bar1_userd_drives_submission() {
         bar_index: 0,
         flags: 0,
         physical_address: 0x2000_0000,
-        size: 0x0080_0000,
+        size: 0x0100_0000,
     };
     let mut mapped = unsafe { MappedBar0::map(bar) }.expect("mock MmMapIoSpace allocates");
     mapped.write32(0x0002_240c, 2).unwrap();
@@ -626,9 +626,7 @@ fn channel_root_tables_share_per_root_and_bar1_userd_drives_submission() {
 
     // Destroying the first context removes it from the runlist and clears only
     // its PTEs; the shared root table set stays for the second context.
-    runtime
-        .remove_channel_from_runlist(&mut mapped, 0x66)
-        .unwrap();
+    runtime.stop_channel(&mut mapped, 0x66).unwrap();
     assert_eq!(runtime.runlist_entries(), 4);
     let released2 = runtime.release_root(&mut mapped, 0x66).unwrap().unwrap();
     assert_eq!(released2.channel, 2);
@@ -647,9 +645,7 @@ fn channel_root_tables_share_per_root_and_bar1_userd_drives_submission() {
 
     // Destroying the last context clears the root PDE2 entry and releases the
     // table set and all per-slot pages back to the persistent owner.
-    runtime
-        .remove_channel_from_runlist(&mut mapped, 0x55)
-        .unwrap();
+    runtime.stop_channel(&mut mapped, 0x55).unwrap();
     assert_eq!(runtime.runlist_entries(), 2);
     let released1 = runtime.release_root(&mut mapped, 0x55).unwrap().unwrap();
     assert_eq!(released1.channel, 1);
@@ -657,21 +653,29 @@ fn channel_root_tables_share_per_root_and_bar1_userd_drives_submission() {
     assert!(runtime
         .root_tables()
         .iter()
-        .all(|table| !(table.used && table.root_pa == 0x2222_2000)));
-    assert_eq!(runtime.owner_free_ranges(), &after_system[..]);
+        .filter(|table| table.used && table.root_pa == 0x2222_2000)
+        .all(|table| table.retired && table.users == 0));
+    // A retired table set's pages stay owned: the old WDDM root page may
+    // still contain its PDE and is never written through a cached physical
+    // address. Channel pages and table pages are all released by unpublish.
+    assert_ne!(runtime.owner_free_ranges(), &after_system[..]);
 
-    // Releasing the system slot clears the runlist and the last root table.
-    runtime.remove_channel_from_runlist(&mut mapped, 0).unwrap();
+    // Releasing the system slot clears the runlist and retires the last table.
+    runtime.stop_channel(&mut mapped, 0).unwrap();
     assert_eq!(runtime.runlist_entries(), 0);
     assert_eq!(mapped.read32(0x2274).unwrap() & 0xfffff, 0);
     let released0 = runtime.release_root(&mut mapped, 0).unwrap().unwrap();
     assert_eq!(released0.channel, 0);
     assert!(runtime.root_entry_for_pa(0x1234_5000).is_none());
-    assert!(runtime.root_tables().iter().all(|table| !table.used));
+    assert!(runtime
+        .root_tables()
+        .iter()
+        .all(|table| !table.used || table.retired));
     assert!(runtime.roots().is_empty());
 
-    // Unpublish restores the BAR1 block and USERD base registers.
-    runtime.unpublish(&mut mapped);
+    // Unpublish restores the BAR1 block and USERD base registers and drops
+    // every retired table allocation with the persistent owner.
+    runtime.unpublish(&mut mapped).unwrap();
     assert!(runtime.is_empty());
     assert!(!runtime.bar1_bound());
     assert_eq!(mapped.read32(0x1704).unwrap(), 0);
@@ -844,7 +848,7 @@ fn bar1_host_aperture_owner_maps_unmaps_and_invalidates_big_pages() {
     );
 
     // Unpublish restores the registers and drops the BAR1 plan/owner.
-    runtime.unpublish(&mut mapped);
+    runtime.unpublish(&mut mapped).unwrap();
     assert!(runtime.is_empty());
     assert!(runtime.bar1_plan().is_empty());
     assert_eq!(mapped.read32(0x1704).unwrap(), 0);
@@ -862,7 +866,7 @@ fn pre_gsp_interrupt_wake_completes_tracked_fence_after_gp_get_advances() {
         bar_index: 0,
         flags: 0,
         physical_address: 0x2000_0000,
-        size: 0x0080_0000,
+        size: 0x0100_0000,
     };
     let mut mapped = unsafe { MappedBar0::map(bar) }.expect("mock register BAR");
     nv_win_core::gpu::MmioAccess::write32(&mut mapped, 0x0002_240c, 2);
@@ -968,7 +972,7 @@ fn pre_gsp_interrupt_wake_completes_tracked_fence_after_gp_get_advances() {
         nv_win_core::gpu::MmioAccess::read32(&mapped, 0x180),
         (1 << 12) | (1 << 24)
     );
-    runtime.unpublish(&mut mapped);
+    runtime.unpublish(&mut mapped).unwrap();
     unsafe { mapped.unmap() };
 }
 
@@ -1060,7 +1064,7 @@ fn gr_owner_retain_and_unpublish_restore_mmu_state_and_release_lease() {
         MmioAccess::write32(&mut mapped, reg + 0x000f_a000, 0xdead_beef);
     }
     let mutated = 0xdead_beefu32;
-    runtime.unpublish(&mut mapped);
+    runtime.unpublish(&mut mapped).unwrap();
     assert!(!runtime.gr_owned());
     assert!(runtime.is_empty());
     assert_eq!(MmioAccess::read32(&mapped, 0x200), 0x0000_1001);
@@ -1130,7 +1134,7 @@ fn gr_owner_retain_rejects_bad_lease_without_changing_ownership() {
     );
     assert!(!runtime.gr_owned());
     assert_eq!(runtime.owner_free_ranges(), &free_before[..]);
-    runtime.unpublish(&mut mapped);
+    runtime.unpublish(&mut mapped).unwrap();
     unsafe { mapped.unmap() };
 }
 
@@ -1278,12 +1282,16 @@ fn gr_owned_channel_clones_maps_and_releases_its_main_context() {
         .unwrap();
     assert_eq!(table0.users, 1);
 
-    // Releasing the last context drops the root PDE2 entry and both table
-    // blocks plus the first context lease, restoring the post-retain ranges.
+    // Releasing the last context retires the table set and returns the first
+    // context lease; the retired table pages stay held until unpublish.
     runtime.release_root(&mut mapped, 0x42).unwrap();
-    assert!(runtime.root_tables().iter().all(|table| !table.used));
-    assert_eq!(runtime.owner_free_ranges(), &after_gr[..]);
-    runtime.unpublish(&mut mapped);
+    assert!(runtime
+        .root_tables()
+        .iter()
+        .all(|table| !table.used || table.retired));
+    // The retired table/aux pages remain held; the channel MAIN lease returned.
+    assert_ne!(runtime.owner_free_ranges(), &after_gr[..]);
+    runtime.unpublish(&mut mapped).unwrap();
     assert!(runtime.is_empty());
     unsafe { mapped.unmap() };
 }
@@ -1429,7 +1437,7 @@ fn flush_tlb_root_prefers_attached_channel_pdbs_and_falls_back_globally() {
     );
     assert_eq!(trace.count, 0);
 
-    runtime.unpublish(&mut mapped);
+    runtime.unpublish(&mut mapped).unwrap();
     trace.reset();
     assert_eq!(
         runtime.flush_tlb_root(&mut trace, 0x1234_5000),
@@ -1437,4 +1445,324 @@ fn flush_tlb_root_prefers_attached_channel_pdbs_and_falls_back_globally() {
     );
     assert_eq!(trace.count, 0);
     unsafe { mapped.unmap() };
+}
+
+fn published_runtime(bar_size: u64) -> (PreGspRuntime, MappedBar0) {
+    let bar = PciResourceBar {
+        bar_index: 0,
+        flags: 0,
+        physical_address: 0x2000_0000,
+        size: bar_size,
+    };
+    let mut mapped = unsafe { MappedBar0::map(bar) }.expect("mock register BAR");
+    mapped.write32(0x0002_240c, 2).unwrap();
+    mapped.write32(0x0010_0ce0, 0x2b).unwrap();
+    mapped.write32(0x0012_006c, 2).unwrap();
+    mapped.write32(0x0010_0cd0, 7).unwrap();
+    mapped.write32(0x0010_0cd4, 5).unwrap();
+    let (plan, owner) = PreGspRuntime::prepare_owned(
+        &mut mapped,
+        256 << 20,
+        16 << 30,
+        None,
+        wddm_plan::GP107_RESERVED_BYTES,
+    )
+    .expect("posted 4 GiB card plans publication");
+    let mut runtime = PreGspRuntime::default();
+    runtime.activate(plan, owner).unwrap();
+    mapped.write32(0x0010_0c80, 0x0020_8001).unwrap();
+    (runtime, mapped)
+}
+
+fn runtime_with_bound_system_channel(root_pa: u64) -> (PreGspRuntime, MappedBar0) {
+    let (mut runtime, mut mapped) = published_runtime(0x0100_0000);
+    let tables = runtime.attach_root(&mut mapped, 0, root_pa, 512).unwrap();
+    let system = runtime.root_for_handle(0).unwrap();
+    let pages = PreGspRuntime::channel_pages(&system, tables);
+    crate::pascal_mmu::write_root_shim(&mut mapped, system.shim_fb, root_pa).unwrap();
+    crate::pascal_mmu::write_channel(&mut mapped, &pages).unwrap();
+    runtime.record_root(true, 0, root_pa, 512).unwrap();
+    runtime
+        .bind_bar1(&mut mapped, 0x5000_0000, 256 << 20)
+        .unwrap();
+    (runtime, mapped)
+}
+
+#[test]
+fn unpublish_retains_gpu_memory_when_a_channel_cannot_stop_and_retries() {
+    use nv_win_core::gpu::MmioAccess;
+    let (mut runtime, mut mapped) = runtime_with_bound_system_channel(0x1234_5000);
+    let owner_bytes = runtime.owner_bytes();
+    let owner_ranges = runtime.owner_free_ranges().to_vec();
+    let slot = runtime.root_for_handle(0).unwrap();
+    let shim = slot.shim_fb;
+
+    // The runlist update never leaves the pending state, so the bound
+    // channel cannot be proved off and teardown must hold every resource.
+    MmioAccess::write32(&mut mapped, 0x2284, 0x0010_0000);
+    assert_eq!(runtime.unpublish(&mut mapped), Err(StageFError::Runlist(3)));
+    assert!(runtime.published);
+    assert_eq!(runtime.owner_bytes(), owner_bytes);
+    assert_eq!(runtime.owner_free_ranges(), &owner_ranges[..]);
+    assert_eq!(runtime.owner_bytes(), owner_bytes);
+    assert!(runtime.bar1_bound());
+    assert!(runtime.bar1_window_word(0).is_some());
+    assert_eq!(runtime.root_shim(true, 0), Some(shim));
+    let held = runtime.root_for_handle(0).unwrap();
+    assert!(held.used && held.bound);
+
+    // Clearing the condition allows the retry to complete and release.
+    MmioAccess::write32(&mut mapped, 0x2284, 0);
+    runtime.unpublish(&mut mapped).unwrap();
+    assert!(runtime.is_empty());
+    assert_eq!(runtime.owner_bytes(), 0);
+    assert!(!runtime.bar1_bound());
+    assert_eq!(MmioAccess::read32(&mapped, 0x0080_0008), 0);
+    assert_eq!(MmioAccess::read32(&mapped, 0x1704), 0);
+    assert_eq!(MmioAccess::read32(&mapped, 0x2254), 0);
+    unsafe { mapped.unmap() };
+}
+
+#[test]
+fn unpublish_refuses_a_busy_ccsr_channel_and_surprise_removal_abandons() {
+    use nv_win_core::gpu::MmioAccess;
+    let (mut runtime, mut mapped) = runtime_with_bound_system_channel(0x1234_5000);
+    let owner_ranges = runtime.owner_free_ranges().to_vec();
+    // System channel 0 CCSR status: busy/loaded in state 1.
+    MmioAccess::write32(&mut mapped, 0x0080_0004, 0x1100_0001);
+    assert_eq!(runtime.unpublish(&mut mapped), Err(StageFError::Root(6)));
+    assert!(runtime.published);
+    assert_eq!(runtime.owner_free_ranges(), &owner_ranges[..]);
+    assert!(runtime.bar1_bound());
+    let slot = runtime.root_for_handle(0).unwrap();
+    assert!(slot.used && slot.bound && slot.enabled);
+
+    // Surprise removal has no hardware to stop: abandon software state without
+    // consulting the busy CCSR status.
+    runtime.abandon_after_surprise_removal();
+    assert!(runtime.is_empty());
+    assert_eq!(runtime.owner_bytes(), 0);
+    assert!(!runtime.bar1_bound());
+    unsafe { mapped.unmap() };
+}
+
+#[test]
+fn root_moves_never_touch_old_wddm_roots_and_reuse_fresh_tables() {
+    crate::host::keep_io_pages();
+    let (mut runtime, mut mapped) = published_runtime(0x0100_0000);
+    runtime.ensure_channel(false, 0x42).unwrap();
+    let first_table = runtime
+        .attach_root(&mut mapped, 0x42, 0x1111_1000, 512)
+        .unwrap();
+    let first_pde = crate::host::io_page_word(0x1111_1000, 3);
+    assert_ne!(first_pde, 0);
+
+    // Simulate VidMm freeing/reusing the old root page after the callback.
+    let old_root =
+        unsafe { crate::nt::MmMapIoSpaceEx(0x1111_1000, 0x1000, crate::nt::PAGE_READWRITE) };
+    assert!(!old_root.is_null());
+    unsafe {
+        old_root
+            .cast::<u64>()
+            .add(3)
+            .write_volatile(0xdead_beef_dead_beef);
+        old_root
+            .cast::<u64>()
+            .add(5)
+            .write_volatile(0xfeed_face_feed_face);
+    }
+    unsafe { crate::nt::MmUnmapIoSpace(old_root, 0x1000) };
+
+    // Move to a different root. The old physical page is neither mapped nor
+    // written, and the old table set is retired instead of freed/reused.
+    let second_table = runtime
+        .attach_root(&mut mapped, 0x42, 0x2222_2000, 512)
+        .unwrap();
+    assert_ne!(second_table, first_table);
+    assert_eq!(
+        crate::host::io_page_word(0x1111_1000, 3),
+        0xdead_beef_dead_beef
+    );
+    assert_eq!(
+        crate::host::io_page_word(0x1111_1000, 5),
+        0xfeed_face_feed_face
+    );
+    assert_ne!(crate::host::io_page_word(0x2222_2000, 3), 0);
+    assert_eq!(runtime.root_entry_for_pa(0x1111_1000), None);
+    assert_eq!(
+        runtime.root_entry_for_pa(0x2222_2000),
+        Some(crate::host::io_page_word(0x2222_2000, 3))
+    );
+    let first = runtime
+        .root_tables()
+        .iter()
+        .find(|table| table.tables_fb == first_table)
+        .copied()
+        .unwrap();
+    assert!(first.used && first.retired && first.users == 0 && first.live_users == 0);
+
+    // Reuse of that physical root address for a new allocation must allocate a
+    // fresh table set, never match or rewrite the retired one.
+    let third_table = runtime
+        .attach_root(&mut mapped, 0x42, 0x1111_1000, 512)
+        .unwrap();
+    assert_ne!(third_table, first_table);
+    let third_pde = crate::host::io_page_word(0x1111_1000, 3);
+    assert_ne!(third_pde, 0);
+    assert_ne!(third_pde, first_pde);
+    assert_eq!(runtime.root_entry_for_pa(0x1111_1000), Some(third_pde));
+
+    // Releasing the context never maps/clears the WDDM root either; its
+    // retired table pages remain owned until unpublish drops the owner.
+    runtime.release_root(&mut mapped, 0x42).unwrap().unwrap();
+    assert_eq!(crate::host::io_page_word(0x1111_1000, 3), third_pde);
+    assert_eq!(runtime.root_entry_for_pa(0x1111_1000), None);
+    assert!(runtime
+        .root_tables()
+        .iter()
+        .all(|table| !table.used || table.retired));
+    assert!(runtime
+        .root_tables()
+        .iter()
+        .any(|table| { table.used && table.retired && table.tables_fb == first_table }));
+    runtime.unpublish(&mut mapped).unwrap();
+    assert!(runtime.is_empty());
+    unsafe { mapped.unmap() };
+}
+
+#[test]
+fn root_attach_mapping_failure_leaves_the_existing_root_and_table_intact() {
+    let (mut runtime, mut mapped) = published_runtime(0x0100_0000);
+    runtime.ensure_channel(false, 0x42).unwrap();
+    let first = runtime
+        .attach_root(&mut mapped, 0x42, 0x1111_1000, 512)
+        .unwrap();
+    let before = runtime.root_for_handle(0x42).unwrap();
+    let ranges = runtime.owner_free_ranges().to_vec();
+    let entries_before = runtime
+        .root_tables()
+        .iter()
+        .filter(|table| table.used)
+        .count();
+
+    // RootPage::map fails: the old root/table and slot remain untouched.
+    crate::host::fail_next_allocation();
+    assert_eq!(
+        runtime.attach_root(&mut mapped, 0x42, 0x2222_2000, 512),
+        Err(StageFError::Root(5))
+    );
+    let after = runtime.root_for_handle(0x42).unwrap();
+    assert_eq!(after.root_pa, 0x1111_1000);
+    assert_eq!(after.tables_fb, first);
+    assert_eq!(before, after);
+    assert_eq!(runtime.owner_free_ranges(), &ranges[..]);
+    assert_eq!(
+        runtime
+            .root_tables()
+            .iter()
+            .filter(|table| table.used)
+            .count(),
+        entries_before
+    );
+    assert!(runtime.root_entry_for_pa(0x1111_1000).is_some());
+    runtime.unpublish(&mut mapped).unwrap();
+    unsafe { mapped.unmap() };
+}
+
+#[test]
+fn quarantined_channel_root_is_not_reused_for_a_reused_physical_address() {
+    crate::host::keep_io_pages();
+    let (mut runtime, mut mapped) = published_runtime(0x0100_0000);
+    runtime.ensure_channel(false, 0x42).unwrap();
+    let old_table = runtime
+        .attach_root(&mut mapped, 0x42, 0x1111_1000, 512)
+        .unwrap();
+    runtime.record_root(false, 0x42, 0x1111_1000, 512).unwrap();
+    let old_pde = crate::host::io_page_word(0x1111_1000, 3);
+
+    // DestroyContext could not stop the channel: keep the slot but retire its
+    // root ownership so a new allocation at the same PA installs a new table.
+    runtime.quarantine_channel(0x42);
+    let orphaned = runtime.root_for_handle(0x42).unwrap();
+    assert!(orphaned.used && orphaned.bound && orphaned.orphaned);
+    assert_eq!(runtime.root_entry_for_pa(0x1111_1000), None);
+    let table = runtime
+        .root_tables()
+        .iter()
+        .find(|table| table.tables_fb == old_table)
+        .copied()
+        .unwrap();
+    assert!(table.used && table.retired && table.users == 1 && table.live_users == 0);
+
+    runtime.ensure_channel(false, 0x43).unwrap();
+    let new_table = runtime
+        .attach_root(&mut mapped, 0x43, 0x1111_1000, 512)
+        .unwrap();
+    assert_ne!(new_table, old_table);
+    let new_pde = crate::host::io_page_word(0x1111_1000, 3);
+    assert_ne!(new_pde, 0);
+    assert_ne!(new_pde, old_pde);
+    assert_eq!(runtime.root_entry_for_pa(0x1111_1000), Some(new_pde));
+    // The orphaned slot's pages and table are still held.
+    assert_eq!(runtime.root_shim(false, 0x42), Some(orphaned.shim_fb));
+    runtime.unpublish(&mut mapped).unwrap();
+    assert!(runtime.is_empty());
+    unsafe { mapped.unmap() };
+}
+
+#[test]
+fn overflow_latch_is_reported_in_sequence_order_with_surrounding_records() {
+    let (mut runtime, mut mapped) = published_runtime(0x0100_0000);
+    runtime.submit_failed_command(10, 3, 0).unwrap();
+    runtime.submit_failed_command(11, 3, 0).unwrap();
+    assert!(runtime.record_overflow_fault(12, 3, 0));
+    runtime.submit_failed_command(13, 3, 0).unwrap();
+
+    let mut out = [CompletedFence::EMPTY; 8];
+    assert_eq!(runtime.poll_completions(&mut mapped, &mut out).unwrap(), 4);
+    assert_eq!(
+        [out[0].fence, out[1].fence, out[2].fence, out[3].fence],
+        [10, 11, 12, 13]
+    );
+    assert!(out[2].faulted);
+    let seqs = [out[0].seq, out[1].seq, out[2].seq, out[3].seq];
+    runtime.ack_completions(&seqs);
+    assert_eq!(runtime.pending_count(), 0);
+    assert!(!runtime.overflow_pending());
+    assert_eq!(runtime.poll_completions(&mut mapped, &mut out).unwrap(), 0);
+
+    // Repeated overflows on one node coalesce to the newest faulted fence.
+    assert!(runtime.record_overflow_fault(20, 3, 0));
+    assert!(runtime.record_overflow_fault(21, 3, 0));
+    assert_eq!(runtime.poll_completions(&mut mapped, &mut out).unwrap(), 1);
+    assert_eq!((out[0].fence, out[0].faulted), (21, true));
+    let seq = [out[0].seq];
+    runtime.ack_completions(&seq);
+    assert!(!runtime.overflow_pending());
+    runtime.unpublish(&mut mapped).unwrap();
+    unsafe { mapped.unmap() };
+}
+
+#[test]
+fn advance_fence_orders_across_u32_wraparound() {
+    use core::sync::atomic::{AtomicU32, Ordering};
+    // A first completion near u32::MAX is accepted from the initial zero.
+    let fresh = AtomicU32::new(0);
+    crate::stage_f::advance_fence(&fresh, 0xffff_fffe);
+    assert_eq!(fresh.load(Ordering::Acquire), 0xffff_fffe);
+    let cell = AtomicU32::new(0xffff_fffe);
+    crate::stage_f::advance_fence(&cell, 0xffff_ffff);
+    assert_eq!(cell.load(Ordering::Acquire), 0xffff_ffff);
+    crate::stage_f::advance_fence(&cell, 0);
+    assert_eq!(cell.load(Ordering::Acquire), 0);
+    crate::stage_f::advance_fence(&cell, 1);
+    assert_eq!(cell.load(Ordering::Acquire), 1);
+    // Older fence values, including ones just below the wrap point, never
+    // move the cursor backwards.
+    crate::stage_f::advance_fence(&cell, 0xffff_ffff);
+    assert_eq!(cell.load(Ordering::Acquire), 1);
+    crate::stage_f::advance_fence(&cell, 1);
+    assert_eq!(cell.load(Ordering::Acquire), 1);
+    crate::stage_f::advance_fence(&cell, 2);
+    assert_eq!(cell.load(Ordering::Acquire), 2);
 }
