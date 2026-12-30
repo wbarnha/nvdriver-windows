@@ -257,7 +257,10 @@ $r = Test-NvDriverInstallState -BoundDevices @($code43) -PnpExit 0 -AllowExpecte
 Assert-Eq $r.Outcome 'ExpectedCode43' 'expected-code43-exit-0'
 Assert-Eq $r.Code43Devices.Count 1 'expected-code43-device-count'
 Assert-Eq $r.FailedDevices.Count 0 'expected-code43-failed-count'
-Assert-Eq (Test-NvDriverInstallState -BoundDevices @($code43) -PnpExit 3010 -AllowExpectedCode43).Outcome 'RebootRequired' 'expected-code43-exit-3010'
+Assert-Eq $r.RestartPending $false 'expected-code43-exit-0-restart'
+$r = Test-NvDriverInstallState -BoundDevices @($code43) -PnpExit 3010 -AllowExpectedCode43
+Assert-Eq $r.Outcome 'ExpectedCode43' 'expected-code43-exit-3010'
+Assert-Eq $r.RestartPending $true 'expected-code43-exit-3010-restart'
 Assert-Eq (Test-NvDriverInstallState -BoundDevices @($code52) -PnpExit 0 -AllowExpectedCode43).Outcome 'Failed' 'expected-code43-reject-code52'
 Assert-Eq (Test-NvDriverInstallState -BoundDevices @($degraded) -PnpExit 0 -AllowExpectedCode43).Outcome 'Failed' 'expected-code43-reject-degraded'
 $r = Test-NvDriverInstallState -BoundDevices @($okGpu, $code43) -PnpExit 0 -AllowExpectedCode43
@@ -277,4 +280,79 @@ Assert-Eq $r.Outcome 'ExpectedCode43' 'wait-expected-code43'
 Assert-Eq $script:calls 1 'wait-expected-code43-calls'
 Assert-Eq $script:sleeps 0 'wait-expected-code43-sleeps'
 
-Write-Host 'PASS install_driver bind/start, retry, package-binding, expected-Code43 and absent-GPU tests (25 cases)'
+# 26. UMD paths are written only for GPUs that started or wait for a restart, on the package
+# just installed. The registry is mocked: what would be written is recorded, nothing is.
+& {
+    function Get-ChildItem {
+        [CmdletBinding()] param([Parameter(Position = 0)]$Path)
+        [pscustomobject]@{ PSChildName = '0000'; PSPath = 'mock:\0000' }
+        [pscustomobject]@{ PSChildName = '0001'; PSPath = 'mock:\0001' }
+        [pscustomobject]@{ PSChildName = 'Properties'; PSPath = 'mock:\Properties' }
+    }
+    function Get-ItemProperty {
+        [CmdletBinding()] param([Parameter(Position = 0)]$Path)
+        # Key 0001 belongs to another vendor's adapter.
+        $provider = if ($Path -eq 'mock:\0001') { 'Other vendor' } else { 'nvdriver' }
+        [pscustomobject]@{ InfPath = 'oem12.inf'; DriverDesc = 'GPU'; ProviderName = $provider }
+    }
+    $writes = [System.Collections.ArrayList]::new()
+    function Set-NvUmdRegistryValues {
+        param($KeyPath, $UmdDir)
+        [void]$writes.Add($KeyPath)
+        [pscustomobject]@{ Name = 'UserModeDriverName' }
+    }
+    function Set-ItemProperty { [void]$writes.Add('Set-ItemProperty') }
+    function Remove-ItemProperty { [void]$writes.Add('Remove-ItemProperty') }
+
+    function New-WiringGpu {
+        param([int]$Code = 0, [string]$Inf = 'oem12.inf', [string]$Status = '')
+        if (-not $Status) { $Status = if ($Code) { 'Error' } else { 'OK' } }
+        [pscustomobject]@{ Name = 'NVIDIA GPU'; InstanceId = "PCI\VEN_10DE&DEV_1C8D\$Code$Inf"; Status = $Status
+                           ProblemCode = $Code; InfName = $Inf; DriverVersion = '' }
+    }
+    $ok = New-WiringGpu
+    $c43 = New-WiringGpu -Code 43
+    $c14 = New-WiringGpu -Code 14
+    foreach ($case in @(
+        @{ Label = 'healthy'; Gpus = @($ok); Exit = 0; Outcome = 'Started'; Restart = $false; Wired = $true }
+        @{ Label = 'healthy-3010'; Gpus = @($ok); Exit = 3010; Outcome = 'RebootRequired'; Restart = $true; Wired = $true }
+        @{ Label = 'code14'; Gpus = @($c14); Exit = 0; Outcome = 'RebootRequired'; Restart = $true; Wired = $true }
+        @{ Label = 'code43'; Gpus = @($c43); Exit = 0; Outcome = 'ExpectedCode43'; Restart = $false; Wired = $false }
+        @{ Label = 'code43-3010'; Gpus = @($c43); Exit = 3010; Outcome = 'ExpectedCode43'; Restart = $true; Wired = $false }
+        @{ Label = 'code43-code14'; Gpus = @($c43, $c14); Exit = 0; Outcome = 'ExpectedCode43'; Restart = $true; Wired = $false }
+        @{ Label = 'mixed'; Gpus = @($ok, $c43); Exit = 0; Outcome = 'ExpectedCode43'; Restart = $false; Wired = $false }
+        @{ Label = 'mixed-3010'; Gpus = @($ok, $c43); Exit = 3010; Outcome = 'ExpectedCode43'; Restart = $true; Wired = $false }
+        @{ Label = 'code52'; Gpus = @(New-WiringGpu -Code 52); Exit = 0; Outcome = 'Failed'; Restart = $false; Wired = $false }
+        @{ Label = 'code43-code52-3010'; Gpus = @($c43, (New-WiringGpu -Code 52)); Exit = 3010; Outcome = 'Failed'; Restart = $true; Wired = $false }
+        @{ Label = 'code10'; Gpus = @(New-WiringGpu -Code 10); Exit = 3010; Outcome = 'Failed'; Restart = $true; Wired = $false }
+        @{ Label = 'degraded'; Gpus = @(New-WiringGpu -Status 'Degraded'); Exit = 3010; Outcome = 'Failed'; Restart = $true; Wired = $false }
+        @{ Label = 'none'; Gpus = @(); Exit = 3010; Outcome = 'NoBoundDevice'; Restart = $true; Wired = $false }
+        @{ Label = 'other-package-3010'; Gpus = @(New-WiringGpu -Inf 'oem11.inf'); Exit = 3010; Outcome = 'RebootRequired'; Restart = $true; Wired = $false }
+        @{ Label = 'unknown-package'; Gpus = @(New-WiringGpu -Inf ' '); Exit = 0; Outcome = 'Started'; Restart = $false; Wired = $false }
+        @{ Label = 'code43-other-package-3010'; Gpus = @(New-WiringGpu -Code 43 -Inf 'oem11.inf'); Exit = 3010; Outcome = 'ExpectedCode43'; Restart = $true; Wired = $false }
+        @{ Label = 'code43-unknown-package'; Gpus = @(New-WiringGpu -Code 43 -Inf ' '); Exit = 0; Outcome = 'ExpectedCode43'; Restart = $false; Wired = $false }
+    )) {
+        $writes.Clear()
+        $state = Test-NvDriverInstallState -BoundDevices $case.Gpus -PnpExit $case.Exit -AllowExpectedCode43
+        $binding = Test-NvDriverPackageBinding -BoundDevices $case.Gpus -PublishedInf 'oem12.inf' -PackageVersion ''
+        Assert-Eq $state.Outcome $case.Outcome "wiring-$($case.Label)-outcome"
+        Assert-Eq $state.RestartPending $case.Restart "wiring-$($case.Label)-restart"
+        $rows = @(Set-NvAdapterUmdPaths -InstallState $state -Binding $binding -UmdDir 'mock:\umd')
+        $want = if ($case.Wired) { 'mock:\0000' } else { '' }
+        Assert-Eq ($writes -join ',') $want "wiring-$($case.Label)-writes"
+        Assert-Eq $rows.Count ([int]$case.Wired) "wiring-$($case.Label)-rows"
+    }
+}
+
+# 27. install_driver.ps1 has no other way to the registry than the guarded function.
+$tokens = $null
+$parseErrors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot 'install_driver.ps1'), [ref]$tokens, [ref]$parseErrors)
+Assert-Eq $parseErrors.Count 0 'installer-parses'
+$commands = @($ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.CommandAst] }, $true) | ForEach-Object { $_.GetCommandName() })
+Assert-Eq (@($commands | Where-Object { $_ -eq 'Set-NvAdapterUmdPaths' }).Count) 1 'installer-guarded-wiring'
+foreach ($name in 'Set-NvUmdRegistryValues', 'Set-ItemProperty', 'New-ItemProperty', 'Remove-ItemProperty') {
+    Assert-Eq ($commands -contains $name) $false "installer-no-direct-$name"
+}
+
+Write-Host 'PASS install_driver bind/start, retry, package-binding, expected-Code43, UMD-wiring and absent-GPU tests (27 cases)'

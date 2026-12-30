@@ -155,6 +155,8 @@ function Set-NvUmdRegistryValues {
 # returned 0 or 3010 so hot-switches and bootguard rollbacks do not false-fail.
 # Code 43 is the expected Phase 1 fail-closed start result for the pre-GSP Pascal path; the
 # switch keeps it terminal without accepting any other problem code.
+# RestartPending is reported next to the outcome: a restart that is still owed (pnputil 3010 or
+# a Code 14 device) must not hide that a GPU is in Code 43.
 function Test-NvDriverInstallState {
     [CmdletBinding()]
     param(
@@ -167,6 +169,7 @@ function Test-NvDriverInstallState {
     if ($bound.Count -eq 0) {
         return [pscustomobject]@{
             Outcome        = 'NoBoundDevice'
+            RestartPending = ($PnpExit -eq 3010)
             BoundDevices   = @()
             StartedDevices = @()
             RebootDevices  = @()
@@ -184,18 +187,20 @@ function Test-NvDriverInstallState {
         -not ($AllowExpectedCode43 -and [int]$_.ProblemCode -eq 43)
     })
 
+    $restartPending = $reboot.Count -gt 0 -or $PnpExit -eq 3010
     $outcome = if ($failed.Count -gt 0) {
         'Failed'
-    } elseif ($reboot.Count -gt 0 -or $PnpExit -eq 3010) {
-        'RebootRequired'
-    } elseif ($AllowExpectedCode43 -and $code43.Count -gt 0) {
+    } elseif ($code43.Count -gt 0) {
         'ExpectedCode43'
+    } elseif ($restartPending) {
+        'RebootRequired'
     } else {
         'Started'
     }
 
     return [pscustomobject]@{
         Outcome        = $outcome
+        RestartPending = $restartPending
         BoundDevices   = $bound
         StartedDevices = $started
         RebootDevices  = $reboot
@@ -368,3 +373,43 @@ function Test-NvDriverPackageBinding {
     }
 }
 
+# Whether install_driver.ps1 may write UMD paths to the display class keys. Applications then
+# load the UMDs against the adapter, so every bound GPU must have started or wait only for a
+# restart, and at least one must be known to be on the package just installed.
+function Test-NvUmdWiringAllowed {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]$InstallState,
+        [Parameter(Mandatory = $true)]$Binding
+    )
+
+    return (@('Started', 'RebootRequired') -contains $InstallState.Outcome) -and
+        @($InstallState.Code43Devices).Count -eq 0 -and
+        @($InstallState.FailedDevices).Count -eq 0 -and
+        @($Binding.MatchedDevices).Count -gt 0
+}
+
+# The only path from install_driver.ps1 to the registry: writes the UMD contract to the class
+# key of every nvdriver adapter, or to none when Test-NvUmdWiringAllowed refuses. Returns one
+# row (Key, Names) per key written.
+function Set-NvAdapterUmdPaths {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]$InstallState,
+        [Parameter(Mandatory = $true)]$Binding,
+        [Parameter(Mandatory = $true)][string]$UmdDir
+    )
+
+    if (-not (Test-NvUmdWiringAllowed -InstallState $InstallState -Binding $Binding)) { return }
+    $classRoot = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}'
+    $subkeys = Get-ChildItem $classRoot -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -match '^\d{4}$' }
+    foreach ($sk in $subkeys) {
+        $props = Get-ItemProperty $sk.PSPath -ErrorAction SilentlyContinue
+        if ($props.InfPath -and ($props.DriverDesc -match 'nvdriver' -or $props.ProviderName -match 'nvdriver')) {
+            # Direct3D, Vulkan, OpenGL and OpenCL for 64- and 32-bit clients, all from the
+            # same package; stale paths left on the key by an earlier package are removed.
+            $wired = Set-NvUmdRegistryValues -KeyPath $sk.PSPath -UmdDir $UmdDir
+            [pscustomobject]@{ Key = $sk.PSChildName; Names = @($wired | ForEach-Object Name) }
+        }
+    }
+}
