@@ -1081,6 +1081,14 @@ impl PreGspRuntime {
         true
     }
 
+    /// Adapter-wide recovery of a removed device: nothing is left that could
+    /// read or write memory, so only the software records are ended.
+    pub(crate) fn end_removed(&mut self, commit: impl FnOnce(&NewestFences) -> bool) {
+        let _guard = unsafe { (&*(&raw const self.lock)).lock_raise_to_dpc() };
+        commit(&self.newest_fences_locked());
+        self.pending_len = 0;
+    }
+
     fn newest_fences_locked(&self) -> NewestFences {
         let mut newest = [None; SCHEDULER_NODES as usize];
         for record in &self.pending[..usize::from(self.pending_len)] {

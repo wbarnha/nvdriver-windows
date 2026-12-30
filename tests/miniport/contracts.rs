@@ -11948,6 +11948,12 @@ fn admin_caps_v1_translates_live_gsp_and_dxgk_escapes() {
     });
 }
 
+/// As StartDevice does once BAR0 is mapped.
+fn pre_gsp_bind_presence(ctx: &mut WddmAdapterContext) {
+    let presence = unsafe { crate::pci::Presence::of(&raw const ctx.surprise_removed) };
+    ctx.bar0_map.bind_presence(presence);
+}
+
 /// Published pre-GSP adapter with context 0x55 (channel 1, node 3) running on
 /// the WDDM root `0x2222_2000`. Root pages keep their contents across maps.
 fn pre_gsp_running_context(ctx: &mut WddmAdapterContext) -> *mut WddmContextWrapper {
@@ -11962,6 +11968,7 @@ fn pre_gsp_running_context(ctx: &mut WddmAdapterContext) -> *mut WddmContextWrap
         size: 0x0100_0000,
     };
     ctx.bar0_map = unsafe { MappedBar0::map(bar) }.expect("mock BAR0");
+    pre_gsp_bind_presence(ctx);
     MmioAccess::write32(&mut ctx.bar0_map, 0x0010_0c80, 0x0020_8001);
     MmioAccess::write32(&mut ctx.bar0_map, 0x0080_000c, 0x0000_0001);
     ctx.pre_gsp
@@ -13228,5 +13235,236 @@ fn pre_gsp_malformed_ranges_and_unreadable_channels_still_deliver_faults() {
             assert_eq!(trace.packets.len(), 1);
         }
         unsafe { ctx.bar0_map.unmap() };
+    });
+}
+
+/// Two contexts, one fence finished and one unfinished on node 3, one
+/// waiting on node 4, a preemption requested, and the interrupts enabled.
+fn pre_gsp_busy_adapter(
+    ctx: &mut WddmAdapterContext,
+    trace: &mut InterruptTrace,
+) -> [*mut WddmContextWrapper; 2] {
+    use nv_win_core::gpu::gp102_nonstall::{Routing, MAX_LCE};
+    let contexts = pre_gsp_two_nodes(ctx, trace);
+    unsafe { ctx.pregsp_intr.open() };
+    let mut ce_bit = [u32::MAX; MAX_LCE];
+    ce_bit[0] = 5;
+    let rearm = nv_win_core::gpu::pre_gsp::intr_plan::Rearm::Msi;
+    ctx.pregsp_intr
+        .configure(Routing { gr_bit: 12, ce_bit }, rearm)
+        .unwrap();
+    ctx.pregsp_intr.arm();
+    unsafe { pre_gsp_intr_switch(from_mut(ctx), PreGspIntrSwitch::Enable) };
+    assert!(ctx.pregsp_intr.live());
+    pre_gsp_submit(ctx, contexts[0], 11, 16);
+    pre_gsp_submit(ctx, contexts[0], 12, 16);
+    pre_gsp_submit_on(ctx, contexts[1], 4, 21, 16);
+    pre_gsp_preempt(ctx, 77);
+    pre_gsp_consume(ctx, 1);
+    contexts
+}
+
+fn device_accesses() -> u64 {
+    crate::host::DEVICE_ACCESSES.get()
+}
+
+fn pre_gsp_surprise(ctx: &mut WddmAdapterContext) {
+    assert_eq!(
+        unsafe { dxgk_ddi_notify_surprise_removal(from_mut(ctx).cast(), 0) },
+        0
+    );
+}
+
+fn pre_gsp_flush_tlb(ctx: &mut WddmAdapterContext) -> NtStatusRaw {
+    let mut page = PagingBytes([0; 1024]);
+    let mut data = [0u8; paging::PRIVATE_SIZE];
+    let mut system = context(ctx);
+    system.policy.class = 0;
+    system.node_ordinal = nv_win_core::wddm_state::PAGING_NODE;
+    let mut q = build_args(&mut page, &mut data, &mut system, 12);
+    let flush = unsafe { &mut *q.payload.as_mut_ptr().cast::<DxgkBuildPagingFlushTlb>() };
+    flush.root_segment_offset = 0x2222_2000;
+    flush.end_virtual_address = 0x1ffff;
+    build_paging_callback(ctx, &mut q)
+}
+
+#[test]
+fn pre_gsp_surprise_removal_ends_every_hardware_access() {
+    with_adapter(|ctx| {
+        let mut trace = InterruptTrace::default();
+        let [raw, other] = pre_gsp_busy_adapter(ctx, &mut trace);
+        let before = device_accesses();
+        assert_ne!(before, 0);
+        pre_gsp_surprise(ctx);
+        // The interrupt state is withdrawn without a mask or an acknowledge,
+        // and no later enable is accepted.
+        assert!(!ctx.pregsp_intr.live() && !ctx.pregsp_intr.ready());
+        assert!(ctx.pregsp_intr.closed() && !ctx.pregsp_intr.armed());
+        let adapter = from_mut(ctx);
+        for op in [
+            PreGspIntrSwitch::Enable,
+            PreGspIntrSwitch::Rearm,
+            PreGspIntrSwitch::Mask,
+        ] {
+            unsafe { pre_gsp_intr_switch(adapter, op) };
+        }
+        assert_eq!(unsafe { dxgk_ddi_interrupt_routine(adapter.cast(), 0) }, 0);
+        invoke_dpc(ctx);
+
+        // Submissions succeed without a record, and nothing is notified.
+        let records = ctx.pre_gsp.pending_count();
+        pre_gsp_submit(ctx, raw, 13, 16);
+        assert_eq!(ctx.pre_gsp.pending_count(), records);
+        assert!(!unsafe { service_pre_gsp_completions(ctx) });
+        assert_eq!(ctx.pre_gsp.pending_count(), records);
+        assert!(trace.packets.is_empty());
+
+        // A paging failure would be a bugcheck.
+        assert_eq!(pre_gsp_flush_tlb(ctx), 0);
+        pre_gsp_set_root(ctx, raw, 0x3333_3000);
+        assert!(!pre_gsp_slot(ctx, 0x55).accepting);
+
+        // The engine does not respond, its reset is refused, and the adapter
+        // reset ends every fence, without a notification.
+        assert_eq!(pre_gsp_engine_status(ctx, 3, 1), 0);
+        assert_eq!(pre_gsp_reset_engine(ctx, 3), PRE_GSP_REFUSED);
+        assert_eq!(unsafe { reset_from_timeout(from_mut(ctx).cast()) }, 0);
+        assert_eq!(pre_gsp_lane(ctx, 3), (13, 13));
+        assert_eq!(pre_gsp_lane(ctx, 4), (21, 21));
+        assert_eq!(ctx.pre_gsp.pending_count(), 0);
+        assert!(trace.packets.is_empty());
+
+        // Software cleanup only, and it can be repeated.
+        for raw in [raw, other] {
+            assert_eq!(unsafe { dxgk_ddi_destroy_context(raw.cast()) }, 0);
+        }
+        for _ in 0..2 {
+            pre_gsp_surprise(ctx);
+            assert_eq!(unsafe { dxgk_ddi_stop_device(from_mut(ctx).cast()) }, 0);
+            assert!(ctx.pre_gsp.is_empty() && !ctx.bar0_map.contains32(0));
+        }
+        assert_eq!(device_accesses(), before);
+    });
+}
+
+#[test]
+fn pre_gsp_removal_at_any_access_stops_the_operation_there() {
+    type Op = fn(&mut WddmAdapterContext, [*mut WddmContextWrapper; 2]);
+    let ops: [(&str, Op); 10] = [
+        ("submit", |ctx, [raw, _]| pre_gsp_submit(ctx, raw, 13, 16)),
+        ("service", |ctx, _| {
+            unsafe { service_pre_gsp_completions(ctx) };
+        }),
+        ("root", |ctx, [raw, _]| {
+            pre_gsp_consume(ctx, 2);
+            pre_gsp_set_root(ctx, raw, 0x3333_3000);
+        }),
+        ("destroy", |ctx, [raw, _]| {
+            pre_gsp_consume(ctx, 2);
+            assert_eq!(unsafe { dxgk_ddi_destroy_context(raw.cast()) }, 0);
+        }),
+        ("status", |ctx, _| {
+            pre_gsp_engine_status(ctx, 3, 0);
+        }),
+        ("engine reset", |ctx, _| {
+            pre_gsp_consume(ctx, 2);
+            pre_gsp_reset_engine(ctx, 3);
+        }),
+        ("adapter reset", |ctx, _| {
+            pre_gsp_finish_all(ctx);
+            assert_eq!(unsafe { reset_from_timeout(from_mut(ctx).cast()) }, 0);
+        }),
+        ("tlb", |ctx, _| assert_eq!(pre_gsp_flush_tlb(ctx), 0)),
+        ("interrupt", |ctx, _| {
+            nv_win_core::gpu::MmioAccess::write32(&mut ctx.bar0_map, 0x104, 1 << 12);
+            unsafe { dxgk_ddi_interrupt_routine(from_mut(ctx).cast(), 0) };
+        }),
+        ("stop", |ctx, _| {
+            pre_gsp_finish_all(ctx);
+            assert_eq!(unsafe { dxgk_ddi_stop_device(from_mut(ctx).cast()) }, 0);
+        }),
+    ];
+    for (name, op) in ops {
+        // The number of accesses of the undisturbed operation.
+        let total = AtomicU64::new(0);
+        with_adapter(|ctx| {
+            let mut trace = InterruptTrace::default();
+            let contexts = pre_gsp_busy_adapter(ctx, &mut trace);
+            let before = device_accesses();
+            op(ctx, contexts);
+            total.store(device_accesses() - before, Ordering::Relaxed);
+        });
+        let total = total.into_inner();
+        assert_ne!(total, 0, "{name}");
+        // Every access near both ends, and samples of long table writes.
+        let step = (total / 24).max(1) as usize;
+        let points = (1..=total.min(12))
+            .chain((1..=total).step_by(step))
+            .chain(total.saturating_sub(11).max(1)..=total);
+        for at in points {
+            with_adapter(|ctx| {
+                let mut trace = InterruptTrace::default();
+                let contexts = pre_gsp_busy_adapter(ctx, &mut trace);
+                let before = device_accesses();
+                crate::host::remove_after(at, &raw const ctx.surprise_removed);
+                op(ctx, contexts);
+                assert_eq!(device_accesses() - before, at, "{name}");
+                assert!(ctx.surprise_removed.load(Ordering::Acquire));
+
+                let packets = trace.packets.clone();
+                pre_gsp_surprise(ctx);
+                assert!(!unsafe { service_pre_gsp_completions(ctx) });
+                assert_eq!(unsafe { reset_from_timeout(from_mut(ctx).cast()) }, 0);
+                assert_eq!(unsafe { dxgk_ddi_stop_device(from_mut(ctx).cast()) }, 0);
+                assert!(ctx.pre_gsp.is_empty());
+                assert_eq!(trace.packets, packets, "{name} {at}");
+                assert_eq!(device_accesses() - before, at, "{name} {at}");
+            });
+        }
+    }
+}
+
+/// The GPU has fetched all work of both contexts.
+fn pre_gsp_finish_all(ctx: &mut WddmAdapterContext) {
+    for handle in [0x55, 0x66] {
+        let slot = ctx.pre_gsp.root_for_handle(handle).unwrap();
+        let reg = 0x0070_0000 + ((slot.userd_fb + 0x88) & 0xffff) as u32;
+        nv_win_core::gpu::MmioAccess::write32(&mut ctx.bar0_map, reg, slot.put);
+    }
+}
+
+#[test]
+fn pre_gsp_host_aperture_calls_of_a_removed_adapter_succeed_without_access() {
+    with_adapter(|ctx| {
+        publish_with_post_framebuffer(ctx);
+        pre_gsp_bind_presence(ctx);
+        let (aperture, pages) = ([2u32, 3], [4u64, 5]);
+        let mut map: DxgkArgMapCpuHostAperture = unsafe { core::mem::zeroed() };
+        map.segment_id = segments::LOCAL as u16;
+        map.number_of_pages = 2;
+        map.p_cpu_host_aperture_pages = aperture.as_ptr();
+        map.p_memory_segment_pages = pages.as_ptr();
+        let mut unmap: DxgkArgUnmapCpuHostAperture = unsafe { core::mem::zeroed() };
+        unmap.segment_id = segments::LOCAL as u16;
+        unmap.number_of_pages = 2;
+        unmap.p_cpu_host_aperture_pages = aperture.as_ptr();
+        let adapter = from_mut(ctx).cast();
+        // Mapped before the removal and unmapped after it, then both after.
+        assert_eq!(unsafe { dxgk_ddi_map_cpu_host_aperture(adapter, &map) }, 0);
+        pre_gsp_surprise(ctx);
+        let before = device_accesses();
+        let adapter = from_mut(ctx).cast();
+        assert_eq!(
+            unsafe { dxgk_ddi_unmap_cpu_host_aperture(adapter, &unmap) },
+            0
+        );
+        assert_eq!(unsafe { dxgk_ddi_map_cpu_host_aperture(adapter, &map) }, 0);
+        assert_eq!(
+            unsafe { dxgk_ddi_unmap_cpu_host_aperture(adapter, &unmap) },
+            0
+        );
+        assert_eq!(ctx.wddm_state.cpu_aperture_mapped_bytes(), 0);
+        assert_eq!(unsafe { dxgk_ddi_stop_device(from_mut(ctx).cast()) }, 0);
+        assert_eq!(device_accesses(), before);
     });
 }

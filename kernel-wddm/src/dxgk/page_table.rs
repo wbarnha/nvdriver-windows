@@ -334,7 +334,8 @@ pub(super) unsafe fn flush(
             request.root_segment_offset,
             request.start_virtual_address,
             request.end_virtual_address,
-        ) {
+        ) && !ctx.removed()
+        {
             klog::record(
                 b"PreGspTlb",
                 u64::from(status.0 as u32),

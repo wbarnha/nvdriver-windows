@@ -978,12 +978,14 @@ pub(crate) fn flush_all(bar0: &mut impl MmioAccess) -> Result<(), NvStatus> {
 pub(crate) struct Bar1Window {
     base: *mut u8,
     size: usize,
+    presence: crate::pci::Presence,
 }
 
 impl Bar1Window {
     pub(crate) const EMPTY: Self = Self {
         base: core::ptr::null_mut(),
         size: 0,
+        presence: crate::pci::Presence::UNBOUND,
     };
 
     /// Maps the BAR1 physical window `bar1_pa + offset` for `bytes` bytes.
@@ -991,7 +993,12 @@ impl Bar1Window {
     /// # Safety
     /// The caller owns the PCI BAR1 resource range and unmaps the returned
     /// window before the device resources are released.
-    pub(crate) unsafe fn map(bar1_pa: u64, offset: u64, bytes: u64) -> Option<Self> {
+    pub(crate) unsafe fn map(
+        bar1_pa: u64,
+        offset: u64,
+        bytes: u64,
+        presence: crate::pci::Presence,
+    ) -> Option<Self> {
         let size = usize::try_from(bytes).ok()?;
         if bar1_pa == 0 || size == 0 {
             return None;
@@ -1005,6 +1012,7 @@ impl Bar1Window {
         Some(Self {
             base: base.cast(),
             size,
+            presence,
         })
     }
 
@@ -1012,12 +1020,18 @@ impl Bar1Window {
         !self.base.is_null() && self.size != 0
     }
 
-    /// One posted 32-bit USERD write inside the mapped window.
+    /// One posted 32-bit USERD write inside the mapped window of a device
+    /// that is present.
     pub(crate) fn write32(&mut self, offset: u32, value: u32) -> bool {
         let off = offset as usize;
-        if self.base.is_null() || off.checked_add(4).is_none_or(|end| end > self.size) {
+        if self.base.is_null()
+            || self.presence.gone()
+            || off.checked_add(4).is_none_or(|end| end > self.size)
+        {
             return false;
         }
+        #[cfg(test)]
+        crate::host::device_access();
         unsafe { self.base.add(off).cast::<u32>().write_volatile(value) };
         true
     }
@@ -1463,13 +1477,14 @@ pub(crate) fn bind_bar1(
         let _ = restore_userd_bar1(bar0, previous_block, previous_userd);
         return Err(error);
     }
-    let mut window = match unsafe { Bar1Window::map(bar1_pa, plan.userd_va, pool_bytes) } {
-        Some(window) => window,
-        None => {
-            let _ = restore_userd_bar1(bar0, previous_block, previous_userd);
-            return Err(StageFError::Bar1(6));
-        }
-    };
+    let mut window =
+        match unsafe { Bar1Window::map(bar1_pa, plan.userd_va, pool_bytes, bar0.presence()) } {
+            Some(window) => window,
+            None => {
+                let _ = restore_userd_bar1(bar0, previous_block, previous_userd);
+                return Err(StageFError::Bar1(6));
+            }
+        };
     bar0.write32(BAR1_USERD_BASE, userd_word);
     if bar0.read32(BAR1_USERD_BASE) != userd_word {
         unsafe { window.unmap() };

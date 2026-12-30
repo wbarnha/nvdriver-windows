@@ -2409,6 +2409,22 @@ unsafe fn capture_device_info(ctx: &mut WddmAdapterContext) -> NtStatusRaw {
     st
 }
 
+impl WddmAdapterContext {
+    /// The device was surprise-removed since the last StartDevice.
+    fn removed(&self) -> bool {
+        self.surprise_removed.load(Ordering::Acquire)
+    }
+}
+
+/// [`WddmAdapterContext::removed`] for a path that forms no reference to the
+/// whole context.
+///
+/// # Safety
+/// `ctx` points to a live adapter context.
+unsafe fn adapter_removed(ctx: *const WddmAdapterContext) -> bool {
+    unsafe { &*(&raw const (*ctx).surprise_removed) }.load(Ordering::Acquire)
+}
+
 /// 141938158 -> 141937530. PASSIVE_LEVEL after users have stopped,
 /// including unwind of partial StartDevice initialization. On a pre-GSP
 /// channel stop failure the GPU-visible owner, BAR0 mapping and channel
@@ -2427,9 +2443,10 @@ unsafe fn release_device_info(
             0,
         );
     }
-    if ctx.surprise_removed.load(Ordering::Acquire) {
-        ctx.pre_gsp.abandon_after_surprise_removal();
-    } else if let Err(error) = ctx.pre_gsp.unpublish(&mut ctx.bar0_map) {
+    if !ctx.removed()
+        && let Err(error) = ctx.pre_gsp.unpublish(&mut ctx.bar0_map)
+        && !ctx.removed()
+    {
         klog::record(
             b"PreGspHeld",
             u64::from(error.code()),
@@ -2438,6 +2455,9 @@ unsafe fn release_device_info(
             0,
         );
         return Err(error);
+    }
+    if ctx.removed() {
+        ctx.pre_gsp.abandon_after_surprise_removal();
     }
     ctx.pregsp_intr.reset();
     // 1400F6871/6886 and 1400F53FB/5402 withdraw the object before
@@ -2941,6 +2961,9 @@ unsafe fn start_runtime(
     if !unsafe { ctx.bar0_map.map_ranges(bar0, bar1, 0) } {
         return NtStatus::INSUFFICIENT_RESOURCES.raw();
     }
+    // SAFETY: the flag lives in the adapter context, as the mapping does.
+    let presence = unsafe { crate::pci::Presence::of(&raw const ctx.surprise_removed) };
+    ctx.bar0_map.bind_presence(presence);
     // 1418B4965 initializes the provider. 14193A623 then preserves
     // the adapter choice if a type-29 query already published one.
     // StartDevice owns the context exclusively at PASSIVE_LEVEL.
@@ -6255,6 +6278,8 @@ enum PreGspIntrSwitch {
     Enable,
     Rearm,
     Mask,
+    /// The device is gone: software state only, no register is touched.
+    Withdraw,
 }
 
 struct PreGspIntrSync {
@@ -6280,6 +6305,7 @@ unsafe extern "system" fn sync_pre_gsp_intr_switch(context: Pvoid) -> u8 {
             let _ = state.rearm_hw(&mut io);
         }
         PreGspIntrSwitch::Mask => state.mask_hw(&mut io),
+        PreGspIntrSwitch::Withdraw => state.reset(),
     }
     1
 }
@@ -6927,6 +6953,7 @@ struct PreGspNotify {
     interface: *const DxgkInterface,
     dpc: *const scheduler::dpc::Delivery,
     lanes: *const [SchedulerLane; GP_LANES],
+    removed: *const AtomicBool,
     reset_epoch: *const AtomicU32,
     /// The value of `reset_epoch` before these records were collected.
     epoch: u32,
@@ -6945,6 +6972,9 @@ unsafe extern "system" fn sync_pre_gsp_notify(data: Pvoid) -> u8 {
     let iface = unsafe { &*s.interface };
     let dpc = unsafe { &*s.dpc };
     let lanes = unsafe { &*s.lanes };
+    if unsafe { &*s.removed }.load(Ordering::Acquire) {
+        return 0;
+    }
     // A reset has ended these fences in the meantime.
     if unsafe { &*s.reset_epoch }.load(Ordering::Acquire) != s.epoch {
         return 0;
@@ -6999,6 +7029,7 @@ unsafe fn deliver_pre_gsp_completions(
         interface: &ctx.dxgk_interface,
         dpc: &ctx.dpc,
         lanes: &ctx.lanes,
+        removed: &ctx.surprise_removed,
         reset_epoch: ctx.pre_gsp.reset_epoch(),
         epoch,
         records: [crate::stage_f::CompletedFence::EMPTY; PRE_GSP_NOTIFY_BATCH],
@@ -7029,6 +7060,10 @@ unsafe fn deliver_pre_gsp_completions(
 unsafe fn service_pre_gsp_completions(ctx: &mut WddmAdapterContext) -> bool {
     let mut batch = [crate::stage_f::CompletedFence::EMPTY; PRE_GSP_NOTIFY_BATCH];
     loop {
+        // GP_GET of an absent device says nothing about its fences.
+        if ctx.removed() {
+            return false;
+        }
         let epoch = ctx.pre_gsp.reset_epoch().load(Ordering::Acquire);
         let count = match ctx.pre_gsp.poll_completions(&mut ctx.bar0_map, &mut batch) {
             Ok(0) => break,
@@ -7219,6 +7254,9 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
         // the call has no status. Until the whole update has succeeded the
         // context takes no work, so nothing runs against the previous root.
         ctx.pre_gsp.close_submissions(ctx_h);
+        if ctx.removed() {
+            return;
+        }
         if arg.segment_id != 0
             || arg.segment_offset == 0
             || arg.segment_offset & 0xfff != 0
@@ -7608,9 +7646,11 @@ unsafe extern "system" fn dxgk_ddi_map_cpu_host_aperture(
         let mut bytes = 0u64;
         let mut ok = true;
         for run in map_runs(aperture, segment) {
+            // An absent device has no aperture to map; its accesses go nowhere.
             if pre
                 .map_cpu_host_aperture(bar0, run.aperture_page, run.segment_page, run.pages, limit)
                 .is_err()
+                && !unsafe { adapter_removed(ctx) }
             {
                 klog::record(
                     b"HostApMapErr",
@@ -7624,7 +7664,9 @@ unsafe extern "system" fn dxgk_ddi_map_cpu_host_aperture(
             }
             bytes += u64::from(run.pages) << 16;
         }
-        if let Err(error) = pre.invalidate_bar1(bar0) {
+        if let Err(error) = pre.invalidate_bar1(bar0)
+            && !unsafe { adapter_removed(ctx) }
+        {
             klog::record(
                 b"HostApMapErr",
                 u64::from(error.code()),
@@ -7748,7 +7790,9 @@ unsafe extern "system" fn dxgk_ddi_unmap_cpu_host_aperture(
         let bar0 = unsafe { &mut *(&raw mut (*ctx).bar0_map) };
         let mut ok = true;
         for run in unmap_runs(aperture) {
-            if let Err(error) = pre.unmap_cpu_host_aperture(bar0, run.aperture_page, run.pages) {
+            if let Err(error) = pre.unmap_cpu_host_aperture(bar0, run.aperture_page, run.pages)
+                && !unsafe { adapter_removed(ctx) }
+            {
                 klog::record(
                     b"HostApUnmapErr",
                     u64::from(run.aperture_page),
@@ -8338,7 +8382,11 @@ unsafe extern "system" fn dxgk_ddi_destroy_context(h_context: Pvoid) -> NtStatus
                 u64::from(ctx.lanes[lane].completed.load(Ordering::Acquire)),
             );
         }
-        if ctx.pre_gsp.published {
+        if ctx.pre_gsp.published && ctx.removed() {
+            // Nothing can be stopped or detached on an absent device. The
+            // slot takes no more work and goes with the adapter's state.
+            ctx.pre_gsp.quarantine_channel(w.handle);
+        } else if ctx.pre_gsp.published {
             // A channel that could not be stopped keeps its slot and pages:
             // the GPU can still fetch from them. Mark the slot orphaned so
             // its root ownership no longer vouches for a later root allocated
@@ -8827,6 +8875,14 @@ unsafe fn pre_gsp_submit_command(
     use crate::stage_f::{StageFError, SubmissionOutcome};
     let fence = arg.submission_fence_id;
     let engine_ord = arg.engine_ordinal;
+    if ctx.removed() {
+        // Nothing is issued and nothing will complete. The fence counts as
+        // submitted, so that an adapter reset ends it with the others.
+        if let Some(node) = scheduler_node(node_ord, engine_ord) {
+            crate::stage_f::advance_fence(&ctx.lanes[node * 8].submitted, fence);
+        }
+        return NtStatus::SUCCESS.raw();
+    }
     let packed = (u64::from(fence) << 32) | u64::from(ch);
     let start = arg.dma_buffer_submission_start_offset;
     let range = arg
@@ -11191,7 +11247,7 @@ unsafe extern "system" fn dxgk_ddi_interrupt_routine(
         return 1;
     }
     let pre = unsafe { &(*adapter).pregsp_intr };
-    if !pre.live() {
+    if !pre.live() || unsafe { adapter_removed(adapter) } {
         return 0;
     }
     let bar = unsafe { crate::pci::RawBar0::of(&raw const (*adapter).bar0_map) };
@@ -11614,10 +11670,16 @@ unsafe fn reset_from_timeout(miniport_device_context: Pvoid) -> NtStatusRaw {
         // recovery; unverifiable hardware work keeps the conservative refusal.
         let (epoch, lanes) = (ctx.pre_gsp.reset_epoch().as_ptr(), &ctx.lanes);
         let iface = &ctx.dxgk_interface;
-        if !ctx.pre_gsp.quiesce_for_reset(&mut ctx.bar0_map, |newest| {
+        let commit = |newest: &crate::stage_f::NewestFences| {
             let epoch = unsafe { AtomicU32::from_ptr(epoch) };
             unsafe { commit_pre_gsp_reset(iface, epoch, lanes, newest, None) }.is_some()
-        }) {
+        };
+        let settled = ctx.pre_gsp.quiesce_for_reset(&mut ctx.bar0_map, commit);
+        if !settled && ctx.surprise_removed.load(Ordering::Acquire) {
+            // An absent device reads and writes no memory, which is what a
+            // successful reset has to guarantee.
+            ctx.pre_gsp.end_removed(commit);
+        } else if !settled {
             klog::record(b"RstTmoWhy", 5, 0, 0, 0);
             return NtStatus::UNSUCCESSFUL.raw();
         }
@@ -11880,7 +11942,7 @@ unsafe extern "system" fn dxgk_ddi_stop_device_and_release_post_display_ownershi
     }
     let ctx = miniport_device_context.cast::<WddmAdapterContext>();
     // A removed adapter scans nothing out.
-    if unsafe { (*ctx).surprise_removed.load(Ordering::Acquire) } {
+    if unsafe { adapter_removed(ctx) } {
         return NtStatus::NOT_SUPPORTED.raw();
     }
     let Some(released) = (unsafe { (*ctx).post_display }).released(target_id) else {
@@ -11921,6 +11983,11 @@ unsafe extern "system" fn dxgk_ddi_notify_surprise_removal(
     _removal_type: u32,
 ) -> NtStatusRaw {
     if !miniport_device_context.is_null() {
+        // PASSIVE_LEVEL, level zero: other DDIs, the completion worker and the
+        // interrupt routine run at the same time. The flag comes first: from
+        // here on every register and BAR1 access stops at `pci::Presence`.
+        let ctx = miniport_device_context.cast::<WddmAdapterContext>();
+        unsafe { (*ctx).surprise_removed.store(true, Ordering::Release) };
         // No request is sent to a GPU that is gone, and a wait in progress
         // ends on its next pass instead of at its deadline. The session
         // lock is not taken: the waiter holds it.
@@ -11930,9 +11997,14 @@ unsafe extern "system" fn dxgk_ddi_notify_surprise_removal(
             unsafe { GspRuntimeSession::mark_gone(session) };
             klog::record(b"GspGone", u64::from(_removal_type), 0, 0, 0);
         }
-        let ctx = miniport_device_context.cast::<WddmAdapterContext>();
-        unsafe { (*ctx).surprise_removed.store(true, Ordering::Release) };
         unsafe { clear_active_adapter_ctx(ctx) };
+        // Serialized with the interrupt routine and the worker's switches and
+        // notifications: each has ended before this returns or finds the
+        // device gone. No mutex is waited for, since its owner may be waiting
+        // for the hardware; owners notice the flag by themselves.
+        if unsafe { (&raw const (*ctx).pre_gsp.published).read() } {
+            unsafe { pre_gsp_intr_switch(ctx, PreGspIntrSwitch::Withdraw) };
+        }
     }
     NtStatus::SUCCESS.raw()
 }
