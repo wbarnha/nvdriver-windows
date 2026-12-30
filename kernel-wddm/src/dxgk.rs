@@ -591,6 +591,9 @@ pub struct WddmAdapterContext {
     pub(crate) cuda_limit_retry_stop: AtomicBool,
     /// Ensures at most one fallback retry worker is started per `StartDevice`..`StopDevice` cycle.
     cuda_limit_retry_started: AtomicBool,
+    /// DxgkDdiNotifySurpriseRemoval reported the hardware gone. Pre-GSP
+    /// teardown must then release software state without touching BAR0.
+    surprise_removed: AtomicBool,
     /// Notification event signaled whenever fallback retry work is queued for this adapter.
     cuda_limit_retry_wake: core::cell::UnsafeCell<KEvent>,
     /// Lifecycle-managed system thread (`PsCreateSystemThread` + `KeWaitForSingleObject` join +
@@ -2313,8 +2316,14 @@ unsafe fn capture_device_info(ctx: &mut WddmAdapterContext) -> NtStatusRaw {
 }
 
 /// 141938158 -> 141937530. PASSIVE_LEVEL after users have stopped,
-/// including unwind of partial StartDevice initialization.
-unsafe fn release_device_info(ctx: &mut WddmAdapterContext) {
+/// including unwind of partial StartDevice initialization. On a pre-GSP
+/// channel stop failure the GPU-visible owner, BAR0 mapping and channel
+/// metadata are retained and the error is propagated so a later stop can
+/// retry. Surprise removal is the sole exception: hardware is gone, so no
+/// BAR0 access is attempted and the software state is abandoned.
+unsafe fn release_device_info(
+    ctx: &mut WddmAdapterContext,
+) -> Result<(), crate::stage_f::StageFError> {
     if ctx.pre_gsp.published {
         klog::record(
             b"PreGspUnpub",
@@ -2324,7 +2333,18 @@ unsafe fn release_device_info(ctx: &mut WddmAdapterContext) {
             0,
         );
     }
-    ctx.pre_gsp.unpublish(&mut ctx.bar0_map);
+    if ctx.surprise_removed.load(Ordering::Acquire) {
+        ctx.pre_gsp.abandon_after_surprise_removal();
+    } else if let Err(error) = ctx.pre_gsp.unpublish(&mut ctx.bar0_map) {
+        klog::record(
+            b"PreGspHeld",
+            u64::from(error.code()),
+            u64::from(error.detail()),
+            0,
+            0,
+        );
+        return Err(error);
+    }
     ctx.pregsp_intr.reset();
     // 1400F6871/6886 and 1400F53FB/5402 withdraw the object before
     // releasing the group. Registration retirement is a later stage.
@@ -2337,6 +2357,7 @@ unsafe fn release_device_info(ctx: &mut WddmAdapterContext) {
     ctx.bar1_pa = 0;
     ctx.bar1_size = 0;
     ctx.fb_bytes = 0;
+    Ok(())
 }
 
 /// Fresh GB202 device. 140680460 takes the low revision byte and
@@ -2413,7 +2434,15 @@ unsafe fn start_gsp(
         if let Some(session) = unsafe { ctx.gsp_session.as_mut() } {
             session.release_inactive();
         }
-        unsafe { release_device_info(ctx) };
+        if let Err(error) = unsafe { release_device_info(ctx) } {
+            klog::record(
+                b"StartHeld",
+                u64::from(error.code()),
+                u64::from(error.detail()),
+                0,
+                0,
+            );
+        }
         return Err(status);
     }
     Ok(())
@@ -2494,6 +2523,7 @@ unsafe fn admit_start(
     ctx.d3d_q_head.store(0, Ordering::Release);
     ctx.d3d_q_tail.store(0, Ordering::Release);
     ctx.gsp_lock.word.store(0, Ordering::Release);
+    ctx.surprise_removed.store(false, Ordering::Release);
     // No completion thread of this adapter exists here (checked above).
     unsafe { ctx.gsp_lock.intr.open() };
     unsafe { ctx.pregsp_intr.open() };
@@ -3580,7 +3610,19 @@ unsafe fn stop_runtime_for(ctx_ptr: *mut WddmAdapterContext, kind: StopKind) -> 
     ctx.rm_server.recovery.clear();
     ctx.rm_server.engines = nv_win_core::rmapi::engines::EngineInventory::EMPTY;
     ctx.adapter.stop();
-    unsafe { release_device_info(ctx) };
+    if let Err(error) = unsafe { release_device_info(ctx) } {
+        // Preserve everything the GPU may still reference. StopDevice or
+        // RemoveDevice can retry the same teardown once the channel stops.
+        klog::record(
+            b"StopHeld",
+            2,
+            u64::from(error.code()),
+            u64::from(error.detail()),
+            0,
+        );
+        unsafe { klog::flush_to_file() };
+        return NtStatus::UNSUCCESSFUL.raw();
+    }
     ctx.rm_server.unregister_gpu();
     unsafe { klog::flush_to_file() };
     NtStatus::SUCCESS.raw()
@@ -3958,6 +4000,15 @@ unsafe extern "system" fn dxgk_ddi_query_engine_status(
             return NtStatus::SUCCESS.raw();
         };
         let ctx = miniport_device_context.cast::<WddmAdapterContext>();
+        if unsafe { (&raw const (*ctx).pre_gsp.published).read() } {
+            let readable = unsafe {
+                (&mut *(&raw mut (*ctx).pre_gsp))
+                    .engine_status_readable(&mut *(&raw mut (*ctx).bar0_map))
+            };
+            let old = unsafe { *w.add(2) };
+            unsafe { *w.add(2) = (old & !1) | u32::from(readable) };
+            return NtStatus::SUCCESS.raw();
+        }
         let mut hz = 0;
         // 1419a9cce. Neither video-only override applies to the
         // current inventory. Snapshot the first pending record and
@@ -4057,6 +4108,19 @@ unsafe extern "system" fn dxgk_ddi_reset_engine(
         return NtStatus::UNSUCCESSFUL.raw();
     };
     // 140e7c23e waits for the adapter mutex; an owner is waited for.
+    if ctx.pre_gsp.published {
+        if !ctx.pre_gsp.quiesce_for_reset(&mut ctx.bar0_map) {
+            return NtStatus::UNSUCCESSFUL.raw();
+        }
+        // No verified per-engine Pascal reset sequence exists pre-GSP.
+        // Quiescence stopped every channel and dropped their queued
+        // notifications, so no lane may wait on a discarded fence for a
+        // later preemption acknowledgement.
+        for lane in &ctx.lanes {
+            let completed = lane.completed.load(Ordering::Acquire);
+            lane.submitted.store(completed, Ordering::Release);
+        }
+    }
     let _owner = unsafe { GspLockGuard::acquire_passive(&ctx.gsp_lock) };
     let device_busy = pending_channel_dma(unsafe { ctx.hw_exec.as_ref() }, Some((node, engine)));
     let Some((_, descriptor_flags)) =
@@ -4250,7 +4314,7 @@ unsafe fn pre_gsp_publish(
             u64::from(error.detail()),
             ctx.bar1_pa,
         );
-        ctx.pre_gsp.unpublish(&mut ctx.bar0_map);
+        let _ = ctx.pre_gsp.unpublish(&mut ctx.bar0_map);
         klog::record(
             b"PreGspPub",
             0,
@@ -4278,7 +4342,7 @@ unsafe fn pre_gsp_publish(
             identity.boot_id.chip_id,
         ) {
             klog::record(b"PreGspPub", 0, 12, u64::from(error.detail), 0);
-            ctx.pre_gsp.unpublish(&mut ctx.bar0_map);
+            let _ = ctx.pre_gsp.unpublish(&mut ctx.bar0_map);
             ctx.pregsp_intr.reset();
             return NtStatus::NOT_SUPPORTED.raw();
         }
@@ -6582,6 +6646,8 @@ unsafe fn service_pre_gsp_completions(ctx: &mut WddmAdapterContext) -> bool {
     let mut batch = [crate::stage_f::CompletedFence::EMPTY; PRE_GSP_NOTIFY_BATCH];
     loop {
         let count = match ctx.pre_gsp.poll_completions(&mut ctx.bar0_map, &mut batch) {
+            // Polling through PRAMIN may temporarily fail; retain pending records
+            // and retry on the next bounded poller pass.
             Ok(0) => break,
             Ok(count) => count,
             Err(_) => break,
@@ -6593,15 +6659,10 @@ unsafe fn service_pre_gsp_completions(ctx: &mut WddmAdapterContext) -> bool {
         for (index, record) in batch[..count].iter().enumerate() {
             seqs[index] = record.seq;
             if let Some(node) = scheduler_node(record.node, record.engine) {
-                let _ = ctx.lanes[node * 8]
-                    .completed
-                    .fetch_max(record.fence, Ordering::AcqRel);
+                crate::stage_f::advance_fence(&ctx.lanes[node * 8].completed, record.fence);
             }
         }
         ctx.pre_gsp.ack_completions(&seqs[..count]);
-        if count < batch.len() {
-            break;
-        }
     }
     // A preemption requested while fences were pending is acknowledged once its
     // node drains. No other thread services lanes on the pre-GSP path.
@@ -6800,11 +6861,9 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
                 return;
             }
         };
-        // The channel already runs on this root: its ring, USERD and queued
-        // fences are live and must not be rewritten.
-        if slot.enabled && slot.root_pa == arg.segment_offset && slot.entries == arg.num_entries {
-            return;
-        }
+        // Re-run attachment even for the same physical root: VidMm may have
+        // destroyed and reallocated the root page at the same address. The
+        // callback's new root is valid while old root pages are never mapped.
         // A bound channel changes roots off the runlist and keeps its ring.
         if slot.bound {
             if let Err(error) = ctx.pre_gsp.suspend_channel(&mut ctx.bar0_map, ctx_h) {
@@ -7876,7 +7935,9 @@ unsafe extern "system" fn dxgk_ddi_destroy_context(h_context: Pvoid) -> NtStatus
         }
         if ctx.pre_gsp.published {
             // A channel that could not be stopped keeps its slot and pages:
-            // the GPU can still fetch from them.
+            // the GPU can still fetch from them. Mark the slot orphaned so
+            // its root ownership no longer vouches for a later root allocated
+            // at the same physical address.
             let released = ctx
                 .pre_gsp
                 .stop_channel(&mut ctx.bar0_map, w.handle)
@@ -7899,13 +7960,16 @@ unsafe extern "system" fn dxgk_ddi_destroy_context(h_context: Pvoid) -> NtStatus
                     );
                 }
                 Ok(None) => {}
-                Err(error) => klog::record(
-                    b"PreGspChan",
-                    u64::MAX,
-                    u64::from(error.code()),
-                    u64::from(error.detail()),
-                    u64::from(w.handle),
-                ),
+                Err(error) => {
+                    ctx.pre_gsp.quarantine_channel(w.handle);
+                    klog::record(
+                        b"PreGspChan",
+                        u64::MAX,
+                        u64::from(error.code()),
+                        u64::from(error.detail()),
+                        u64::from(w.handle),
+                    );
+                }
             }
         }
         if !ctx.hw_exec.is_null() {
@@ -8340,10 +8404,24 @@ fn wake_at_exit(miniport_device_context: Pvoid) -> intr::WakeAtExit {
     })
 }
 
-/// Pre-GSP `DxgkDdiSubmitCommand` path: issues the Pascal GPFIFO entry/doorbell
-/// through `PreGspRuntime::submit_command` and queues the submission fence for
-/// the completion poller. Every failure is logged and completes as a faulted
-/// fence; the return status stays SUCCESS as in the GSP path.
+/// Records a fence accepted by the pre-GSP completion queue in the lane's
+/// submitted cursor. The caller only invokes this after a queue record or
+/// bounded overflow latch was committed for the same fence.
+#[inline]
+fn pre_gsp_mark_submitted(ctx: &WddmAdapterContext, node_ord: u32, engine_ord: u32, fence: u32) {
+    if let Some(node) = scheduler_node(node_ord, engine_ord) {
+        crate::stage_f::advance_fence(&ctx.lanes[node * 8].submitted, fence);
+    }
+}
+
+/// Pre-GSP `DxgkDdiSubmitCommand` path. Completion capacity is reserved
+/// atomically before the GPFIFO/doorbell write and the lane's submitted fence
+/// is advanced only when a completion record (hardware, software or faulted)
+/// was actually committed. When the queue is full the submission is not
+/// issued to hardware and is latched as a bounded per-node faulted completion
+/// rather than overwriting an outstanding record or silently dropping the
+/// fence. Return status remains SUCCESS as required by the WDDM SubmitCommand
+/// contract.
 #[inline(never)]
 unsafe fn pre_gsp_submit_command(
     ctx: &mut WddmAdapterContext,
@@ -8354,38 +8432,55 @@ unsafe fn pre_gsp_submit_command(
 ) -> NtStatusRaw {
     let fence = arg.submission_fence_id;
     let engine_ord = arg.engine_ordinal;
-    // `SchedulerLane::drained` compares this with the completed fence before a
-    // preemption is acknowledged.
-    if let Some(node) = scheduler_node(node_ord, engine_ord) {
-        ctx.lanes[node * 8]
-            .submitted
-            .store(fence, Ordering::Release);
-    }
-    let va = if sub_len == 0 {
-        0
-    } else {
+    let packed = (u64::from(fence) << 32) | u64::from(ch);
+    let mut va = 0u64;
+    if sub_len != 0 {
         match arg
             .dma_buffer_virtual_address
             .checked_add(u64::from(arg.dma_buffer_submission_start_offset))
         {
-            Some(va) => va,
+            Some(value) => va = value,
             None => {
+                let error = crate::stage_f::StageFError::Submit(3);
                 klog::record(
                     b"PreGspSub",
                     0,
-                    (8u64 << 32) | 3,
+                    (u64::from(error.code()) << 32) | u64::from(error.detail()),
                     u64::from(fence),
                     u64::from(ch),
                 );
-                let _ = ctx
+                match ctx
                     .pre_gsp
-                    .queue_failed_submission(fence, node_ord, engine_ord);
-                return NtStatus::SUCCESS.raw();
+                    .submit_failed_command(fence, node_ord, engine_ord)
+                {
+                    Ok(()) => {
+                        pre_gsp_mark_submitted(ctx, node_ord, engine_ord, fence);
+                        return NtStatus::SUCCESS.raw();
+                    }
+                    Err(crate::stage_f::StageFError::Submit(6)) => {
+                        if ctx
+                            .pre_gsp
+                            .record_overflow_fault(fence, node_ord, engine_ord)
+                        {
+                            pre_gsp_mark_submitted(ctx, node_ord, engine_ord, fence);
+                        }
+                        return NtStatus::SUCCESS.raw();
+                    }
+                    Err(error) => {
+                        klog::record(
+                            b"PreGspSub",
+                            0,
+                            (u64::from(error.code()) << 32) | u64::from(error.detail()),
+                            u64::from(fence),
+                            va,
+                        );
+                        return NtStatus::SUCCESS.raw();
+                    }
+                }
             }
         }
-    };
-    let packed = (u64::from(fence) << 32) | u64::from(ch);
-    match ctx.pre_gsp.submit_command(
+    }
+    match ctx.pre_gsp.submit_command_atomic(
         &mut ctx.bar0_map,
         ch,
         va,
@@ -8394,11 +8489,32 @@ unsafe fn pre_gsp_submit_command(
         node_ord,
         engine_ord,
     ) {
-        Ok(Some(submission)) => {
+        Ok(crate::stage_f::SubmissionOutcome::Submitted(submission)) => {
+            pre_gsp_mark_submitted(ctx, node_ord, engine_ord, fence);
             klog::record(b"PreGspSub", 1, packed, u64::from(submission.put), va);
         }
-        Ok(None) => {
+        Ok(crate::stage_f::SubmissionOutcome::CompleteImmediately) => {
+            pre_gsp_mark_submitted(ctx, node_ord, engine_ord, fence);
             klog::record(b"PreGspSub", 2, packed, 0, 0);
+        }
+        Ok(crate::stage_f::SubmissionOutcome::Faulted(error)) => {
+            pre_gsp_mark_submitted(ctx, node_ord, engine_ord, fence);
+            klog::record(
+                b"PreGspSub",
+                0,
+                (u64::from(error.code()) << 32) | u64::from(error.detail()),
+                u64::from(fence),
+                va,
+            );
+        }
+        Err(crate::stage_f::StageFError::Submit(6)) => {
+            if ctx
+                .pre_gsp
+                .record_overflow_fault(fence, node_ord, engine_ord)
+            {
+                pre_gsp_mark_submitted(ctx, node_ord, engine_ord, fence);
+            }
+            klog::record(b"PreGspSub", 0, (8u64 << 32) | 6, u64::from(fence), va);
         }
         Err(error) => {
             klog::record(
@@ -8408,9 +8524,6 @@ unsafe fn pre_gsp_submit_command(
                 u64::from(fence),
                 va,
             );
-            let _ = ctx
-                .pre_gsp
-                .queue_failed_submission(fence, node_ord, engine_ord);
         }
     }
     NtStatus::SUCCESS.raw()
@@ -11146,9 +11259,16 @@ unsafe fn reset_from_timeout(miniport_device_context: Pvoid) -> NtStatusRaw {
         klog::record(b"RstTmoWhy", 1, 0, 0, 0);
         return NtStatus::UNSUCCESSFUL.raw();
     };
-    if ctx.pre_gsp.published && ctx.pre_gsp.has_pending() {
-        klog::record(b"RstTmoWhy", 5, 0, 0, 0);
-        return NtStatus::UNSUCCESSFUL.raw();
+    if ctx.pre_gsp.published {
+        // No verified Pascal engine reset sequence is available pre-GSP.
+        // Report success only after proving the hardware is quiescent through
+        // verified CCSR/GR state and stopping every bound channel. Software
+        // only notifications (zero-length/faulted) do not by themselves block
+        // recovery; unverifiable hardware work keeps the conservative refusal.
+        if !ctx.pre_gsp.quiesce_for_reset(&mut ctx.bar0_map) {
+            klog::record(b"RstTmoWhy", 5, 0, 0, 0);
+            return NtStatus::UNSUCCESSFUL.raw();
+        }
     }
     let _owner = unsafe { GspLockGuard::acquire_passive(&ctx.gsp_lock) };
     // A channel whose release did not finish (the stop of a really hung
@@ -11442,7 +11562,9 @@ unsafe extern "system" fn dxgk_ddi_notify_surprise_removal(
             unsafe { GspRuntimeSession::mark_gone(session) };
             klog::record(b"GspGone", u64::from(_removal_type), 0, 0, 0);
         }
-        unsafe { clear_active_adapter_ctx(miniport_device_context.cast::<WddmAdapterContext>()) };
+        let ctx = miniport_device_context.cast::<WddmAdapterContext>();
+        unsafe { (*ctx).surprise_removed.store(true, Ordering::Release) };
+        unsafe { clear_active_adapter_ctx(ctx) };
     }
     NtStatus::SUCCESS.raw()
 }

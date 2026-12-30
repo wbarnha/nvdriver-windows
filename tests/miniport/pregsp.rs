@@ -729,7 +729,7 @@ fn gr_own_prepare_reserves_combined_lease_and_uploads_tables() {
         .expect("release combined GR lease");
     assert_eq!(runtime.owner_free_ranges(), &free_before[..]);
     drop(prepared);
-    runtime.unpublish(&mut mapped);
+    runtime.unpublish(&mut mapped).unwrap();
     unsafe { mapped.unmap() };
     host::use_distinct_phys(false);
     assert_eq!(host::pool_balance(), pool_before);

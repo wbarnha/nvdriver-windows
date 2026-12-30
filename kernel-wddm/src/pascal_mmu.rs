@@ -733,13 +733,19 @@ pub(crate) fn bind_channel(
 }
 
 /// Unbinds a Pascal channel in CCSR (`_nv027719rm`) before its instance/root
-/// pages are returned to the persistent VRAM owner.
+/// pages are returned to the persistent VRAM owner. The unbind is read back:
+/// a write that did not clear the instance pointer leaves the channel bound
+/// to memory the caller must retain.
 pub(crate) fn unbind_channel(bar0: &mut impl MmioAccess, channel: u16) -> Result<(), StageFError> {
     if u32::from(channel) >= 0x1000 {
         return Err(StageFError::Root(1));
     }
     if let MmioOp::Write32 { reg, val } = fifo::ccsr_unbind_mmio(u32::from(channel)) {
         bar0.write32(reg, val);
+        let readback = bar0.read32(reg);
+        if readback != 0 {
+            return Err(StageFError::Root(6));
+        }
     }
     Ok(())
 }
@@ -770,8 +776,25 @@ pub(crate) fn enable_channel(bar0: &mut impl MmioAccess, channel: u16) -> Result
     Err(StageFError::Root(6))
 }
 
-/// Disables a Pascal channel through CCSR (`_nv040204rm`) before unbinding.
-pub(crate) fn disable_channel(bar0: &mut impl MmioAccess, channel: u16) -> Result<(), StageFError> {
+/// True when a Pascal CCSR channel status word proves the channel is neither
+/// loaded on a PBDMA nor running on an engine. The busy bit is raw bit 28
+/// (`NV_PCCSR_CHANNEL_BUSY` on GP10x); state 0 is idle, states 5..=7 name a
+/// channel on the PBDMA and/or an engine. The enable bit is deliberately not
+/// part of this predicate: the clear request is asynchronous and the state
+/// word is the hardware's evidence that the channel actually stopped.
+pub(crate) fn channel_status_idle(status: u32) -> bool {
+    if !readable(status) {
+        return false;
+    }
+    let state = (status >> 24) & 0xf;
+    ((status >> 28) & 1) == 0 && state == 0
+}
+
+/// Reads a Pascal channel's CCSR status word.
+pub(crate) fn read_channel_status(
+    bar0: &mut impl MmioAccess,
+    channel: u16,
+) -> Result<u32, StageFError> {
     if u32::from(channel) >= 0x1000 {
         return Err(StageFError::Root(1));
     }
@@ -779,10 +802,32 @@ pub(crate) fn disable_channel(bar0: &mut impl MmioAccess, channel: u16) -> Resul
     if !readable(status) {
         return Err(StageFError::Root(6));
     }
+    Ok(status)
+}
+
+/// Disables a Pascal channel through CCSR (`_nv040204rm`) before unbinding and
+/// verifies with a bounded poll that the channel has actually left the PBDMA
+/// and every engine. A successful runlist update alone does not prove that an
+/// executing channel stopped, so a busy or unreadable status is refused and
+/// the caller keeps the channel memory.
+pub(crate) fn disable_channel(bar0: &mut impl MmioAccess, channel: u16) -> Result<(), StageFError> {
+    if u32::from(channel) >= 0x1000 {
+        return Err(StageFError::Root(1));
+    }
+    let status = read_channel_status(bar0, channel)?;
     if let MmioOp::Write32 { reg, val } = fifo::ccsr_disable_mmio(u32::from(channel), status) {
         bar0.write32(reg, val);
     }
-    Ok(())
+    let mut polls = 0u32;
+    while polls < TLB_POLL_LIMIT {
+        let observed = read_channel_status(bar0, channel)?;
+        if channel_status_idle(observed) {
+            return Ok(());
+        }
+        polls = polls.wrapping_add(1);
+        core::hint::spin_loop();
+    }
+    Err(StageFError::Root(6))
 }
 
 fn valid_vram_pdb(address: u64) -> bool {
