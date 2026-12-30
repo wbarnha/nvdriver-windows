@@ -245,7 +245,13 @@ returns `STATUS_NOT_SUPPORTED` (Code 43). Everything below M0 is planned work.
   excludes the reserved 256 KiB VGA/display aperture plus the discovered WPR protected ranges
   (passed from `FbOwner::protected()`; active VPR refuses discovery with `VprScrubRequired`)
   and any caller-supplied display/firmware ranges, merged and clipped before subtracting from
-  the 256 MiB-reserved local budget; a fifth disjoint range fails closed. The hardware
+  the 256 MiB-reserved local budget; a fifth disjoint range fails closed. WDDM POST-display
+  console discovery is now host-tested too: `DxgkCbAcquirePostDisplayOwnership` (+0xd8)
+  reports the firmware/previous-owner framebuffer; a BAR1-mapped framebuffer reserves
+  `Pitch * Height` rounded to 64 KiB and logs `PreGspDisp`/`PreGspCons`, gated by the
+  Pascal display fuse (`0x21c04`), with malformed geometry/VRAM crossings failing closed
+  (`PreGspPub` code 13). Internal display-instance/ISO/VGA-workspace reservations remain
+  underived. The hardware
   interrupt path is now host-mocked behind `Trial\PreGspIntr` (PTOP routes, MSI/MSI-X selection,
   GR/CE/PGRAPH/FECS/PMU decode, parked rearm, synchronized enable/mask, DPC wake event for
   the completion worker); it is not silicon-verified yet.
@@ -266,10 +272,11 @@ returns `STATUS_NOT_SUPPORTED` (Code 43). Everything below M0 is planned work.
   exist; channels sit on runlist 0, complete from `GP_GET` polling or a decoded hardware
   interrupt wake, and submitted work is not expected to execute on silicon yet), per-VA
   range TLB invalidation beyond the host-mocked per-PDB all-VA sequence, WDDM large-page
-  allocation behaviour on silicon beyond the host-tested 2 MiB PTE encoding, discovering
-  display-engine/console reservations beyond the VGA/display aperture (the VGA/display aperture
-  and discovered WPR protected ranges are now excluded from the local budget and active VPR
-  fails closed), non-zero GPU UUID, and live validation of the BAR1 host-aperture table owner /
+  allocation behaviour on silicon beyond the host-tested 2 MiB PTE encoding, internal
+  display-instance/ISO/Pascal-EVO VGA-workspace reservations beyond the WDDM POST-display
+  console framebuffer (the VGA/display aperture, discovered WPR protected ranges and
+  BAR1-mapped POST console range are now excluded from the local budget and active VPR fails
+  closed), non-zero GPU UUID, and live validation of the BAR1 host-aperture table owner /
   host-aperture DDIs and all other Stage F paths
   (host-mocked only so far) under the hardware test plan. `Trial\PreGspStageERun`, `Trial\PreGspStageE`,
   `Trial\PreGspPublish`, `Trial\PreGspGrOwn` and `Trial\PreGspIntr` must not be enabled on the

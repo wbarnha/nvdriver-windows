@@ -22,6 +22,7 @@ use nv_win_core::fifo::pascal_channel::{
     self, GPFIFO_BYTES, GPFIFO_ENTRIES, USERD_BYTES, USERD_SLOTS,
 };
 use nv_win_core::gpu::gp106_gr_init::Topology;
+use nv_win_core::gpu::pre_gsp::display_plan::{self, PostDisplayInfo};
 use nv_win_core::gpu::pre_gsp::gr_plan::GrPlan;
 use nv_win_core::gpu::pre_gsp::state_probe::PreGspStateProbe;
 use nv_win_core::gpu::pre_gsp::wddm_plan::{self, PublicationPlan};
@@ -75,13 +76,26 @@ pub(crate) enum StageFError {
     /// Teardown could not establish hardware quiescence; GPU-visible memory
     /// and mappings were retained for a safe retry.
     Teardown(u32),
+    /// WDDM POST-display/console reservation geometry or range failure:
+    /// 1 invalid geometry, 2 arithmetic overflow, 3 outside BAR1, 4 outside
+    /// reported VRAM, 5 unreadable display fuse.
+    Display(u32),
+}
+
+fn display_error_detail(error: display_plan::Error) -> u32 {
+    match error {
+        display_plan::Error::InvalidGeometry => 1,
+        display_plan::Error::Overflow => 2,
+        display_plan::Error::OutsideBar1 => 3,
+        display_plan::Error::OutsideFramebuffer => 4,
+    }
 }
 
 impl StageFError {
     /// Stable `PreGspPub` / `PreGspRoot` failure code: 1 not POSTed, 2 FB
     /// owner, 3 plan, 4 not published, 5 driver VRAM reserve, 6 root shim,
     /// 7 BAR1 host-aperture/USERD binding, 8 channel submission, 9 runlist
-    /// submission.
+    /// submission, 10 teardown, 13 POST-display/console reservation.
     pub(crate) const fn code(self) -> u32 {
         match self {
             Self::NotPosted => 1,
@@ -94,6 +108,7 @@ impl StageFError {
             Self::Submit(_) => 8,
             Self::Runlist(_) => 9,
             Self::Teardown(_) => 10,
+            Self::Display(_) => 13,
         }
     }
 
@@ -115,7 +130,8 @@ impl StageFError {
             | Self::Bar1(detail)
             | Self::Submit(detail)
             | Self::Runlist(detail)
-            | Self::Teardown(detail) => detail,
+            | Self::Teardown(detail)
+            | Self::Display(detail) => detail,
         }
     }
 }
@@ -465,17 +481,74 @@ impl PreGspRuntime {
         host: Option<HostAperture>,
         reserved_bytes: u64,
     ) -> Result<(PublicationPlan, FbOwner), StageFError> {
+        Self::prepare_owned_with_display(
+            bar0,
+            bar1_bytes,
+            system_memory_bytes,
+            host,
+            reserved_bytes,
+            0,
+            None,
+        )
+    }
+
+    /// As [`Self::prepare_owned`], additionally converting a WDDM POST-display
+    /// framebuffer (`DxgkCbAcquirePostDisplayOwnership`) into one local-VRAM
+    /// console reservation excluded from the Windows local segment budget.
+    /// A framebuffer outside BAR1 (system memory or no POST display) adds no
+    /// range; invalid geometry or a range crossing BAR1/VRAM fails closed.
+    #[inline(never)]
+    pub(crate) fn prepare_owned_with_display(
+        bar0: &mut MappedBar0,
+        bar1_bytes: u64,
+        system_memory_bytes: u64,
+        host: Option<HostAperture>,
+        reserved_bytes: u64,
+        bar1_physical: u64,
+        post_display: Option<&PostDisplayInfo>,
+    ) -> Result<(PublicationPlan, FbOwner), StageFError> {
         let probe = PreGspStateProbe::read(&*bar0);
         if probe.posted() != Some(true) {
             return Err(StageFError::NotPosted);
         }
         let owner = FbOwner::discover(&mut *bar0).map_err(StageFError::Fb)?;
         let protected = owner.protected();
-        let mut excluded = [Range { start: 0, end: 0 }; 2];
+        let mut excluded = [Range { start: 0, end: 0 }; 3];
         let mut count = 0usize;
         for range in protected.into_iter().flatten() {
             excluded[count] = range;
             count += 1;
+        }
+        if let Some(info) = post_display {
+            let fb_bytes = probe
+                .vram_bytes()
+                .ok_or(StageFError::Plan(wddm_plan::Error::VramUnknown))?;
+            match info.vram_range(bar1_physical, bar1_bytes, fb_bytes) {
+                Ok(Some(range)) => {
+                    crate::klog::record(
+                        b"PreGspCons",
+                        1,
+                        range.start,
+                        range.end,
+                        range.end - range.start,
+                    );
+                    excluded[count] = range;
+                    count += 1;
+                }
+                Ok(None) => {
+                    crate::klog::record(b"PreGspCons", 0, 0, 0, 0);
+                }
+                Err(error) => {
+                    crate::klog::record(
+                        b"PreGspCons",
+                        0,
+                        u64::from(display_error_detail(error)),
+                        0,
+                        0,
+                    );
+                    return Err(StageFError::Display(display_error_detail(error)));
+                }
+            }
         }
         let plan = wddm_plan::publication(
             &probe,

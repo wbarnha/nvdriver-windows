@@ -4957,6 +4957,200 @@ fn publication_interface_tail_needs_both_version_and_extent() {
     assert!(unsafe { DxgkInterface::reserve_callback(&short) }.is_none());
 }
 
+unsafe extern "system" fn acquire_post_probe(
+    device: Handle,
+    info: *mut DxgkDisplayInformation,
+) -> NtStatusRaw {
+    if device as usize != 0x1234 || info.is_null() {
+        return NtStatus::INVALID_PARAMETER.raw();
+    }
+    unsafe {
+        *info = DxgkDisplayInformation {
+            width: 1920,
+            height: 1080,
+            pitch: 7680,
+            color_format: 22,
+            physical_address: 0x5000_0000 + 0x0100_0000,
+            target_id: 0,
+            acpi_id: 0,
+        };
+    }
+    0
+}
+
+unsafe extern "system" fn acquire_post_fail_probe(
+    _device: Handle,
+    _info: *mut DxgkDisplayInformation,
+) -> NtStatusRaw {
+    NtStatus::UNSUCCESSFUL.raw()
+}
+
+#[test]
+fn post_display_interface_tail_needs_version_and_extent_and_fuse_gates_discovery() {
+    let mut v: DxgkInterfaceV3 = unsafe { core::mem::zeroed() };
+    v.acquire_post_display_ownership = Some(acquire_post_probe);
+    for (version, size, available) in [
+        (0x5022, 0xe0, false),
+        (0x5023, 0xdf, false),
+        (0x5023, 0xe0, true),
+        (0xb004, 0x170, true),
+    ] {
+        v.prefix.version = version;
+        v.prefix.size = size;
+        let result =
+            unsafe { DxgkInterface::acquire_post_display_callback(from_mut(&mut v).cast()) };
+        assert_eq!(result.is_some(), available);
+    }
+    let short = DxgkInterface::empty();
+    assert!(unsafe { DxgkInterface::acquire_post_display_callback(&short) }.is_none());
+
+    with_adapter(|ctx| {
+        let bar = nv_win_abi::wddm::PciResourceBar {
+            bar_index: 0,
+            flags: 0,
+            physical_address: 0x2000_0000,
+            size: 0x0080_0000,
+        };
+        let mapped = unsafe { MappedBar0::map(bar) }.expect("mock BAR0");
+        ctx.bar0_map = mapped;
+        ctx.acquire_post_display = Some(acquire_post_probe);
+        ctx.dxgk_interface.device_handle = 0x1234usize as Pvoid;
+        // Mock BAR0 starts zero: display fuse bit 0 clear (display present).
+        unsafe { pre_gsp_post_display(ctx) }.expect("display fuse readable");
+        let info = ctx.post_display;
+        assert_eq!(
+            (info.width, info.height, info.pitch, info.color_format),
+            (1920, 1080, 7680, 22)
+        );
+        assert_eq!(info.physical_address, 0x5000_0000 + 0x0100_0000);
+
+        // Display fused off: callback is not called and no console range exists.
+        nv_win_core::gpu::MmioAccess::write32(
+            &mut ctx.bar0_map,
+            nv_win_core::gpu::display::profile::REG_FUSE_STATUS_OPT_DISPLAY,
+            1,
+        );
+        ctx.acquire_post_display = Some(acquire_post_fail_probe);
+        assert_eq!(unsafe { pre_gsp_post_display(ctx) }, Ok(()));
+        assert!(ctx.post_display.absent());
+
+        // Unreadable fuse fails closed.
+        nv_win_core::gpu::MmioAccess::write32(
+            &mut ctx.bar0_map,
+            nv_win_core::gpu::display::profile::REG_FUSE_STATUS_OPT_DISPLAY,
+            u32::MAX,
+        );
+        assert_eq!(
+            unsafe { pre_gsp_post_display(ctx) },
+            Err(crate::stage_f::StageFError::Display(5))
+        );
+
+        // Display present but acquisition fails: no POST framebuffer range.
+        nv_win_core::gpu::MmioAccess::write32(
+            &mut ctx.bar0_map,
+            nv_win_core::gpu::display::profile::REG_FUSE_STATUS_OPT_DISPLAY,
+            0,
+        );
+        assert_eq!(unsafe { pre_gsp_post_display(ctx) }, Ok(()));
+        assert!(ctx.post_display.absent());
+        unsafe { ctx.bar0_map.unmap() };
+    });
+}
+
+#[test]
+fn pre_gsp_stage_f_excludes_post_display_console_range_and_fails_closed() {
+    use nv_win_core::gpu::pre_gsp::display_plan::PostDisplayInfo;
+    use nv_win_core::gpu::pre_gsp::wddm_plan;
+
+    let bar = nv_win_abi::wddm::PciResourceBar {
+        bar_index: 0,
+        flags: 0,
+        physical_address: 0x2000_0000,
+        size: 0x0080_0000,
+    };
+    let mut mapped = unsafe { MappedBar0::map(bar) }.expect("mock BAR0");
+    nv_win_core::gpu::MmioAccess::write32(&mut mapped, 0x0002_240c, 2);
+    nv_win_core::gpu::MmioAccess::write32(&mut mapped, 0x0010_0ce0, 0x2b); // 4 GiB
+    nv_win_core::gpu::MmioAccess::write32(&mut mapped, 0x0012_006c, 2);
+    nv_win_core::gpu::MmioAccess::write32(&mut mapped, 0x0010_0cd0, 7);
+    nv_win_core::gpu::MmioAccess::write32(&mut mapped, 0x0010_0cd4, 5);
+    const BAR1_PA: u64 = 0x5000_0000;
+    const BAR1_BYTES: u64 = 256 << 20;
+    let info = PostDisplayInfo {
+        width: 1920,
+        height: 1080,
+        pitch: 7680,
+        color_format: 22,
+        physical_address: BAR1_PA + 0x0100_0000,
+    };
+    let (plan, _owner) = PreGspRuntime::prepare_owned_with_display(
+        &mut mapped,
+        BAR1_BYTES,
+        16 << 30,
+        None,
+        wddm_plan::GP107_RESERVED_BYTES,
+        BAR1_PA,
+        Some(&info),
+    )
+    .unwrap();
+    assert_eq!(
+        plan.memory.excluded_bytes,
+        wddm_plan::VGA_DISPLAY_BYTES + 0x7f_0000
+    );
+    assert_eq!(
+        plan.segments.local_bytes,
+        (3840 << 20) - wddm_plan::VGA_DISPLAY_BYTES - 0x7f_0000
+    );
+
+    // POST framebuffer in system memory (outside BAR1) adds no VRAM exclusion.
+    let system = PostDisplayInfo {
+        physical_address: 0x1_0000_0000,
+        ..info
+    };
+    let (plan, _owner) = PreGspRuntime::prepare_owned_with_display(
+        &mut mapped,
+        BAR1_BYTES,
+        16 << 30,
+        None,
+        wddm_plan::GP107_RESERVED_BYTES,
+        BAR1_PA,
+        Some(&system),
+    )
+    .unwrap();
+    assert_eq!(plan.memory.excluded_bytes, wddm_plan::VGA_DISPLAY_BYTES);
+
+    // Malformed POST-display geometry fails closed before any plan is built.
+    let bad = PostDisplayInfo { pitch: 100, ..info };
+    assert!(matches!(
+        PreGspRuntime::prepare_owned_with_display(
+            &mut mapped,
+            BAR1_BYTES,
+            16 << 30,
+            None,
+            wddm_plan::GP107_RESERVED_BYTES,
+            BAR1_PA,
+            Some(&bad),
+        ),
+        Err(crate::stage_f::StageFError::Display(1))
+    ));
+
+    // A mapped console range crossing the reported VRAM fails closed.
+    nv_win_core::gpu::MmioAccess::write32(&mut mapped, 0x0010_0ce0, 0x120); // 18 MiB usable
+    assert!(matches!(
+        PreGspRuntime::prepare_owned_with_display(
+            &mut mapped,
+            512 << 20,
+            16 << 30,
+            None,
+            0,
+            BAR1_PA,
+            Some(&info),
+        ),
+        Err(crate::stage_f::StageFError::Display(4))
+    ));
+    unsafe { mapped.unmap() };
+}
+
 #[test]
 fn publication_reservations_and_failures_preserve_the_ddi_contract() {
     with_adapter(|ctx| {

@@ -713,13 +713,54 @@ segment budgets (a flat mock 4 GiB board with the 256 MiB GP107 reserve now
 reports 3840 MiB - 256 KiB; a real discovery additionally subtracts both WPR
 ranges, e.g. 3840 MiB - 768 KiB for two 256 KiB WPRs in `tests/miniport/fb.rs`,
 and additional display reservations can be merged). Still host-tested only:
-display-engine/console reservations beyond the legacy VGA aperture are not
+internal display-engine reservations beyond the POST framebuffer (display
+instance memory, ISO heap, Pascal EVO VGA-workspace register) are not separately
 discovered yet, and WPR/VPR exclusions are not silicon-verified. Validation:
 `target\validate-after-pascal-segment-exclusions.log` ALL 6/6 gates passed;
 workspace lib 6143 passed / 164 ignored, miniport 503 passed, `.sys` 860,672
 bytes SHA-256 `bdaa7574218870da72f001010b092b294a6f18ae5916084c034afcd925d5bf91`,
 largest stack 984 B (after keeping `PreGspRuntime::prepare_owned` out of line),
 0 SIMD.
+
+**Stage F POST-display/console reservation discovery landed (`display_plan.rs`,
+`stage_f.rs`, `dxgk.rs`, `[V]` host-tested behind `Trial\PreGspPublish`):**
+`nv_win_core::gpu::pre_gsp::display_plan` decodes the WDDM
+`DXGK_DISPLAY_INFORMATION` subset (`Width`, `Height`, `Pitch`, `ColorFormat`,
+`PhysicAddress`) and maps an active POST framebuffer inside the linear BAR1
+aperture to a local VRAM console range of `Pitch * Height` bytes rounded up to
+64 KiB (the RM console granularity). A zeroed/no-POST result or a physical
+address outside BAR1 adds no range; invalid geometry, range crossing BAR1, or a
+range exceeding reported VRAM fails closed (`display_plan::Error`; mapped to
+`StageFError::Display` 1-4 and `PreGspPub` code 13). `dxgk.rs` captures
+`DxgkCbAcquirePostDisplayOwnership` from `DXGKRNL_INTERFACE` `+0xd8` only when
+`version >= WDDM2_0` and `size >= 0xe0`; `pre_gsp_post_display` reads
+`NV_FUSE_STATUS_OPT_DISPLAY` `0x21c04` (unreadable fails closed Display 5,
+fused-off skips acquisition), calls the callback at PASSIVE_LEVEL, records
+`PreGspDisp` `[state, status|width<<32, height|pitch<<32, physical]`, and stages
+the result in `WddmAdapterContext`. Calling Acquire claims POST display
+ownership; the existing
+`DxgkDdiStopDeviceAndReleasePostDisplayOwnership`/StopDevice path releases it.
+`PreGspRuntime::prepare_owned_with_display` appends the console range to the
+discovered WPR exclusions (filling the fourth `ExcludedRanges` slot with the
+fixed VGA aperture), logs `PreGspCons` `[1, start, end, bytes]` or failure/zero,
+and passes the union into `wddm_plan::publication`. Read-only
+`stage_f_report`/`stage_f_plan` remain unchanged (VGA + WPR diagnostic path only
+without the WDDM callback). Host tests: core `display_plan` 3 (absent/invalid
+metadata, 64 KiB rounding/BAR1 mapping, OutsideBar1/OutsideFramebuffer/overflow
+fail-closed); miniport
+`contracts::post_display_interface_tail_needs_version_and_extent_and_fuse_gates_discovery`
+(interface tail version/size gate, `+0xd8` callback, display fuse gating,
+callback failure) and
+`contracts::pre_gsp_stage_f_excludes_post_display_console_range_and_fails_closed`
+(console subtraction, outside-BAR1 no-op, invalid geometry/VRAM fail-closed).
+Still open: internal display-instance/ISO/VGA-workspace reservations for Pascal
+EVO are not separately derived, real `DxgkCbAcquirePostDisplayOwnership`
+framebuffer data on the dock is unverified, and the console exclusion is
+host-tested only. Validation:
+`target\validate-after-pascal-display-console.log` ALL 6/6 gates passed;
+workspace lib 6146 passed / 164 ignored, miniport 527 passed, `.sys` 872,448
+bytes SHA-256 `048f7604eea7a4935e630e63776109ebf23d4c8b8ebcf7b732531e1df1286994`,
+largest stack 1000 B, 0 SIMD.
 
 ### Stage F - WDDM adapter publication
 Only after the pre-GSP receipt proves MC/ACR/PMU/FECS and memory are owned can StartDevice
@@ -951,9 +992,10 @@ and kernel `pregsp_intr` behind `Trial\PreGspIntr`; channels are published on ru
 the completion worker can be woken by GR/CE/PMU/FECS hardware interrupts, with the `GP_GET`
 timeout poll retained only as a lost-edge fallback), per-VA range TLB invalidation beyond
 the host-tested per-PDB all-VA sequence, WDDM large-page allocation behaviour on silicon
-beyond the host-tested 2 MiB PTE encoding, display-engine/console reservations beyond the
-legacy VGA aperture (the VGA/display aperture and discovered WPR protected ranges are now
-excluded from the local budget and active VPR fails closed), live verification of the Pascal
+beyond the host-tested 2 MiB PTE encoding, internal display-instance/ISO/Pascal-EVO
+VGA-workspace reservations beyond the WDDM POST-display console framebuffer (the VGA/display
+aperture, discovered WPR protected ranges, and BAR1-mapped POST console range are now excluded
+from the local budget and active VPR fails closed), live verification of the Pascal
 BAR1 host-aperture table owner / host-aperture DDIs
 (host-tested), and a non-zero GPU UUID; `Trial\PreGspPublish`, `Trial\PreGspGrOwn`,
 `Trial\PreGspIntr`, `Trial\PreGspStageE` and `Trial\PreGspStageERun` are host-tested only and

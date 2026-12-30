@@ -15,9 +15,12 @@ the recommended path is an isolated test environment.
   `Trial\PreGspGrOwn` persistent GR/golden-context ownership, host-mocked
   per-channel GR MAIN context creation over that golden context, host-mocked
   per-PDB Pascal TLB invalidation for WDDM channels, host-mocked Pascal 2 MiB
-  large-page PTE encoding with `LargePageSupported` advertised, and host-mocked
+  large-page PTE encoding with `LargePageSupported` advertised, host-mocked
   Stage F exclusion of the 256 KiB VGA/display aperture plus discovered WPR
-  protected ranges (active VPR refuses discovery) from the Windows local budget);
+  protected ranges (active VPR refuses discovery), and host-mocked WDDM
+  POST-display console framebuffer discovery via
+  `DxgkCbAcquirePostDisplayOwnership` + display-fuse gating from the Windows
+  local budget);
   `tools\validate_all.ps1` 6/6 gates pass with LLVM on `PATH`.
   StartDevice on Pascal is still fail-closed: read-only preflight, logs
   `PreGspProbe`, `PreGspCfg`, `PreGspFw` (43-role container), `PreGspStop` code
@@ -342,10 +345,15 @@ fecs_mailbox0|gr_status<<32, unload_failed]`, tag 4 cleanup detail, tag 0
 2 MiB region, and `PreGspPub` code 12 fail-closed),
 `PreGspVram`, `PreGspEng` (`[1,
 hardware_count, mask_lo, mask_hi]` or failure `[0, 15, detail, 0]`),
+`PreGspDisp` (state 0 unreadable fuse failure, 1 callback absent, 2 display
+fused off, 3 callback result `[status|width<<32, height|pitch<<32, physical]`),
+`PreGspCons` (`[1, start, end, bytes]` for a BAR1-mapped POST console range or
+`[0, detail, 0, 0]` for no range/failure),
 `PreGspPub` tag 1 `[fb_bytes, local_bytes, aperture_bytes]` (on a flat mock
 4 GiB board with the 256 MiB GP107 reserve, `local_bytes = 3840 MiB - 256 KiB`
-for the VGA/display aperture; real discovery also subtracts both WPR ranges),
-`PreGspBar1`
+for the VGA/display aperture; real discovery also subtracts both WPR ranges and
+any BAR1-mapped POST-display console range; invalid display geometry fails with
+`PreGspPub` code 13), `PreGspBar1`
 (`[1, userd_pool_fb, userd_va, table_fb]`, with `userd_va` = 224 MiB for a 256
 MiB host-aperture BAR1 or 0x200000 without a host aperture, or failure),
 `HostApMap`/`HostApUnmap` on the first host-aperture DDI calls (with

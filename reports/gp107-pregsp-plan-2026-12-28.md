@@ -618,14 +618,39 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
       `pregsp::stage_f_plan_excludes_discovered_wpr_and_vga_display_ranges`,
       `fb` protected-range + active-VPR refusal assertions, updated Stage F budgets and
       `contracts` published segment descriptors (flat mock: 3840 MiB - 256 KiB locally; real
-      discovery additionally subtracts WPR ranges). Display-engine/console reservations beyond
-      the VGA aperture and silicon verification remain open.
+      discovery additionally subtracts WPR ranges). Internal display-instance/ISO/Pascal-EVO
+      VGA-workspace reservations beyond the POST framebuffer and silicon verification remain
+      open.
+    - Stage F POST-display/console reservation discovery (`[V]` host-tested behind
+      `Trial\PreGspPublish`): new core `gpu::pre_gsp::display_plan` decodes the WDDM
+      `DXGK_DISPLAY_INFORMATION` subset (width/height/pitch/color format/physical address),
+      maps an active POST framebuffer inside the linear BAR1 aperture to local VRAM, rounds
+      `Pitch * Height` up to 64 KiB (RM console granularity), and returns `Ok(None)` for
+      absent/outside-BAR1 displays while invalid geometry/overflow/BAR1/VRAM crossings fail
+      closed (`display_plan::Error` -> `StageFError::Display` 1..4, `PreGspPub` code 13).
+      `dxgk.rs` captures `DxgkCbAcquirePostDisplayOwnership` from `DXGKRNL_INTERFACE +0xd8`
+      when `version >= WDDM2_0` and `size >= 0xe0`; `pre_gsp_post_display` reads
+      `NV_FUSE_STATUS_OPT_DISPLAY` `0x21c04` (unreadable fails closed Display 5; fused-off
+      skips acquisition), calls the callback, logs `PreGspDisp`
+      `[state, status|width<<32, height|pitch<<32, physical]`, and stores the info in
+      `WddmAdapterContext`. `PreGspRuntime::prepare_owned_with_display` subtracts the
+      console range alongside VGA and WPR exclusions, logs `PreGspCons`
+      `[1, start, end, bytes]` (or 0/failure), and keeps read-only `stage_f_report` unchanged.
+      Calling Acquire claims POST display ownership; existing
+      `DxgkDdiStopDeviceAndReleasePostDisplayOwnership`/StopDevice releases it. Host tests:
+      core `display_plan` 3 (absent/invalid geometry, BAR1 mapping/64 KiB rounding,
+      OutsideBar1/OutsideFramebuffer/overflow fail-closed) and miniport
+      `contracts::post_display_interface_tail_needs_version_and_extent_and_fuse_gates_discovery`,
+      `contracts::pre_gsp_stage_f_excludes_post_display_console_range_and_fails_closed`.
+      Internal display-instance/ISO/VGA-workspace reservations for Pascal EVO and live
+      `AcquirePostDisplayOwnership` data on the dock remain open.
 - Gap: the six-client PMU ACR shadow, SEC2 runner/PMU start, VRAM owner, persistent GR
   ownership, host-mocked per-channel GR context creation, per-PDB channel TLB invalidation,
-  host-tested 2 MiB large-page PTE encoding, host-tested Stage F VGA/display and WPR/VPR
-  segment exclusions and interrupt path are staged/wired offline, but live hardware readiness
-  still needs exclusive framebuffer ownership/display reservation policy (display reservations
-  beyond the legacy VGA aperture are not discovered yet), kernel DMA/IOMMU + BAR2/PRAMIN
+  host-tested 2 MiB large-page PTE encoding, host-tested Stage F VGA/display, WPR/VPR and
+  POST-display/console segment exclusions and interrupt path are staged/wired offline, but
+  live hardware readiness still needs exclusive framebuffer ownership/display reservation
+  policy (internal display-instance/ISO/VGA-workspace reservations are not separately
+  derived; WDDM POST console range is host-tested only), kernel DMA/IOMMU + BAR2/PRAMIN
   ownership, and hardware verification of the GP107 PTOP/SEC2/PMU/GR/interrupt sequences,
   per-channel GR context binding and large-page allocation behaviour.
 - Validation after Stage B (`[V]`, `target\validate-after-stageb-final.log`):
@@ -887,6 +912,18 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
   frame. `Trial\PreGspStageERun`, `Trial\PreGspStageE`, `Trial\PreGspPublish`,
   `Trial\PreGspIntr` and `Trial\PreGspGrOwn` remain host-tested only and are not enabled
   on the dock.
+- Validation after Stage F POST-display/console reservation discovery (`[V]`,
+  `target\validate-after-pascal-display-console.log`): `tools\validate_all.ps1` with
+  LLVM on `PATH` **ALL 6/6 GATES PASSED** (fmt, clippy `-D warnings`, workspace lib
+  6146 passed / 164 ignored incl. 3 new `display_plan` tests, miniport 527 tests incl.
+  `contracts::post_display_interface_tail_needs_version_and_extent_and_fuse_gates_discovery`
+  and `contracts::pre_gsp_stage_f_excludes_post_display_console_range_and_fails_closed`,
+  Python gate tests, release `.sys` 872,448 bytes SHA-256
+  `048f7604eea7a4935e630e63776109ebf23d4c8b8ebcf7b732531e1df1286994`, PE gate
+  `passed: true`, largest stack 1000 B, 0 SIMD, 0 errors; kernel build has only the
+  pre-existing LNK4216 linker-info warning). `Trial\PreGspStageERun`,
+  `Trial\PreGspStageE`, `Trial\PreGspPublish`, `Trial\PreGspIntr` and
+  `Trial\PreGspGrOwn` remain host-tested only and are not enabled on the dock.
 
 ## Work plan
 

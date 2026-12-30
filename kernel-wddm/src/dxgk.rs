@@ -313,6 +313,42 @@ const _: () = {
     assert!(size_of::<DxgkInterfaceV2>() == 0x120);
 };
 
+/// WDDM `DXGK_DISPLAY_INFORMATION` x64 layout (`0x20` bytes). Used by
+/// `DxgkCbAcquirePostDisplayOwnership` to describe the POST framebuffer.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct DxgkDisplayInformation {
+    pub width: u32,
+    pub height: u32,
+    pub pitch: u32,
+    pub color_format: u32,
+    pub physical_address: u64,
+    pub target_id: u32,
+    pub acpi_id: u32,
+}
+const _: () = {
+    assert!(size_of::<DxgkDisplayInformation>() == 0x20);
+    assert!(offset_of!(DxgkDisplayInformation, physical_address) == 0x10);
+    assert!(offset_of!(DxgkDisplayInformation, target_id) == 0x18);
+    assert!(offset_of!(DxgkDisplayInformation, acpi_id) == 0x1c);
+};
+
+type AcquirePostDisplayFn =
+    unsafe extern "system" fn(Handle, *mut DxgkDisplayInformation) -> NtStatusRaw;
+
+/// `DXGKRNL_INTERFACE` prefix through `DxgkCbAcquirePostDisplayOwnership` at
+/// `+0xd8` (Win8/WDDM 1.2+ addition; verified against WDK `dispmprt.h`).
+#[repr(C)]
+struct DxgkInterfaceV3 {
+    prefix: DxgkInterface,
+    intervening: [Pvoid; 7],
+    acquire_post_display_ownership: Option<AcquirePostDisplayFn>,
+}
+const _: () = {
+    assert!(offset_of!(DxgkInterfaceV3, acquire_post_display_ownership) == 0xd8);
+    assert!(size_of::<DxgkInterfaceV3>() == 0xe0);
+};
+
 impl DxgkInterface {
     unsafe fn reserve_callback(interface: *const Self) -> Option<ReserveRange> {
         let prefix = unsafe { &*interface };
@@ -322,6 +358,18 @@ impl DxgkInterface {
             return None;
         }
         unsafe { (*interface.cast::<DxgkInterfaceV2>()).reserve }
+    }
+
+    unsafe fn acquire_post_display_callback(
+        interface: *const Self,
+    ) -> Option<AcquirePostDisplayFn> {
+        let prefix = unsafe { &*interface };
+        if prefix.version < DXGKDDI_INTERFACE_VERSION_WDDM2_0
+            || (prefix.size as usize) < size_of::<DxgkInterfaceV3>()
+        {
+            return None;
+        }
+        unsafe { (*interface.cast::<DxgkInterfaceV3>()).acquire_post_display_ownership }
     }
 
     pub const fn empty() -> Self {
@@ -510,6 +558,7 @@ pub struct WddmAdapterContext {
     pub physical_device_object: *mut DeviceObject,
     pub dxgk_interface: DxgkInterface,
     reserve_range: Option<ReserveRange>,
+    acquire_post_display: Option<AcquirePostDisplayFn>,
     handles: allocation::Callbacks,
     allocations: allocation::Store,
     reservation_extra: u64,
@@ -594,6 +643,9 @@ pub struct WddmAdapterContext {
     /// DxgkDdiNotifySurpriseRemoval reported the hardware gone. Pre-GSP
     /// teardown must then release software state without touching BAR0.
     surprise_removed: AtomicBool,
+    /// Last read-only WDDM POST-display information for Stage F (all-zero
+    /// means no POST framebuffer/range).
+    post_display: nv_win_core::gpu::pre_gsp::display_plan::PostDisplayInfo,
     /// Notification event signaled whenever fallback retry work is queued for this adapter.
     cuda_limit_retry_wake: core::cell::UnsafeCell<KEvent>,
     /// Lifecycle-managed system thread (`PsCreateSystemThread` + `KeWaitForSingleObject` join +
@@ -2505,6 +2557,8 @@ unsafe fn admit_start(
     ctx.hw_exec = hw;
     ctx.dxgk_interface = unsafe { *dxgk_interface };
     ctx.reserve_range = unsafe { DxgkInterface::reserve_callback(dxgk_interface) };
+    ctx.acquire_post_display =
+        unsafe { DxgkInterface::acquire_post_display_callback(dxgk_interface) };
     ctx.handles = unsafe { allocation::Callbacks::load(dxgk_interface) };
     ctx.reservation_extra = 0;
     ctx.access = Access::default();
@@ -2523,6 +2577,7 @@ unsafe fn admit_start(
     ctx.d3d_q_head.store(0, Ordering::Release);
     ctx.d3d_q_tail.store(0, Ordering::Release);
     ctx.gsp_lock.word.store(0, Ordering::Release);
+    ctx.post_display = nv_win_core::gpu::pre_gsp::display_plan::PostDisplayInfo::default();
     ctx.surprise_removed.store(false, Ordering::Release);
     // No completion thread of this adapter exists here (checked above).
     unsafe { ctx.gsp_lock.intr.open() };
@@ -4178,6 +4233,57 @@ unsafe extern "system" fn dxgk_ddi_unload() {
     unsafe { boot_registry::unpublish() };
 }
 
+/// Read-only display/POST framebuffer discovery for Stage F. The Pascal
+/// display fuse gates display absence; when display is fused on and the WDDM
+/// interface exposes `DxgkCbAcquirePostDisplayOwnership` (+0xd8), the callback
+/// reports the current POST framebuffer. A non-success callback status means
+/// no representable POST framebuffer (no console VRAM reservation); an
+/// unreadable display fuse fails closed. Calling Acquire claims POST display
+/// ownership; `DxgkDdiStopDeviceAndReleasePostDisplayOwnership` releases it
+/// during the existing StopDevice path.
+#[inline(never)]
+unsafe fn pre_gsp_post_display(
+    ctx: &mut WddmAdapterContext,
+) -> Result<(), crate::stage_f::StageFError> {
+    ctx.post_display = nv_win_core::gpu::pre_gsp::display_plan::PostDisplayInfo::default();
+    let fuse = MmioAccess::read32(
+        &ctx.bar0_map,
+        nv_win_core::gpu::display::profile::REG_FUSE_STATUS_OPT_DISPLAY,
+    );
+    if nv_win_core::gpu::pre_gsp::state_probe::is_unreadable(fuse) {
+        klog::record(b"PreGspDisp", 0, 0, 0, u64::from(fuse));
+        return Err(crate::stage_f::StageFError::Display(5));
+    }
+    if !nv_win_core::gpu::display::DisplayProfile::is_fused_enabled(fuse) {
+        klog::record(b"PreGspDisp", 2, 0, 0, u64::from(fuse));
+        return Ok(());
+    }
+    let Some(acquire) = ctx.acquire_post_display else {
+        klog::record(b"PreGspDisp", 1, 0, 0, u64::from(fuse));
+        return Ok(());
+    };
+    let mut raw = DxgkDisplayInformation::default();
+    let status = unsafe { acquire(ctx.dxgk_interface.device_handle, &mut raw) };
+    klog::record(
+        b"PreGspDisp",
+        3,
+        u64::from(status as u32) | (u64::from(raw.width) << 32),
+        u64::from(raw.height) | (u64::from(raw.pitch) << 32),
+        raw.physical_address,
+    );
+    if status < 0 {
+        return Ok(());
+    }
+    ctx.post_display = nv_win_core::gpu::pre_gsp::display_plan::PostDisplayInfo {
+        width: raw.width,
+        height: raw.height,
+        pitch: raw.pitch,
+        color_format: raw.color_format,
+        physical_address: raw.physical_address,
+    };
+    Ok(())
+}
+
 /// Stage F pre-GSP publication attempt, gated by `Trial\PreGspPublish`.
 /// Builds the plan from the read-only probe and reversible VRAM owner, applies
 /// the Pascal identity/VRAM/RM values and zero interrupt vector map, activates
@@ -4237,12 +4343,24 @@ unsafe fn pre_gsp_publish(
                 | (u64::from(ctx.pregsp_intr.vector_mask()) << 40),
         );
     }
-    let (plan, owner) = match crate::stage_f::PreGspRuntime::prepare_owned(
+    if let Err(error) = unsafe { pre_gsp_post_display(ctx) } {
+        klog::record(
+            b"PreGspPub",
+            0,
+            u64::from(error.code()),
+            u64::from(error.detail()),
+            0,
+        );
+        return NtStatus::NOT_SUPPORTED.raw();
+    }
+    let (plan, owner) = match crate::stage_f::PreGspRuntime::prepare_owned_with_display(
         &mut ctx.bar0_map,
         ctx.bar1_size,
         ctx.rm_server.system_memory_bytes,
         host,
         reserved,
+        ctx.bar1_pa,
+        Some(&ctx.post_display),
     ) {
         Ok(value) => value,
         Err(error) => {

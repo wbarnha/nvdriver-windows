@@ -33,7 +33,10 @@ driver, certificate, or GPU state was changed.**
   `Cert:\LocalMachine\My`; `build_driver.ps1` creates the CurrentUser cert.
 - `C:\Users\willi\nvdriver-package` does not exist yet. `target\package` is stale
   and unsigned (632,320 B `.sys`, old 12/26/2026 INF) — do not use it.
-  `target\wddm\nvdriver_wddm.sys` is the current unsigned build.
+  `target\wddm\nvdriver_wddm.sys` is the current unsigned build. Latest build also
+  adds `PreGspDisp`/`PreGspCons` logging for WDDM POST-display console discovery;
+  if the dock GPU is not the POST device, `DxgkCbAcquirePostDisplayOwnership` may
+  return an empty framebuffer and no console range is subtracted.
 - No `NvdriverBootGuard` scheduled task or state directory exists.
 - Free space on C: ~59 GiB (enough for the ~80 MiB host-UMD package).
 
