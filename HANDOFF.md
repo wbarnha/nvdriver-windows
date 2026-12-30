@@ -10,7 +10,7 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 - Fixed: completion from a channel release semaphore instead of `GP_GET` (unverified on silicon), stale root claim, display fallback (publication now fails on an unreadable `0x619f04`/`0x2a78`), surprise-removal reset, installer adapter isolation, virtual submissions on the pre-GSP path, Pascal TLB invalidate for paging.
 - POST display release now returns `STATUS_NOT_SUPPORTED`; on UEFI-only systems a PnP stop then needs a reboot.
 - Still open: no paging engine (copy or fill paging buffers fault), 8 channels and about 32 root lifetimes per publication, no Pascal engine reset. Not ready for `Trial\PreGspPublish`.
-- [V] offline only. Details and counts: `reports/gp107-pregsp-review-2026-12-30.md`, "Third review". Before any VM run: `tools\validate_all.ps1` on Windows.
+- [V] offline only. `tools\validate_all.ps1` passed 6/6 on `windows-latest` CI at `58c06f6` (run `52818613080`). Details and counts: `reports/gp107-pregsp-review-2026-12-30.md`, "Third review".
 
 ## 2026-12-30 · GP107 pre-GSP, second review: seven findings (branch `fix/gp107-pregsp-review-round-2` on `ab0a70b`, host work only)
 

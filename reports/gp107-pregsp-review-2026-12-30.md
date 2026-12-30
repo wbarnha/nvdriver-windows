@@ -508,7 +508,7 @@ unless marked otherwise. No driver load, VM, GPU or registry change.
 | P2 | Stale root ownership after a failed replacement | Fixed and tested | `f6cba56` |
 | P3 | Undersized display reservation fallback | Fixed and tested | `b78c8a4` |
 | P4 | Surprise-removal reset lost submitted fences | Fixed and tested | `2ed32a8` |
-| P5 | Installer wrote unrelated adapter keys | Fixed and tested (PowerShell 7 mocks only) | `6743c7b` |
+| P5 | Installer wrote unrelated adapter keys | Fixed and tested (mocked registry) | `6743c7b` |
 | P6 | POST display released without a connectivity check | Partially fixed; detection blocked by missing hardware evidence | `5d059e4` |
 
 ### P1. Completion is a semaphore release, not `GP_GET`
@@ -629,8 +629,9 @@ restart gates are unchanged. `tools/umd_registry.ps1`
 Tests: `tools/test_install_driver.ps1`, now 30 cases (all mocked, the real
 registry is never touched); 5 of 5 seeded faults in the new logic were caught.
 
-Unverified: Windows PowerShell 5.1 (the scripts use no PowerShell 7 operators).
-An INF of a machine-local package can still carry UMD values that PnP writes.
+The mocked tests ran under PowerShell 7.4.6 and, in CI, Windows PowerShell 5.1.
+Unverified: a real registry. An INF of a machine-local package can still carry
+UMD values that PnP writes.
 
 ### P6. POST display release is refused
 
@@ -712,15 +713,23 @@ Run on Linux with Rust 1.100.1. "Before" is the round-2 branch after its merge o
 | `tools/test_install_driver.ps1`, PowerShell 7.4.6 | 27 cases | 30 cases |
 | Release `.sys`, cross-built with `lld-link`, PE gate | 910,336 bytes, stack 904 | 912,384 bytes, stack 904, 0 SIMD |
 
-Not run: `tools/validate_all.ps1` as one command on Windows, Windows PowerShell
-5.1, a link against the real WDK libraries, `inf2cat`, `signtool`, Driver
+**Windows CI, `58c06f6`** (GitHub Actions run `52818613080`, `windows-latest`,
+dispatched by hand): `tools\validate_all.ps1` passed all 6 gates. 7,054 tests
+passed, 0 failed, 164 ignored (miniport 572); installer 30 cases under
+`powershell.exe` 5.1; 104 callbacks checked; `.sys` 914,432 bytes, SHA-256
+`196b62089ee20153c1d8b728982ac13dea6cb2b44850c685543fdcdb5ace2132`, largest
+stack 904 bytes, 0 SIMD instructions. Commits after `58c06f6` change only
+Markdown.
+
+The CI log does not say whether the link used WDK kernel libraries or the
+repository's `.def` import libraries. Not run: `inf2cat`, `signtool`, Driver
 Verifier, any VM and any GPU.
 
 ### Readiness for an isolated VM
 
 Not ready for publication (`Trial\PreGspPublish`). The next reasonable step is
-still the staged, read-only probes in a disposable VFIO VM with KDNET, after the
-Windows gate passes. Before publication: a paging engine or proof that VidMm
+still the staged, read-only probes in a disposable VFIO VM with KDNET. Before
+publication: a paging engine or proof that VidMm
 never needs copy or fill on this configuration, measured slot and root-table use,
 and a silicon check of the release sequence. Expect TDR recovery of a hung engine
 to fail.
