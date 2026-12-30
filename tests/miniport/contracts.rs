@@ -869,7 +869,7 @@ fn pre_gsp_published_segments_use_segment_plan_without_gsp_identity() {
         );
         assert_eq!(
             u64::from_le_bytes(local[0x10..0x18].try_into().unwrap()),
-            (3840 << 20) - wddm_plan::VGA_DISPLAY_BYTES
+            3840 << 20
         );
         assert_eq!(
             u64::from_le_bytes(local[0x28..0x30].try_into().unwrap()),
@@ -877,32 +877,319 @@ fn pre_gsp_published_segments_use_segment_plan_without_gsp_identity() {
         );
         assert_eq!(&local[0x30..0x34], &0x0200u32.to_le_bytes());
 
-        // Legacy exports also route through the plan and never carry the host
-        // aperture even though the modern descriptor above does.
-        for (kind, stride, flag_offset) in [(2u32, 0x38usize, 0x30usize), (5, 0x48, 0)] {
+        // The VGA aperture is reported as an invalid range, which the legacy
+        // descriptors cannot express: Windows gets no descriptor from them.
+        assert_eq!(&local[0x38..0x3c], &1u32.to_le_bytes());
+        for (kind, stride) in [(2u32, 0x38usize), (5, 0x48)] {
             let mut h = [0u8; 0x20];
             let mut legacy = std::vec![0x55u8; stride * 2];
             assert_eq!(segment_query(ctx, kind, &mut h), 0);
             h[8..16].copy_from_slice(&(legacy.as_mut_ptr() as usize).to_le_bytes());
-            assert_eq!(segment_query(ctx, kind, &mut h), 0);
-            let base = if kind == 5 { 8 } else { 0 };
-            let aperture = &legacy[..stride];
             assert_eq!(
-                u64::from_le_bytes(aperture[base + 16..base + 24].try_into().unwrap()),
-                8 << 30
+                segment_query(ctx, kind, &mut h),
+                NtStatus::NOT_SUPPORTED.raw(),
+                "type {kind}"
             );
-            let local = &legacy[stride..stride * 2];
-            let flags = u32::from_le_bytes(local[flag_offset..flag_offset + 4].try_into().unwrap());
+            assert!(legacy[stride..].iter().all(|&byte| byte == 0x55));
+        }
+    });
+}
+
+/// Publishes the reviewed example: a 4 GiB card whose firmware scans out of
+/// BAR1 + 16 MiB, which is segment page 0x100.
+fn publish_with_post_framebuffer(ctx: &mut WddmAdapterContext) {
+    use nv_win_core::gpu::pre_gsp::{display_plan::PostDisplayInfo, wddm_plan};
+    const BAR1_PA: u64 = 0x5000_0000;
+    const BAR1_SIZE: u64 = 256 << 20;
+    let bar = nv_win_abi::wddm::PciResourceBar {
+        bar_index: 0,
+        flags: 0,
+        physical_address: 0x2000_0000,
+        size: 0x0080_0000,
+    };
+    ctx.bar0_map = unsafe { MappedBar0::map(bar) }.expect("mock BAR0");
+    for (offset, value) in [
+        (0x0002_240c, 2),
+        (0x0010_0ce0, 0x2b),
+        (0x0012_006c, 2),
+        (0x0010_0cd0, 7),
+        (0x0010_0cd4, 5),
+        (0x0010_0c80, 0x0020_8001),
+    ] {
+        nv_win_core::gpu::MmioAccess::write32(&mut ctx.bar0_map, offset, value);
+    }
+    let info = PostDisplayInfo {
+        width: 1920,
+        height: 1080,
+        pitch: 7680,
+        color_format: 22,
+        physical_address: BAR1_PA + 0x0100_0000,
+    };
+    let host = nv_win_core::mmu::pascal_wddm::bar1_host_aperture(BAR1_PA, BAR1_SIZE);
+    let (plan, owner) = crate::stage_f::PreGspRuntime::prepare_owned_with_display(
+        &mut ctx.bar0_map,
+        BAR1_SIZE,
+        16 << 30,
+        host,
+        wddm_plan::GP107_RESERVED_BYTES,
+        BAR1_PA,
+        Some(&info),
+        true,
+    )
+    .unwrap();
+    ctx.pre_gsp.activate(plan, owner).unwrap();
+    ctx.pre_gsp
+        .bind_bar1(&mut ctx.bar0_map, BAR1_PA, BAR1_SIZE)
+        .unwrap();
+    ctx.access.bind();
+}
+
+#[test]
+fn pre_gsp_segment_memory_state_reports_the_published_invalid_ranges() {
+    with_adapter(|ctx| {
+        publish_with_post_framebuffer(ctx);
+        let untouched = MemoryRange {
+            segment_offset: 0x5555,
+            size_in_bytes: 0x5555,
+        };
+        let mut ranges = [untouched; 3];
+        let mut query = |segment: u16, count: u32, ranges: *mut MemoryRange| {
+            let mut state = QuerySegmentMemoryState {
+                driver_segment_id: segment,
+                physical_adapter_index: 0,
+                count,
+                ranges,
+            };
+            let mut arg: DxgkArgQueryAdapterInfo = unsafe { core::mem::zeroed() };
+            arg.r#type = 12;
+            arg.output_data = (&raw mut state).cast();
+            arg.output_data_size = 0x10;
+            unsafe { dxgk_ddi_query_adapter_info(from_mut(ctx).cast(), &mut arg) }
+        };
+        let p = ranges.as_mut_ptr();
+        // Wrong segment, wrong count or no output: an incomplete list would let
+        // Windows use the framebuffer.
+        for (segment, count, out) in [
+            (1, 2, p),
+            (2, 1, p),
+            (2, 3, p),
+            (2, 0, p),
+            (2, 2, null_mut()),
+        ] {
             assert_eq!(
-                flags & 0x2000,
-                0,
-                "type {kind} must not export host aperture"
-            );
-            assert_eq!(
-                u64::from_le_bytes(local[base + 16..base + 24].try_into().unwrap()),
-                (3840 << 20) - wddm_plan::VGA_DISPLAY_BYTES
+                query(segment, count, out),
+                NtStatus::INVALID_PARAMETER.raw()
             );
         }
+        assert_eq!(ranges, [untouched; 3]);
+        assert_eq!(query(2, 2, p), 0);
+        assert_eq!(
+            ranges,
+            [
+                MemoryRange {
+                    segment_offset: 0,
+                    size_in_bytes: 0x4_0000,
+                },
+                MemoryRange {
+                    segment_offset: 0x100_0000,
+                    size_in_bytes: 0x7f_0000,
+                },
+                untouched,
+            ]
+        );
+        ctx.pre_gsp.unpublish(&mut ctx.bar0_map).unwrap();
+        unsafe { ctx.bar0_map.unmap() };
+    });
+}
+
+#[test]
+fn pre_gsp_host_aperture_never_maps_an_excluded_page() {
+    use nv_win_core::mmu::pascal_wddm;
+    with_adapter(|ctx| {
+        publish_with_post_framebuffer(ctx);
+        let bar1 = ctx.pre_gsp.bar1_plan();
+        let pte = |ctx: &WddmAdapterContext, page: u32| {
+            let address = pascal_wddm::bar1_pte64k_address(
+                ctx.pre_gsp.bar1_fb(),
+                bar1.chunks,
+                u64::from(page) << 16,
+            )
+            .unwrap();
+            let offset = 0x0070_0000u32 + (address & 0xffff) as u32;
+            u64::from(nv_win_core::gpu::MmioAccess::read32(&ctx.bar0_map, offset))
+        };
+        for (pages, admitted) in [
+            // VGA aperture, then the first page after it.
+            ([3u64, 4], false),
+            ([4, 5], true),
+            // Up to, into and across the framebuffer 0x100..0x17f.
+            ([0xfe, 0xff], true),
+            ([0xff, 0x100], false),
+            ([0x100, 0x101], false),
+            ([0x17e, 0x17f], false),
+            ([0x17f, 0x180], true),
+            // End of the segment and an offset that wraps.
+            ([0xefff, 0xf000], false),
+            ([u64::MAX - 1, u64::MAX], false),
+        ] {
+            let aperture = [2u32, 3];
+            let mut map: DxgkArgMapCpuHostAperture = unsafe { core::mem::zeroed() };
+            map.segment_id = segments::LOCAL as u16;
+            map.number_of_pages = 2;
+            map.p_cpu_host_aperture_pages = aperture.as_ptr();
+            map.p_memory_segment_pages = pages.as_ptr();
+            let status = unsafe { dxgk_ddi_map_cpu_host_aperture(from_mut(ctx).cast(), &map) };
+            assert_eq!(status == 0, admitted, "{pages:#x?}");
+            // The entries themselves: the physical page, or still nothing.
+            for (slot, page) in aperture.into_iter().zip(pages) {
+                let expected = if admitted {
+                    pascal_wddm::bar1_pte_64k(page << 16).unwrap() & 0xffff_ffff
+                } else {
+                    0
+                };
+                assert_eq!(pte(ctx, slot), expected, "{pages:#x?}");
+            }
+            if admitted {
+                let mut unmap: DxgkArgUnmapCpuHostAperture = unsafe { core::mem::zeroed() };
+                unmap.segment_id = segments::LOCAL as u16;
+                unmap.number_of_pages = 2;
+                unmap.p_cpu_host_aperture_pages = aperture.as_ptr();
+                assert_eq!(
+                    unsafe { dxgk_ddi_unmap_cpu_host_aperture(from_mut(ctx).cast(), &unmap) },
+                    0
+                );
+            }
+        }
+        ctx.pre_gsp.unpublish(&mut ctx.bar0_map).unwrap();
+        unsafe { ctx.bar0_map.unmap() };
+    });
+}
+
+#[test]
+fn pre_gsp_page_tables_never_map_an_excluded_page() {
+    const UNTOUCHED: u64 = 0xaaaa_aaaa_aaaa_aaaa;
+    const LOCAL: u64 = 1 | (2 << 5);
+    const SYSTEM: u64 = 1 | (1 << 5);
+    const LARGE: u64 = 0x400;
+    with_adapter(|ctx| {
+        publish_with_post_framebuffer(ctx);
+        let mut update = |level: u32, flags: u32, entries: [DxgkPte; 2], big: [DxgkPte; 2]| {
+            let mut out = [UNTOUCHED; 4];
+            let mut system = context(ctx);
+            system.node_ordinal = nv_win_core::wddm_state::PAGING_NODE;
+            let mut arg: DxgkArgBuildPagingBuffer = unsafe { core::mem::zeroed() };
+            arg.operation = 11;
+            arg.h_system_context = (&raw mut system).cast();
+            let u = unsafe {
+                &mut *arg
+                    .payload
+                    .as_mut_ptr()
+                    .cast::<DxgkBuildPagingUpdatePageTable>()
+            };
+            u.page_table_level = level;
+            u.page_table_address_lo = out.as_mut_ptr() as u64;
+            u.num_page_table_entries = 2;
+            u.flags = flags;
+            u.p_page_table_entries = entries.as_ptr();
+            u.p_page_table_entries_64kb = big.as_ptr();
+            // Not registered: an ordinary placement.
+            let mut allocation = 0u64;
+            u.h_allocation = (&raw mut allocation).cast();
+            let status = unsafe {
+                dxgk_ddi_build_paging_buffer(from_mut(ctx).cast(), (&raw mut arg).cast())
+            };
+            (status, out)
+        };
+        let pte = |flags: u64, page_address: u64| DxgkPte {
+            flags,
+            page_address,
+        };
+        let none = [pte(0, 0); 2];
+        let refused = (NtStatus::INVALID_PARAMETER.raw(), [UNTOUCHED; 4]);
+        // Leaf, 4 KiB pages: the second entry reaches the framebuffer. The
+        // first is not written either.
+        assert_eq!(
+            update(0, 0, [pte(LOCAL, 0xfff), pte(LOCAL, 0x1000)], none),
+            refused
+        );
+        // The last framebuffer page, a VGA page and the end of the segment.
+        for page in [0x17ef, 0x3f, 0xf_0000, u64::MAX] {
+            assert_eq!(
+                update(0, 0, [pte(LOCAL, 0x820), pte(LOCAL, page)], none),
+                refused,
+                "{page:#x}"
+            );
+        }
+        let (status, out) = update(0, 0, [pte(LOCAL, 0xfff), pte(LOCAL, 0x17f0)], none);
+        assert_eq!(status, 0);
+        assert_eq!(out[0] >> 8 << 12, 0xfff << 12);
+        assert_eq!(out[1] >> 8 << 12, 0x17f0 << 12);
+        // The same page number in the aperture segment is system memory.
+        assert_eq!(
+            update(0, 0, [pte(SYSTEM, 0xfff), pte(SYSTEM, 0x1000)], none).0,
+            0
+        );
+        // Leaf, 64 KiB pages.
+        assert_eq!(
+            update(0, 8, [pte(LOCAL, 0xff0), pte(LOCAL, 0x1000)], none),
+            refused
+        );
+        // A 2 MiB page that ends inside the framebuffer, and one that is clear.
+        assert_eq!(
+            update(
+                1,
+                0,
+                [pte(LOCAL | LARGE, 0x1800), pte(LOCAL | LARGE, 0x1600)],
+                none
+            ),
+            refused
+        );
+        assert_eq!(
+            update(
+                1,
+                0,
+                [pte(LOCAL | LARGE, 0x1800), pte(LOCAL | LARGE, 0x1a00)],
+                none
+            )
+            .0,
+            0
+        );
+        // Child tables, of either page size and at every directory level.
+        assert_eq!(
+            update(1, 0, [pte(LOCAL, 0x820), pte(LOCAL, 0x1200)], none),
+            refused
+        );
+        assert_eq!(update(1, 0, none, [pte(LOCAL, 0x1200); 2]), refused);
+        for level in [2, 3] {
+            assert_eq!(
+                update(level, 0, [pte(LOCAL, 0x820), pte(LOCAL, 0x1200)], none),
+                refused
+            );
+        }
+        ctx.pre_gsp.unpublish(&mut ctx.bar0_map).unwrap();
+        unsafe { ctx.bar0_map.unmap() };
+    });
+}
+
+#[test]
+fn pre_gsp_driver_vram_never_overlaps_windows_or_an_excluded_range() {
+    with_adapter(|ctx| {
+        publish_with_post_framebuffer(ctx);
+        let seg = ctx.pre_gsp.plan.segments;
+        let excluded = ctx.pre_gsp.plan.memory.excluded;
+        let mut leases = std::vec::Vec::new();
+        while let Ok(lease) = ctx.pre_gsp.allocate_vram(16 << 20, 0x1000) {
+            let (start, end) = (lease.address(), lease.address() + lease.bytes());
+            assert!(start >= seg.local_bytes && end <= 4 << 30);
+            assert!(!excluded.overlaps(start, end));
+            leases.push(lease);
+        }
+        assert!(!leases.is_empty());
+        for mut lease in leases {
+            ctx.pre_gsp.release_vram(&mut lease).unwrap();
+        }
+        ctx.pre_gsp.unpublish(&mut ctx.bar0_map).unwrap();
+        unsafe { ctx.bar0_map.unmap() };
     });
 }
 
@@ -1559,10 +1846,7 @@ fn pre_gsp_map_and_unmap_cpu_host_aperture_program_pascal_bar1_ptes() {
         assert_eq!(host.pages, 0xE00);
         publish_pre_gsp_for_test(ctx, Some(host), 16 << 30);
         assert_eq!(ctx.pre_gsp.plan.segments.host_aperture, Some(host));
-        assert_eq!(
-            ctx.pre_gsp.plan.segments.local_bytes,
-            (3840 << 20) - nv_win_core::gpu::pre_gsp::wddm_plan::VGA_DISPLAY_BYTES
-        );
+        assert_eq!(ctx.pre_gsp.plan.segments.local_bytes, 3840 << 20);
         ctx.access.bind();
         let bar = nv_win_abi::wddm::PciResourceBar {
             bar_index: 0,
@@ -5046,14 +5330,21 @@ fn post_display_interface_tail_needs_version_and_extent_and_fuse_gates_discovery
             Err(crate::stage_f::StageFError::Display(5))
         );
 
-        // Display present but acquisition fails: no POST framebuffer range.
+        // Display present but no answer about the POST framebuffer: it may be
+        // anywhere in VRAM, so publication is refused.
         nv_win_core::gpu::MmioAccess::write32(
             &mut ctx.bar0_map,
             nv_win_core::gpu::display::profile::REG_FUSE_STATUS_OPT_DISPLAY,
             0,
         );
-        assert_eq!(unsafe { pre_gsp_post_display(ctx) }, Ok(true));
-        assert_eq!(ctx.post_display, DxgkDisplayInformation::default());
+        for callback in [Some(acquire_post_fail_probe as AcquirePostDisplayFn), None] {
+            ctx.acquire_post_display = callback;
+            assert_eq!(
+                unsafe { pre_gsp_post_display(ctx) },
+                Err(crate::stage_f::StageFError::Display(6))
+            );
+            assert_eq!(ctx.post_display, DxgkDisplayInformation::default());
+        }
         unsafe { ctx.bar0_map.unmap() };
     });
 }
@@ -5324,17 +5615,65 @@ fn pre_gsp_stage_f_excludes_post_display_console_range_and_fails_closed() {
         plan.memory.excluded_bytes,
         wddm_plan::VGA_DISPLAY_BYTES + internal + 0x7f_0000
     );
+    // The framebuffer keeps its place in the segment. The display range at the
+    // top is inside the driver reserve and is not Windows' in the first place.
+    assert_eq!(plan.segments.local_bytes, 3840 << 20);
     assert_eq!(
-        plan.segments.local_bytes,
-        (3840 << 20) - wddm_plan::VGA_DISPLAY_BYTES - internal - 0x7f_0000
+        plan.segments.invalid.ranges(),
+        &[
+            wddm_plan::VGA_DISPLAY_RANGE,
+            nv_win_core::mmu::vram::Range {
+                start: 0x100_0000,
+                end: 0x17f_0000,
+            },
+        ]
+    );
+    assert_eq!(
+        plan.memory.windows_local_upper_bound,
+        (3840 << 20) - wddm_plan::VGA_DISPLAY_BYTES - 0x7f_0000
     );
 
-    // POST framebuffer in system memory (outside BAR1) adds no console range,
-    // but display-present still reserves the Pascal EVO internal display range.
+    // A framebuffer of this adapter that is not inside BAR1 has an unknown
+    // VRAM address and cannot be protected.
     let system = PostDisplayInfo {
         physical_address: 0x1_0000_0000,
         ..info
     };
+    assert!(matches!(
+        PreGspRuntime::prepare_owned_with_display(
+            &mut mapped,
+            BAR1_BYTES,
+            16 << 30,
+            None,
+            wddm_plan::GP107_RESERVED_BYTES,
+            BAR1_PA,
+            Some(&system),
+            true,
+        ),
+        Err(crate::stage_f::StageFError::Display(3))
+    ));
+
+    // The BAR1 offset is a VRAM address only in physical mode.
+    for block in [0x8000_1234u32, u32::MAX, 0xbadf_1100] {
+        nv_win_core::gpu::MmioAccess::write32(&mut mapped, 0x1704, block);
+        assert!(matches!(
+            PreGspRuntime::prepare_owned_with_display(
+                &mut mapped,
+                BAR1_BYTES,
+                16 << 30,
+                None,
+                wddm_plan::GP107_RESERVED_BYTES,
+                BAR1_PA,
+                Some(&info),
+                true,
+            ),
+            Err(crate::stage_f::StageFError::Display(7))
+        ));
+    }
+    nv_win_core::gpu::MmioAccess::write32(&mut mapped, 0x1704, 0);
+
+    // No POST display: the Pascal EVO internal display range is still kept.
+    let none = PostDisplayInfo::default();
     let (plan, _owner) = PreGspRuntime::prepare_owned_with_display(
         &mut mapped,
         BAR1_BYTES,
@@ -5342,7 +5681,7 @@ fn pre_gsp_stage_f_excludes_post_display_console_range_and_fails_closed() {
         None,
         wddm_plan::GP107_RESERVED_BYTES,
         BAR1_PA,
-        Some(&system),
+        Some(&none),
         true,
     )
     .unwrap();
@@ -5359,7 +5698,7 @@ fn pre_gsp_stage_f_excludes_post_display_console_range_and_fails_closed() {
         None,
         wddm_plan::GP107_RESERVED_BYTES,
         BAR1_PA,
-        Some(&system),
+        Some(&none),
         false,
     )
     .unwrap();

@@ -4318,9 +4318,10 @@ pub(crate) fn complete_pre_gsp_gpu_init(rm_server: &mut RmServer, bar0: &impl Mm
 /// Read-only display/POST framebuffer discovery for Stage F. The Pascal
 /// display fuse gates display absence; when display is fused on and the WDDM
 /// interface exposes `DxgkCbAcquirePostDisplayOwnership` (+0xd8), the callback
-/// reports the current POST framebuffer. A non-success callback status means
-/// no representable POST framebuffer (no console VRAM reservation); an
-/// unreadable display fuse fails closed. Returns whether display is fused on
+/// reports the current POST framebuffer. A success with a zero mode is the
+/// documented "no POST display" answer. If the callback is missing or fails, a
+/// framebuffer may be scanned out from an unknown place, so publication fails
+/// closed, as it does for an unreadable display fuse. Returns whether display is fused on
 /// (true) so Stage F can apply the Pascal EVO internal display reservations;
 /// fused-off returns false. Calling Acquire claims POST display ownership;
 /// `DxgkDdiStopDeviceAndReleasePostDisplayOwnership` releases it during the
@@ -4344,7 +4345,7 @@ unsafe fn pre_gsp_post_display(
     }
     let Some(acquire) = ctx.acquire_post_display else {
         klog::record(b"PreGspDisp", 1, 0, 0, u64::from(fuse));
-        return Ok(true);
+        return Err(crate::stage_f::StageFError::Display(6));
     };
     let mut raw = DxgkDisplayInformation::default();
     let status = unsafe { acquire(ctx.dxgk_interface.device_handle, &mut raw) };
@@ -4355,8 +4356,8 @@ unsafe fn pre_gsp_post_display(
         u64::from(raw.height) | (u64::from(raw.pitch) << 32),
         raw.physical_address,
     );
-    if status < 0 {
-        return Ok(true);
+    if status != NtStatus::SUCCESS.raw() {
+        return Err(crate::stage_f::StageFError::Display(6));
     }
     ctx.post_display = raw;
     Ok(true)
@@ -4583,6 +4584,16 @@ fn local_segment_budget(ctx: &WddmAdapterContext) -> u64 {
     }
 }
 
+/// Largest allocation the local segment can hold. Pre-GSP the segment extent
+/// also contains pages reported to Windows as invalid.
+fn usable_local_bytes(ctx: &WddmAdapterContext) -> u64 {
+    if ctx.pre_gsp.published {
+        ctx.pre_gsp.plan.memory.windows_local_upper_bound
+    } else {
+        local_segment_budget(ctx)
+    }
+}
+
 /// Raw-pointer form for paths that already hold fields of `ctx` by raw pointer
 /// (e.g. MapCpuHostAperture with BAR1 locked).
 unsafe fn raw_local_segment_budget(ctx: *const WddmAdapterContext) -> u64 {
@@ -4639,6 +4650,69 @@ pub(crate) unsafe fn write_pre_gsp_segments(
         if let Err(status) = seg.write_segment(index, format, out) {
             return NtStatus::from_nv_status(status).raw();
         }
+    }
+    NtStatus::SUCCESS.raw()
+}
+
+/// `DXGK_QUERYSEGMENTMEMORYSTATE`, WDK 10.0.26100 `d3dkmddi.h`.
+#[repr(C)]
+struct QuerySegmentMemoryState {
+    /// In, one-based.
+    driver_segment_id: u16,
+    /// In.
+    physical_adapter_index: u16,
+    /// In: entries at `ranges`, the count published in the descriptor.
+    count: u32,
+    ranges: *mut MemoryRange,
+}
+
+/// `DXGK_MEMORYRANGE`: both members in whole segment pages.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct MemoryRange {
+    segment_offset: u64,
+    size_in_bytes: u64,
+}
+const _: () = {
+    assert!(offset_of!(QuerySegmentMemoryState, count) == 4);
+    assert!(offset_of!(QuerySegmentMemoryState, ranges) == 8);
+    assert!(size_of::<QuerySegmentMemoryState>() == 0x10);
+    assert!(size_of::<MemoryRange>() == 0x10);
+};
+
+/// `DXGKQAITYPE_SEGMENTMEMORYSTATE`: the ranges counted by
+/// `NumInvalidMemoryRanges` in the local descriptor. A request that does not
+/// ask for exactly those ranges fails, and with it the adapter start: Windows
+/// must not run with an incomplete list.
+///
+/// # Safety
+/// `query` is readable, and `ranges` holds `count` writable entries.
+unsafe fn write_invalid_ranges(
+    seg: &nv_win_core::gpu::pre_gsp::wddm_plan::SegmentPlan,
+    query: *const QuerySegmentMemoryState,
+) -> NtStatusRaw {
+    let query = unsafe { query.read_unaligned() };
+    let invalid = seg.invalid.ranges();
+    if u32::from(query.driver_segment_id) != segments::LOCAL
+        || query.physical_adapter_index != 0
+        || query.count as usize != invalid.len()
+        || query.ranges.is_null()
+    {
+        klog::record(
+            b"PreGspBadMem",
+            u64::from(query.driver_segment_id),
+            u64::from(query.physical_adapter_index),
+            u64::from(query.count),
+            invalid.len() as u64,
+        );
+        return NtStatus::INVALID_PARAMETER.raw();
+    }
+    for (index, range) in invalid.iter().enumerate() {
+        let entry = MemoryRange {
+            segment_offset: range.start,
+            size_in_bytes: range.end - range.start,
+        };
+        unsafe { query.ranges.add(index).write_unaligned(entry) };
     }
     NtStatus::SUCCESS.raw()
 }
@@ -5148,6 +5222,8 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
         Some(QueryAdapterInfoType::SegmentMemoryState) => {
             if q.output_data.is_null() || q.output_data_size < 0x10 {
                 NtStatus::INVALID_PARAMETER.raw()
+            } else if ctx.pre_gsp.published {
+                unsafe { write_invalid_ranges(&ctx.pre_gsp.plan.segments, q.output_data.cast()) }
             } else {
                 let out = unsafe {
                     core::slice::from_raw_parts_mut(
@@ -5609,7 +5685,7 @@ unsafe fn create_allocation_record(
     let placement = policy.placement;
     if !placement.fits(
         input.size,
-        local_segment_budget(ctx),
+        usable_local_bytes(ctx),
         aperture_segment_budget(ctx),
     ) {
         return Err(NtStatus::NO_MEMORY);

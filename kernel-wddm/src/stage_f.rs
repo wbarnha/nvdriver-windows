@@ -24,9 +24,10 @@ use nv_win_core::fifo::pascal_channel::{
 use nv_win_core::gpu::gp106_gr_init::Topology;
 use nv_win_core::gpu::pre_gsp::display_plan::{self, PostDisplayInfo};
 use nv_win_core::gpu::pre_gsp::gr_plan::GrPlan;
-use nv_win_core::gpu::pre_gsp::state_probe::PreGspStateProbe;
+use nv_win_core::gpu::pre_gsp::state_probe::{is_unreadable, PreGspStateProbe};
 use nv_win_core::gpu::pre_gsp::wddm_plan::{self, PublicationPlan};
 use nv_win_core::gpu::pre_gsp::{gr_boot, gr_ctx};
+use nv_win_core::mmu::bar1_setup::{BAR1_BLOCK, BAR1_BLOCK_ENABLE};
 use nv_win_core::mmu::pascal_wddm::{
     self, Bar1Plan, CHANNEL_TABLE_BYTES, INSTANCE_BYTES, ROOT_SHIM_BYTES,
 };
@@ -78,7 +79,8 @@ pub(crate) enum StageFError {
     Teardown(u32),
     /// WDDM POST-display/console reservation geometry or range failure:
     /// 1 invalid geometry, 2 arithmetic overflow, 3 outside BAR1, 4 outside
-    /// reported VRAM, 5 unreadable display fuse.
+    /// reported VRAM, 5 unreadable display fuse, 6 the system did not answer
+    /// the POST display query, 7 BAR1 is not in physical mode.
     Display(u32),
 }
 
@@ -495,9 +497,10 @@ impl PreGspRuntime {
 
     /// As [`Self::prepare_owned`], additionally converting a WDDM POST-display
     /// framebuffer (`DxgkCbAcquirePostDisplayOwnership`) into one local-VRAM
-    /// console reservation excluded from the Windows local segment budget.
-    /// A framebuffer outside BAR1 (system memory or no POST display) adds no
-    /// range; invalid geometry or a range crossing BAR1/VRAM fails closed.
+    /// console range that neither Windows nor the driver may use. The VRAM
+    /// address is the offset in BAR1, which holds only while BAR1 is in
+    /// physical mode. Invalid geometry, a framebuffer that is not inside BAR1
+    /// and a translated or unreadable BAR1 fail closed.
     /// When `display_present` is true (Pascal display fuse unfused), the
     /// GP106/Pascal internal display reservations (64 KiB display-instance
     /// memory plus the 4-head ISO heap) are also excluded as a conservative
@@ -534,6 +537,11 @@ impl PreGspRuntime {
                 .ok_or(StageFError::Plan(wddm_plan::Error::VramUnknown))?;
             match info.vram_range(bar1_physical, bar1_bytes, fb_bytes) {
                 Ok(Some(range)) => {
+                    let block = nv_win_core::gpu::MmioAccess::read32(&*bar0, BAR1_BLOCK);
+                    if is_unreadable(block) || block & BAR1_BLOCK_ENABLE != 0 {
+                        crate::klog::record(b"PreGspCons", 0, 7, u64::from(block), 0);
+                        return Err(StageFError::Display(7));
+                    }
                     owner.exclude(range).map_err(StageFError::Fb)?;
                     crate::klog::record(
                         b"PreGspCons",
@@ -1096,9 +1104,9 @@ impl PreGspRuntime {
     }
 
     /// Allocates from the persistent VRAM owner, refusing any lease outside
-    /// the driver-reserved window `[local_bytes, fb_bytes)` (the 256 MiB GP107
-    /// reserve plus the excluded VGA/display and WPR/VPR ranges). A refused
-    /// lease is released before return.
+    /// the driver-reserved window `[local_bytes, fb_bytes)` above the Windows
+    /// segment. The owner's heap already leaves out every excluded range in it.
+    /// A refused lease is released before return.
     pub(crate) fn allocate_vram(
         &mut self,
         bytes: u64,
@@ -2050,7 +2058,7 @@ impl PreGspRuntime {
 
     /// `DxgkDdiMapCpuHostAperture` run for the pre-GSP Pascal BAR1 owner:
     /// validates the host-aperture page range, the local-segment page range
-    /// (against both the caller's `limit` and the published local budget),
+    /// (against the caller's `limit` and what the published segment admits),
     /// and writes the 64 KiB video-memory PTEs through PRAMIN. IRQL:
     /// PASSIVE_LEVEL; the caller serializes BAR1 users with `bar1_mutex`.
     #[inline(never)]
@@ -2083,7 +2091,7 @@ impl PreGspRuntime {
             .checked_mul(pascal_wddm::BAR1_HOST_PAGE_BYTES)
             .ok_or(StageFError::Bar1(2))?;
         let segment_end = fb.checked_add(bytes).ok_or(StageFError::Bar1(2))?;
-        if segment_end > limit || segment_end > self.plan.segments.local_bytes {
+        if segment_end > limit || !self.plan.segments.admits(fb, bytes) {
             return Err(StageFError::Bar1(2));
         }
         crate::pascal_mmu::write_bar1_ptes64k(

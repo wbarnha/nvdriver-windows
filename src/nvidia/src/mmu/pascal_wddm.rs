@@ -8,7 +8,7 @@
 
 #![forbid(unsafe_code)]
 
-use super::update::{Entry, Level, Placement, Policy, Tables, Update, Written};
+use super::update::{Entry, Level, Placement, Policy, Segment, Tables, Update, Written};
 use crate::gpu::legacy_hal::mmu_v2_pascal::{
     self, Aperture as PdeAperture, PdeMultiParams, PdeSingleParams, PteAperture, PteParams,
 };
@@ -653,6 +653,60 @@ pub fn bar1_pte_4k(phys_fb: u64) -> Result<u64, Error> {
         false,
         true,
     )
+}
+
+/// Checks every local-segment address of a CPU page-table update, leaf pages
+/// and child tables alike, with `admits(address, bytes)`. Nothing is written.
+pub fn check_local(
+    update: Update,
+    io: &impl Tables,
+    admits: impl Fn(u64, u64) -> bool,
+) -> Result<(), Error> {
+    const LARGE_BYTES: u64 = 0x20_0000;
+    let check = |segment: Segment, local: bool, entry: Entry, bytes: u64| {
+        if local && !admits(frame_address(segment.frame(entry))?, bytes) {
+            return Err(Error::Bounds);
+        }
+        Ok(())
+    };
+    if update.progress >= update.count {
+        return Ok(());
+    }
+    // `leaves` applies the first entry's validity and segment to the range.
+    let first = io.source(false, source_index(update, update.progress));
+    if update.level == Level::Leaf && (!first.valid() || first.zero()) {
+        return Ok(());
+    }
+    for i in update.progress..update.count {
+        let index = source_index(update, i);
+        let entry = io.source(false, index);
+        if update.level == Level::Leaf {
+            let segment = io.segment(first.segment());
+            let bytes = if update.flags & 8 != 0 {
+                0x1_0000
+            } else {
+                PAGE_BYTES
+            };
+            check(segment, segment.leaf_local, entry, bytes)?;
+            continue;
+        }
+        let secondary = (update.level == Level::Middle).then(|| io.source(true, index));
+        for (entry, table_bytes) in [
+            (Some(entry), PAGE_BYTES),
+            (secondary, u64::from(LEAF_PAGE_TABLE_SIZE_64K)),
+        ] {
+            let Some(entry) = entry.filter(|entry| entry.valid() && !entry.zero()) else {
+                continue;
+            };
+            let segment = io.segment(entry.segment());
+            if update.level == Level::Middle && entry.large() {
+                check(segment, segment.leaf_local, entry, LARGE_BYTES)?;
+            } else {
+                check(segment, segment.directory_local, entry, table_bytes)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Writes one Pascal v2 CPU page-table update for a 47-bit four-level WDDM

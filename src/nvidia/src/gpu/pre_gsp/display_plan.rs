@@ -6,9 +6,10 @@
 //! `ColorFormat` +0x0c, `PhysicAddress` +0x10, `TargetId` +0x18, `AcpiId`
 //! +0x1c). A POST framebuffer that maps into the GPU's linear BAR1 aperture is
 //! local VRAM; its visible bytes `Pitch * Height`, rounded up to 64 KiB like the
-//! RM console reservation, are kept out of the Windows local segment budget.
-//! A zeroed/no-POST-display result contributes no range. Invalid geometry or a
-//! range that leaves BAR1/VRAM fails closed before any budget is published.
+//! RM console reservation, are kept away from Windows and from the driver heap.
+//! A zeroed/no-POST-display result contributes no range. Invalid geometry, or a
+//! framebuffer whose place in VRAM cannot be derived because it is not inside
+//! BAR1, fails closed before anything is published.
 #![forbid(unsafe_code)]
 
 use crate::mmu::vram::Range;
@@ -37,7 +38,8 @@ pub enum Error {
     InvalidGeometry,
     /// Pitch*height or BAR1/range arithmetic overflowed.
     Overflow,
-    /// Framebuffer starts inside BAR1 but its reservation crosses BAR1's end.
+    /// The framebuffer is not entirely inside BAR1, so its VRAM address is
+    /// unknown.
     OutsideBar1,
     /// Framebuffer range maps inside BAR1 but exceeds the reported frame buffer.
     OutsideFramebuffer,
@@ -126,10 +128,12 @@ impl PostDisplayInfo {
     }
 
     /// Converts the POST framebuffer physical address into a local VRAM range
-    /// when it maps into the linear BAR1 window `[bar1_phys, bar1_phys +
-    /// bar1_bytes)`. A framebuffer outside BAR1 (e.g. system memory or no POST
-    /// device) returns `Ok(None)`. Invalid geometry or a reservation crossing
-    /// BAR1/`fb_bytes` fails closed.
+    /// through the linear BAR1 window `[bar1_phys, bar1_phys + bar1_bytes)`.
+    /// The caller has checked that BAR1 is in physical mode. Without a POST
+    /// framebuffer this is `Ok(None)`. The system reported this framebuffer for
+    /// this adapter, so one that is not inside BAR1 is still scanned out from an
+    /// unknown place in VRAM: it fails closed, as do invalid geometry and a
+    /// range beyond `fb_bytes`.
     pub fn vram_range(
         &self,
         bar1_phys: u64,
@@ -142,7 +146,7 @@ impl PostDisplayInfo {
         }
         let bar1_end = bar1_phys.checked_add(bar1_bytes).ok_or(Error::Overflow)?;
         if self.physical_address < bar1_phys || self.physical_address >= bar1_end {
-            return Ok(None);
+            return Err(Error::OutsideBar1);
         }
         let physical_end = self
             .physical_address
@@ -213,16 +217,17 @@ mod tests {
                 end: 0x017f_0000,
             }))
         );
-        // A framebuffer outside BAR1 is system memory (or not a POST GPU).
+        // Outside BAR1 (another BAR of this adapter, say) the VRAM address is
+        // unknown, so the framebuffer cannot be protected.
         assert_eq!(
             display(1920, 1080, 7680, 0x1_0000_0000).vram_range(BAR1_PA, BAR1_BYTES, FOUR_GIB),
-            Ok(None)
+            Err(Error::OutsideBar1)
         );
         // Right at BAR1's end is outside (half-open interval).
         assert_eq!(
             display(1920, 1080, 7680, BAR1_PA + BAR1_BYTES)
                 .vram_range(BAR1_PA, BAR1_BYTES, FOUR_GIB),
-            Ok(None)
+            Err(Error::OutsideBar1)
         );
     }
 
