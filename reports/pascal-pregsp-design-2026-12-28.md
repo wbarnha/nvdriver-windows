@@ -1238,6 +1238,14 @@ BAR1 host-aperture table owner / host-aperture DDIs
 must not be enabled on the dock until the hardware test plan's prerequisite stages are
 reviewed.
 
+**Superseded 2026-12-30** (submission and completion in the paragraph above):
+both `DxgkDdiSubmitCommand` and `DxgkDdiSubmitCommandVirtual` take the pre-GSP
+path, and Windows uses the virtual one for user and paging work because every
+node reports GpuMmu support. Each submission appends a release entry that waits
+for idle and writes a per-channel completion semaphore; a fence completes when
+that semaphore reaches its payload, not when `GP_GET` advances. See
+`reports/gp107-pregsp-review-2026-12-30.md`, "Third review".
+
 ## 4. Stage gates and logging
 
 `PreGspStage` (`Card=0`, `Firmware=1`, `HardwareBoot=2`, `Inputs=3`) and `PreGspStop` codes

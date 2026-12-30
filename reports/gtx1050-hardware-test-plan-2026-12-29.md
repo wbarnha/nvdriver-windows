@@ -415,6 +415,11 @@ logs code 6 detail `0x1000 | low12(NvStatus)`), `PreGspGrCtx` (with
 global-fallback invalidate failure, and `PreGspUnpub` on stop; a failed
 precondition logs `PreGspPub` tag 0 and still returns Code 43.
 
+**Superseded 2026-12-30** (submission and completion above): the virtual submit
+DDI takes the same pre-GSP path, and a fence completes when the channel's
+release semaphore reaches its payload, not when `GP_GET` advances. See
+`reports/gp107-pregsp-review-2026-12-30.md`, "Third review".
+
 ## 4. Data to record per run
 
 - Timestamp, build commit, OS build, Secure Boot/VBS/HVCI/testsigning state,
