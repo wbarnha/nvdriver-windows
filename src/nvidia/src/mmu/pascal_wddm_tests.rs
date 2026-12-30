@@ -199,12 +199,11 @@ fn middle_dual_pde_writes_pascal_big_and_small_halves() {
 }
 
 #[test]
-fn middle_large_entries_fail_closed_before_any_write() {
-    let mut table = Mock::new(
-        vec![pte(0x401 | (2 << 5), 0x400)],
-        vec![pte(LOCAL, 0x300)],
-        2,
-    );
+fn middle_large_entries_encode_pascal_2m_ptes_in_the_low_half() {
+    const LARGE_LOCAL: u64 = 0x401 | (2 << 5);
+    let placement = Some(Placement::default());
+    // Missing placement rejects before either bank is written.
+    let mut table = Mock::new(vec![pte(LARGE_LOCAL, 0x400)], vec![pte(LOCAL, 0x300)], 2);
     assert_eq!(
         write(
             update(Level::Middle, 0, 1),
@@ -216,17 +215,84 @@ fn middle_large_entries_fail_closed_before_any_write() {
         Err(Error::MissingAllocation)
     );
     assert_eq!(table.words, [0x55, 0x55]);
+    assert!(table.tracked.is_empty());
+
+    // Primary (4 KiB bank) 2 MiB entry: low half is the 2 MiB PTE, high half 0.
+    let mut table = Mock::new(vec![pte(LARGE_LOCAL, 0x400)], Vec::new(), 2);
+    write(
+        update(Level::Middle, 0, 1),
+        &mut table,
+        512,
+        Policy::default(),
+        placement,
+    )
+    .unwrap();
+    assert_eq!(table.words, [0x40081, 0]);
+    assert!(table.tracked.is_empty());
+
+    // Secondary (64 KiB bank) 2 MiB entry produces the same dual entry.
+    let mut secondary = Mock::new(Vec::new(), vec![pte(LARGE_LOCAL, 0x400)], 2);
+    write(
+        update(Level::Middle, 0, 1),
+        &mut secondary,
+        512,
+        Policy::default(),
+        placement,
+    )
+    .unwrap();
+    assert_eq!(secondary.words, [0x40081, 0]);
+
+    // Read-only sets PTE bit 6 (0x40) on top of valid/atomic-disable.
+    let mut read_only = Mock::new(vec![pte(LARGE_LOCAL | READ_ONLY, 0x400)], Vec::new(), 2);
+    write(
+        update(Level::Middle, 0, 1),
+        &mut read_only,
+        512,
+        Policy::default(),
+        placement,
+    )
+    .unwrap();
+    assert_eq!(read_only.words, [0x400c1, 0]);
+
+    // System-coherent 2 MiB mapping uses the PTE aperture bits (3 with the
+    // default placement cache policy) rather than a directory pointer.
+    let large_sys = pte(1 | (1 << 5) | 4 | 0x400, 0x400);
+    let mut system = Mock::new(vec![large_sys], Vec::new(), 2);
+    write(
+        update(Level::Middle, 0, 1),
+        &mut system,
+        512,
+        Policy::default(),
+        placement,
+    )
+    .unwrap();
+    assert_eq!(system.words, [0x4008f, 0]);
+
+    // Misaligned/out-of-range physical addresses fail closed before writing.
+    let mut misaligned = Mock::new(vec![pte(LARGE_LOCAL, 0x401)], Vec::new(), 2);
     assert_eq!(
         write(
             update(Level::Middle, 0, 1),
-            &mut table,
+            &mut misaligned,
             512,
             Policy::default(),
-            Some(Placement::default())
+            placement
         ),
-        Err(Error::Unsupported)
+        Err(Error::Bounds)
     );
-    assert_eq!(table.words, [0x55, 0x55]);
+    assert_eq!(misaligned.words, [0x55, 0x55]);
+    let mut out_of_range = Mock::new(vec![pte(LARGE_LOCAL, 1 << 25)], Vec::new(), 2);
+    assert_eq!(
+        write(
+            update(Level::Middle, 0, 1),
+            &mut out_of_range,
+            512,
+            Policy::default(),
+            placement
+        ),
+        Err(Error::Bounds)
+    );
+    assert_eq!(out_of_range.words, [0x55, 0x55]);
 }
 
 #[test]
@@ -322,7 +388,7 @@ fn root_shim_points_entry_zero_at_the_wddm_root_and_keeps_the_rest_invalid() {
     assert_eq!(root_shim(0, false), Err(Error::Bounds));
     assert_eq!(root_shim(0x1234_5001, false), Err(Error::Bounds));
     assert_eq!(root_shim(1u64 << 58, false), Err(Error::Bounds));
-    assert_eq!(CAPS_FLAGS, 0x9d);
+    assert_eq!(CAPS_FLAGS, 0xdd);
     assert_eq!(LEAF_PAGE_TABLE_SIZE_64K, 0x100);
     assert_eq!(ROOT_SHIM_BYTES, 4096);
 }

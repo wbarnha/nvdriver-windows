@@ -658,6 +658,35 @@ lib 6142 passed / 164 ignored, miniport 501 passed, `.sys` 857,600 bytes
 SHA-256 `42477062b3e5768417ccafe509e58ad0f009111939fcadbeeb5f18949c236638`,
 largest stack 888 B, 0 SIMD.
 
+**Pascal 2 MiB large-page encoding for WDDM CPU page tables landed
+(`src/nvidia/src/mmu/pascal_wddm.rs`, `rmapi/mod.rs`, `[V]` host-tested,
+behind `Trial\PreGspPublish`):** `CAPS_FLAGS` is now `0xdd` (adds the
+`LargePageSupported` bit 6); `fill_gpu_mmu_caps` advertises it for Pascal while
+keeping `leaf_page_table_size_64k = 0x100`. `pascal_wddm::write` at level
+Middle now accepts `DXGK_PTE` entries with the large flag (`0x400`) from either
+source bank, requires a placement (`Error::MissingAllocation` when absent,
+matching the v3 writer), validates 2 MiB alignment and the 37-bit video /
+58-bit system address limits before any store, and encodes one Pascal v2 PTE
+in the low 8 bytes of the 16-byte dual PDE0 slot (valid bit 0, aperture bits
+2:1, volatile bit 3, read-only bit 6, atomic-disable bit 7, frame address in
+bits 32:8/53:8) with the high 8 bytes cleared to 0. A large entry in the
+secondary/64 KiB bank writes the same low-half PTE; a primary zero entry still
+clears both halves as before. The v3 `kind`-tagged 2 MiB leaf form is not used
+on Pascal (kind 0, matching existing Pascal PTE rules); expanded dual-PDE banks
+remain refused. Host tests: core `pascal_wddm` 14 including
+`middle_large_entries_encode_pascal_2m_ptes_in_the_low_half` (primary and
+secondary banks, read-only, system aperture, missing placement, misaligned and
+out-of-range addresses before writes) and the `rmapi` caps assertion (`0xdd`);
+miniport 502 including
+`contracts::pre_gsp_pascal_large_page_update_encodes_a_2m_pte_in_the_low_half`
+(full BuildPagingBuffer DDI with a real allocation placement, missing-placement
+refusal and misaligned refusal). Still host-mocked only: silicon verification
+and WDDM large-page allocation behaviour remain open. Validation:
+`target\validate-after-pascal-2m-pages.log` ALL 6/6 gates passed; workspace lib
+6142 passed / 164 ignored, miniport 502 passed, `.sys` 858,112 bytes SHA-256
+`74065fcd7538ec631a9bcf0561983b1bf8708379cc3a21ce6866689c81696018`, largest
+stack 888 B, 0 SIMD.
+
 ### Stage F - WDDM adapter publication
 Only after the pre-GSP receipt proves MC/ACR/PMU/FECS and memory are owned can StartDevice
 attempt the existing WDDM publication path (VidMm VRAM/MMU segments, BARs, interrupts,
@@ -819,8 +848,9 @@ pages (system slot preallocated at activation) are tracked with `ensure_root_shi
 `nv_win_core::mmu::pascal_wddm` encodes Pascal GMMU v2 page tables for the 47-bit four-level
 CPU-virtual WDDM layout: leaf PTEs (4 KiB/64 KiB, video/system-coherent/system-noncoherent),
 dual PDE0 big/small halves, single upper PDEs, and the PDE3 root-shim entry pointing entry 0 at
-the WDDM root table (PDE2). `fill_gpu_mmu_caps` reports Pascal flags `0x9d` (no 2 MiB large
-pages), `leaf_page_table_size_64k = 0x100` (32 PTEs), 47-bit/4-level CPU_VIRTUAL;
+the WDDM root table (PDE2). `fill_gpu_mmu_caps` reports Pascal flags `0xdd` (2 MiB `LargePageSupported` +
+64 KiB dual PTE), `leaf_page_table_size_64k = 0x100` (32 PTEs), 47-bit/4-level
+CPU_VIRTUAL;
 `page_table::apply` routes pre-GSP CPU updates through the Pascal writer (rejects GPU-physical
 mode, validates every entry before writing), and `page_table::flush` performs a global
 all-PDB/all-VA Pascal MMIO invalidation (`0x100cb8`, `0x100cec`, `0x100cbc`, bounded wait on
@@ -885,9 +915,10 @@ path (PTOP/FIFO engine discovery, the Stage E netlist/GR buffer plan, `pre_gsp::
 and kernel `pregsp_intr` behind `Trial\PreGspIntr`; channels are published on runlist 0 and
 the completion worker can be woken by GR/CE/PMU/FECS hardware interrupts, with the `GP_GET`
 timeout poll retained only as a lost-edge fallback), per-VA range TLB invalidation beyond
-the host-tested per-PDB all-VA sequence, 2 MiB Pascal big pages, WPR/display ranges excluded
-from the Windows segment, live verification of the Pascal BAR1 host-aperture table owner /
-host-aperture DDIs (host-tested), and a non-zero GPU UUID; `Trial\PreGspPublish`, `Trial\PreGspGrOwn`,
+the host-tested per-PDB all-VA sequence, WDDM large-page allocation behaviour on silicon
+beyond the host-tested 2 MiB PTE encoding, WPR/display ranges excluded from the Windows
+segment, live verification of the Pascal BAR1 host-aperture table owner / host-aperture DDIs
+(host-tested), and a non-zero GPU UUID; `Trial\PreGspPublish`, `Trial\PreGspGrOwn`,
 `Trial\PreGspIntr`, `Trial\PreGspStageE` and `Trial\PreGspStageERun` are host-tested only and
 must not be enabled on the dock until the hardware test plan's prerequisite stages are
 reviewed.

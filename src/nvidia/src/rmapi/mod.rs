@@ -6636,7 +6636,7 @@ pub(crate) mod tests {
         let mut pascal_raw = [0u8; QueryGpuMmuCaps::SIZE];
         fill_gpu_mmu_caps(Some(gp107), &mut pascal_raw).unwrap();
         let pascal = QueryGpuMmuCaps::decode(&pascal_raw).unwrap();
-        assert_eq!(pascal.flags, 0x9d);
+        assert_eq!(pascal.flags, 0xdd);
         assert_eq!(pascal.page_table_update_mode, 0);
         assert_eq!(
             (pascal.va_bit_count, pascal.page_table_level_count),

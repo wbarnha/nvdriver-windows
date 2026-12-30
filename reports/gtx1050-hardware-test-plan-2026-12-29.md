@@ -13,8 +13,9 @@ the recommended path is an isolated test environment.
   discovery, Stage E GR plan, host-mocked FECS/GPCCS start + golden-context
   path, host-mocked `Trial\PreGspIntr` hardware interrupt path, host-mocked
   `Trial\PreGspGrOwn` persistent GR/golden-context ownership, host-mocked
-  per-channel GR MAIN context creation over that golden context, and host-mocked
-  per-PDB Pascal TLB invalidation for WDDM channels);
+  per-channel GR MAIN context creation over that golden context, host-mocked
+  per-PDB Pascal TLB invalidation for WDDM channels, and host-mocked Pascal 2 MiB
+  large-page PTE encoding with `LargePageSupported` advertised);
   `tools\validate_all.ps1` 6/6 gates pass with LLVM on `PATH`.
   StartDevice on Pascal is still fail-closed: read-only preflight, logs
   `PreGspProbe`, `PreGspCfg`, `PreGspFw` (43-role container), `PreGspStop` code
@@ -310,8 +311,9 @@ SetRootPageTable's GR binding flush targets only its channel shim (per-VA range
 invalidation is not derived); pushbuffer VAs must be below 1 TiB (higher VAs
 fail closed as faulted fences); all PRAMIN/CCSR/MMIO/runlist/root-page/BAR1
 writes, the BAR1 table owner, engine discovery, the Stage E GR path, persistent
-GR ownership, per-channel GR context mapping, per-PDB TLB invalidation, the
-interrupt path and the host-aperture DDIs are host-mocked only.
+GR ownership, per-channel GR context mapping, per-PDB TLB invalidation, 2 MiB
+large-page PTE encoding, the interrupt path and the host-aperture DDIs are
+host-mocked only.
 Expected records: `PreGspIntr`, `PreGspIntrCfg` (with `Trial\PreGspIntr`:
 `[1, gr_bit, ce_mask | nonstall<<32, stall | rearm<<32 | vector_mask<<40]` or
 `[0, detail, 0, 0]` and `PreGspPub` code 11 fail-closed), `PreGspIntrEn`
