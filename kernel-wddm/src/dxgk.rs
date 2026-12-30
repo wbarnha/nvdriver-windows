@@ -4449,7 +4449,7 @@ unsafe fn pre_gsp_post_display(
     }
     let Some(acquire) = ctx.acquire_post_display else {
         klog::record(b"PreGspDisp", 1, 0, 0, u64::from(fuse));
-        return Err(crate::stage_f::StageFError::Display(6));
+        return Err(crate::stage_f::StageFError::Display(8));
     };
     let mut raw = DxgkDisplayInformation::default();
     let status = unsafe { acquire(ctx.dxgk_interface.device_handle, &mut raw) };
@@ -4461,7 +4461,7 @@ unsafe fn pre_gsp_post_display(
         raw.physical_address,
     );
     if status != NtStatus::SUCCESS.raw() {
-        return Err(crate::stage_f::StageFError::Display(6));
+        return Err(crate::stage_f::StageFError::Display(8));
     }
     ctx.post_display = raw;
     Ok(true)

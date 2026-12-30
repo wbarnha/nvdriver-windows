@@ -305,8 +305,8 @@ local-segment exclusions) with no conflicts. Combined validation on this tree
 ## Second review: seven findings
 
 Branch `fix/gp107-pregsp-review-round-2`, based on `ab0a70b` and merged with
-`5bb4a48` (Pascal VGA workspace reservation), whose range is reported and refused
-like the other excluded ranges. Every result is
+`cc7410f` (Pascal VGA workspace and reserved display region), whose range is
+reported and refused like the other excluded ranges. Every result is
 offline `[V]`. The WDDM contracts were read in Microsoft's published WDK
 documentation. No VM, driver load, registry change or GPU was involved.
 
@@ -443,6 +443,11 @@ does not have. This limits session length, and the VM run must measure it.
   `SetRootPageTable` for it.
 - The driver cannot verify that the returned POST display target is still
   connected.
+- The display reservation merged from `cc7410f` falls back to 0x250000 bytes when
+  only the fault-buffer register is unreadable. The derived region is at least
+  0x270000, so the fallback can leave 128 KiB or more of it in the driver heap.
+  Windows is not affected on GP107: the 256 MiB driver reserve covers it. Not
+  changed here.
 - The INF of a machine-local package can itself carry user-mode driver values that
   PnP writes at install time. The installer's guard does not cover those.
 
@@ -455,13 +460,13 @@ merged code.
 | --- | --- |
 | `cargo fmt --check`, workspace and `kernel-wddm` | pass |
 | `cargo clippy --workspace --all-targets -- -D warnings` | pass |
-| `cargo test --workspace` | 6,466 passed, 0 failed, 164 ignored (46 targets) |
+| `cargo test --workspace` | 6,468 passed, 0 failed, 164 ignored (46 targets) |
 | `cargo test -p nv-win-core --example compare_paging` | 11 passed |
 | `cargo test --release`, `tests/miniport` | 553 passed, 0 failed (530 before) |
 | Python suites of `validate_all.ps1` (10) | 114 run, 0 failed, 3 skipped |
 | `tools/check_wddm_callbacks.py` | 104 callbacks checked, pass |
 | `tools/test_install_driver.ps1`, PowerShell 7.4.6 | 27 cases, pass |
-| Release `.sys`, cross-built with `lld-link` | 906,752 bytes, SHA-256 `b31d16f05f14b3555a5f6dda6a9cc3fd591c2cd8f25b417d2a50ffe7ae8a65da` |
+| Release `.sys`, cross-built with `lld-link` | 908,288 bytes, SHA-256 `0162dfbf66436f9df08d8345336fb8bc47225390c934ec4e4e33ea7e5cf1838b` |
 | `tools/check_kernel_module.py` on that `.sys` | pass, largest stack 904 bytes (1,016 before), 0 SIMD instructions |
 
 Not run: `tools/validate_all.ps1` as one command on Windows, Windows PowerShell

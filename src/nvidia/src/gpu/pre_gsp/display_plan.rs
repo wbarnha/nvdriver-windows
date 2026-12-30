@@ -12,6 +12,7 @@
 //! BAR1, fails closed before anything is published.
 #![forbid(unsafe_code)]
 
+use crate::mmu::gp106;
 use crate::mmu::placement;
 use crate::mmu::vram::Range;
 
@@ -48,6 +49,9 @@ pub enum Error {
     OutsideBar1,
     /// Framebuffer range maps inside BAR1 but exceeds the reported frame buffer.
     OutsideFramebuffer,
+    /// GP106/Pascal reserved-region derivation failed (for example the aligned
+    /// reserved size reached `_nv043823rm`'s 1 MiB refusal).
+    ReservedRegion,
 }
 
 /// ISO heap reservation (`_nv043815rm`) for a display engine with `heads`
@@ -110,6 +114,40 @@ pub fn pascal_evo_display_range(fb_bytes: u64, vga_extra_bytes: u64) -> Result<R
         start: fb_bytes - rounded,
         end: fb_bytes,
     })
+}
+
+/// Derives the GP106/Pascal top reserved region (`_nv044065rm` display
+/// instance + `_nv044075rm` BAR1/BAR2 instance blocks and BAR2 page levels +
+/// `_nv043997rm` VGA-workspace extra) from the fault-buffer entry count
+/// (`0x2a78`) and combines it with the 4-head ISO heap reservation. The range
+/// covers the reserved region at the top of VRAM and the ISO heap immediately
+/// below it; the derived reserved region is returned for logging.
+pub fn pascal_evo_reserved_display_range(
+    fb_bytes: u64,
+    fault_entries: u32,
+    vga_extra_bytes: u64,
+) -> Result<(Range, gp106::ReservedRegion), Error> {
+    let reserved = gp106::reserved_region(
+        fb_bytes,
+        fault_entries,
+        PASCAL_EVO_DISPLAY_INSTANCE_BYTES as u32,
+        vga_extra_bytes,
+    )
+    .map_err(|_| Error::ReservedRegion)?;
+    let total = reserved
+        .size
+        .checked_add(pascal_evo_iso_heap_bytes(PASCAL_EVO_DISPLAY_HEADS))
+        .ok_or(Error::Overflow)?;
+    if fb_bytes < total {
+        return Err(Error::OutsideFramebuffer);
+    }
+    Ok((
+        Range {
+            start: fb_bytes - total,
+            end: fb_bytes,
+        },
+        reserved,
+    ))
 }
 
 /// Conservative top-of-VRAM range covering the Pascal EVO display-instance and
@@ -350,6 +388,47 @@ mod tests {
         assert_eq!(
             pascal_evo_display_range(0x29_0000 - 1, 0x4_0000),
             Err(Error::OutsideFramebuffer)
+        );
+    }
+
+    #[test]
+    fn pascal_evo_reserved_display_range_uses_gp106_reserved_chain() {
+        // Display prefix 0x10000 + BAR1/BAR2 blocks + BAR2 levels with no
+        // hidden window: pre-init 0x26000 -> 0x30000 aligned reserved region;
+        // plus the 4-head ISO heap 0x240000 gives a 0x270000 top range.
+        let (range, reserved) = pascal_evo_reserved_display_range(FOUR_GIB, 0, 0).unwrap();
+        assert_eq!(reserved.hidden_bytes, 0);
+        assert_eq!(reserved.size, 0x3_0000);
+        assert_eq!(reserved.base, FOUR_GIB - 0x3_0000);
+        assert_eq!(
+            range,
+            Range {
+                start: FOUR_GIB - 0x27_0000,
+                end: FOUR_GIB,
+            }
+        );
+
+        // 0x1000 fault-buffer entries -> 0x20000 hidden window (17 tables),
+        // pre-init 0x27000 -> 0x30000 aligned; VGA extra 0x40000 adds to
+        // 0x70000, so the combined range is 0x2b0000.
+        let (range, reserved) =
+            pascal_evo_reserved_display_range(FOUR_GIB, 0x1000, 0x4_0000).unwrap();
+        assert_eq!(reserved.hidden_bytes, 0x2_0000);
+        assert_eq!(reserved.size, 0x7_0000);
+        assert_eq!(reserved.base, FOUR_GIB - 0x7_0000);
+        assert_eq!(
+            range,
+            Range {
+                start: FOUR_GIB - 0x2b_0000,
+                end: FOUR_GIB,
+            }
+        );
+
+        // A readable VGA-workspace extra that pushes the aligned reserved size
+        // to >= 1 MiB hits `_nv043823rm`'s refusal and fails closed.
+        assert_eq!(
+            pascal_evo_reserved_display_range(FOUR_GIB, 0, 0x10_0000),
+            Err(Error::ReservedRegion)
         );
     }
 

@@ -859,6 +859,44 @@ passed; workspace lib 6148 passed / 164 ignored, miniport 530 passed, `.sys`
 `aace6b103a0bee91f63510ae7e60fc56a0ee3a28ab12a2639bbf0d763c1f87d4`, largest
 stack 1016 B, 0 SIMD.
 
+**Stage F GP106/Pascal reserved-region derivation landed (`gp106.rs`,
+`display_plan.rs`, `stage_f.rs`, `[V]` host-tested behind `Trial\PreGspPublish`):**
+The display reservation now uses the GP106 reserved-region chain instead of a
+fixed 64 KiB display-instance prefix. `gp106::reserved_region` takes the
+`0x2a78` fault-buffer entry count, computes `_nv039315rm` hidden BAR2 bytes
+(`round_up(entries * 0x20, 4 KiB)` with `HiddenConfig::PHYSICAL`), the default
+visible limit `0x1ffffff` / hidden range, `bar2_setup::level_sizes` (4 directory
+pages + one 4 KiB table per 2 MiB of span), and runs
+`pre_init_reserved_from_offset` (display prefix 0x10000, BAR1/BAR2 instance
+blocks 0x1000 each, page directory/tables) plus `_nv043997rm` (`init_reserved`
+with the readable `_nv044084rm` VGA extra; `_nv043823rm` still refuses an
+aligned reserved size >= 1 MiB with status `0x1a`). The new
+`display_plan::pascal_evo_reserved_display_range` combines that derived
+reserved region with the 4-head ISO heap `0x240000`. Stage F reads `0x2a78` once when display is
+fused on: readable `0x619f04` and `0x2a78` words log `PreGspResv` tag 1
+`[reserved_base, reserved_size, hidden_bytes]` and use the derived combined
+range (baseline `0x30000 + 0x240000 = 0x270000` with no hidden window; `0x2b0000`
+with a 256 KiB VGA extra); an unreadable VGA or fault word logs `PreGspResv`
+tag 0 `[raw_2a78, vga_unreadable, 0]` and falls back to the previous
+`0x250000` + VGA-extra range (`0x350000` for unreadable VGA). A readable input
+whose derivation fails (e.g., reserved region >= 1 MiB) logs `PreGspResv` tag 0
+and fails closed as `StageFError::Display(6)` (`PreGspPub` code 13).
+`PreGspDispRes` logs the resulting range. Host tests: core
+`gp106::tests::reserved_region_matches_stock_chain_for_display_and_vga_extra`
+and
+`display_plan::pascal_evo_reserved_display_range_uses_gp106_reserved_chain`;
+miniport
+`contracts::pre_gsp_stage_f_excludes_post_display_console_range_and_fails_closed`
+(baseline `0x270000`, 256 KiB VGA -> `0x2b0000`, fused-off ignored, unreadable
+VGA -> `0x350000`, unreadable `0x2a78` -> `0x250000`, `0xf0000` extra -> Display
+6). Still open: live `0x2a78`/reserved-region values on the dock, the
+`GPU+0x98e` display-console top-extra path, and full internal-heap/attribute
+sizing. Validation: `target\validate-after-pascal-reserved-region.log` ALL 6/6
+gates passed; workspace lib 6150 passed / 164 ignored, miniport 530 passed,
+`.sys` 877,056 bytes SHA-256
+`f9431f2545ea95cc9b48bb5c0aa184bb9d5786b26d0fe898dae983289ae536d2`, largest
+stack 1016 B, 0 SIMD.
+
 ### Stage F - WDDM adapter publication
 Only after the pre-GSP receipt proves MC/ACR/PMU/FECS and memory are owned can StartDevice
 attempt the existing WDDM publication path (VidMm VRAM/MMU segments, BARs, interrupts,
@@ -1112,9 +1150,10 @@ and kernel `pregsp_intr` behind `Trial\PreGspIntr`; channels are published on ru
 the completion worker can be woken by GR/CE/PMU/FECS hardware interrupts, with the `GP_GET`
 timeout poll retained only as a lost-edge fallback), WDDM large-page allocation behaviour on
 silicon beyond the host-tested 2 MiB PTE encoding, live validation of the derived
-Pascal EVO VGA-workspace reservation (`0x619f04`, added to the host-tested
-display-instance memory and 4-head ISO heap exclusions alongside the
-VGA/display aperture, discovered WPR protected ranges, and BAR1-mapped POST
+Pascal EVO VGA-workspace reservation (`0x619f04`) and GP106/Pascal
+reserved-region derivation (`0x2a78` fault entries + BAR2 page levels, added to
+the host-tested display-instance memory and 4-head ISO heap exclusions alongside
+the VGA/display aperture, discovered WPR protected ranges, and BAR1-mapped POST
 console range; active VPR fails closed), live verification of the Pascal
 BAR1 host-aperture table owner / host-aperture DDIs
 (host-tested), and live verification of the host-tested fuse-derived GPU UUID wire-up;
@@ -1167,9 +1206,13 @@ discovery, `0x1_0000 | NvStatus` inventory, `0x20` no graphics engine, `0x21` du
 graphics engine), `PreGspDisp` (state 0 unreadable fuse failure, 1 callback absent, 2
 display fused off, 3 `[status|width<<32, height|pitch<<32, physical]`), `PreGspCons`
 (`[1, start, end, bytes]` or `[0, detail, 0, 0]`), `PreGspVga` (tag 1 `[raw_0x619f04,
-extra_bytes, 0]` or tag 0 `[raw, 0x100000, 0]`), `PreGspDispRes` (`[1, start, end,
-bytes]` for the Pascal EVO display-instance + ISO heap + VGA-workspace top-of-VRAM
-reservation, or `[0, detail, 0, 0]`), `PreGspUuid` (`[1, uuid_lo, uuid_hi, 0]` or
+extra_bytes, 0]` or tag 0 `[raw, 0x100000, 0]`), `PreGspResv` (tag 1
+`[reserved_base, reserved_size, hidden_bytes]` for the derived GP106/Pascal
+reserved region, or tag 0 `[raw_2a78, vga_unreadable|detail, 0]` on unreadable
+fallback/derivation failure), `PreGspDispRes` (`[1, start, end, bytes]` for the
+Pascal EVO top-of-VRAM reservation: derived reserved region + ISO heap
+`0x240000`, or fallback `0x250000` + VGA extra; tag 0 `[0, detail, 0, 0]`
+including detail 6), `PreGspUuid` (`[1, uuid_lo, uuid_hi, 0]` or
 `[0, 0, 0, 0]`), `PreGspIntr` `[intr_trial_on, bar1_bound, host_present, 16]`,
 `PreGspIntrCfg` (with `Trial\PreGspIntr`: `[1, gr_bit, ce_mask | nonstall<<32, stall |
 rearm<<32 | vector_mask<<40]` or `[0, detail, 0, 0]`), `PreGspIntrEn` (completion-thread

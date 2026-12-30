@@ -237,6 +237,82 @@ impl Layout {
     }
 }
 
+/// Derived GP106/Pascal top reserved region: `_nv044065rm` display prefix,
+/// `_nv044075rm` BAR1/BAR2 instance blocks and BAR2 page levels, and
+/// `_nv043997rm` VGA-workspace extra. `hidden_bytes` is `_nv039315rm` from
+/// `fault_entries` (`0x2a78`); `vga_extra_bytes` is `_nv044084rm`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReservedRegion {
+    pub hidden_bytes: u32,
+    pub ranges: p::Bar2Ranges,
+    pub levels: bar2_setup::LevelSizes,
+    pub pre_init: p::ReservedLayout,
+    pub base: u64,
+    pub size: u64,
+}
+
+/// Runs the GP106 reserved-region chain on a physical PF with the default
+/// visible BAR2 limit and no registry workaround/RAM-type-7 extra. Returns
+/// `Error::Status(0x1a)` when `_nv043823rm` sees an aligned size >= 1 MiB.
+pub fn reserved_region(
+    usable: u64,
+    fault_entries: u32,
+    display_instance_bytes: u32,
+    vga_extra_bytes: u64,
+) -> Result<ReservedRegion, p::Error> {
+    if usable == 0 {
+        return Err(p::Error::Regions);
+    }
+    let hidden_bytes = hidden_aperture_bytes(
+        |_| Ok::<u32, p::Error>(fault_entries),
+        HiddenConfig::PHYSICAL,
+    )?;
+    let ranges = p::hidden_range(
+        p::Bar2Ranges {
+            visible_limit: p::DEFAULT_VISIBLE_LIMIT,
+            hidden_base: 0,
+            hidden_limit: 0,
+        },
+        || Ok(hidden_bytes),
+    )?;
+    let levels = bar2_setup::level_sizes(
+        ranges.visible_limit,
+        ranges.hidden_base,
+        ranges.hidden_limit,
+    )
+    .map_err(p::Error::Levels)?;
+    let pre_init = p::pre_init_reserved_from_offset(u64::from(display_instance_bytes), &levels);
+    let mut table = p::RegionTable::<4>::new();
+    table.push(p::Region {
+        limit: usable - 1,
+        performance: 1,
+        compressed: true,
+        iso: true,
+        ..p::Region::default()
+    })?;
+    let mut usable_after = usable;
+    let megabytes = (usable + 0xfffff) >> 20;
+    let base = p::init_reserved(
+        &mut table,
+        &mut usable_after,
+        p::BaseInputs {
+            megabytes,
+            reserved_bytes: pre_init.size,
+            extra_bytes: vga_extra_bytes,
+            at_bottom: false,
+            confidential: false,
+        },
+    )?;
+    Ok(ReservedRegion {
+        hidden_bytes,
+        ranges,
+        levels,
+        pre_init,
+        base: base.base,
+        size: base.size,
+    })
+}
+
 /// Execute the GP106 region/reservation producers up to heap-region setup.
 /// `table` is initially empty; it retains the user, internal and reserved
 /// descriptors. This does not initialize DRAM or grant hardware ownership.

@@ -523,3 +523,41 @@ fn six_gib_layout_separates_user_internal_and_reserved_allocations() {
     heap.release(whole).unwrap();
     assert_eq!(heap.free_ranges(), &[(internal.base, internal.limit + 1)]);
 }
+
+#[test]
+fn reserved_region_matches_stock_chain_for_display_and_vga_extra() {
+    let six_gib = 6u64 << 30;
+    // Headless, no hidden BAR2 window: 0x16000 pre-init -> 0x20000 aligned.
+    let headless = reserved_region(six_gib, 0, 0, 0).unwrap();
+    assert_eq!(headless.hidden_bytes, 0);
+    assert_eq!(headless.levels.directory_bytes, 0x4000);
+    assert_eq!(headless.levels.table_count, 16);
+    assert_eq!(headless.pre_init.size, 0x16000);
+    assert_eq!((headless.base, headless.size), (0x17ffe0000, 0x20000));
+
+    // Display present (0x10000 prefix), hidden window 0x20000 (0x1000 fault
+    // entries): 17 tables, pre-init 0x27000 -> 0x30000 aligned.
+    let display = reserved_region(six_gib, 0x1000, 0x10000, 0).unwrap();
+    assert_eq!(display.hidden_bytes, 0x20000);
+    assert_eq!(display.ranges.hidden_base, 0x200_0000);
+    assert_eq!(display.ranges.hidden_limit, 0x201_ffff);
+    assert_eq!(display.levels.table_count, 17);
+    assert_eq!(display.levels.tables_bytes, 0x11000);
+    assert_eq!(display.pre_init.bar1_instance, 0x10000);
+    assert_eq!(display.pre_init.bar2_instance, 0x11000);
+    assert_eq!(display.pre_init.page_directory, 0x12000);
+    assert_eq!(display.pre_init.page_tables, 0x16000);
+    assert_eq!(display.pre_init.size, 0x27000);
+    assert_eq!((display.base, display.size), (0x17ffd0000, 0x30000));
+
+    // VGA-workspace extra 0x40000 is added after 64 KiB alignment and the
+    // result is aligned again: 0x30000 + 0x40000 = 0x70000.
+    let vga = reserved_region(six_gib, 0x1000, 0x10000, 0x4_0000).unwrap();
+    assert_eq!((vga.base, vga.size), (0x17ff90000, 0x70000));
+
+    // 1 MiB extra reaches `_nv043823rm`'s >= 1 MiB refusal (status 0x1a).
+    assert_eq!(
+        reserved_region(six_gib, 0x1000, 0x10000, 0x10_0000),
+        Err(p::Error::Status(0x1a))
+    );
+}
