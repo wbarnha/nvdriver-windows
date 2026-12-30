@@ -373,43 +373,79 @@ function Test-NvDriverPackageBinding {
     }
 }
 
-# Whether install_driver.ps1 may write UMD paths to the display class keys. Applications then
-# load the UMDs against the adapter, so every bound GPU must have started or wait only for a
-# restart, and at least one must be known to be on the package just installed.
+# Whether install_driver.ps1 may write any UMD path: applications load the UMDs against the
+# adapter, so every bound GPU must have started or wait only for a restart. Which class keys are
+# then written is decided per adapter by Set-NvAdapterUmdPaths.
 function Test-NvUmdWiringAllowed {
     [CmdletBinding()]
-    param(
-        [Parameter(Mandatory = $true)]$InstallState,
-        [Parameter(Mandatory = $true)]$Binding
-    )
+    param([Parameter(Mandatory = $true)]$InstallState)
 
     return (@('Started', 'RebootRequired') -contains $InstallState.Outcome) -and
         @($InstallState.Code43Devices).Count -eq 0 -and
-        @($InstallState.FailedDevices).Count -eq 0 -and
-        @($Binding.MatchedDevices).Count -gt 0
+        @($InstallState.FailedDevices).Count -eq 0
 }
 
-# The only path from install_driver.ps1 to the registry: writes the UMD contract to the class
-# key of every nvdriver adapter, or to none when Test-NvUmdWiringAllowed refuses. Returns one
-# row (Key, Names) per key written.
+# The display class subkey ('NNNN') an adapter names in its DEVPKEY_Device_Driver property
+# (SPDRP_DRIVER, '{4d36e968-e325-11ce-bfc1-08002be10318}\NNNN'); $null for anything else.
+function Get-NvDisplayClassKeyName {
+    [CmdletBinding()]
+    param([AllowNull()][AllowEmptyString()][string]$DriverKey)
+
+    $m = [regex]::Match("$DriverKey", '(?i)^\{4d36e968-e325-11ce-bfc1-08002be10318\}\\(\d{4})$')
+    if ($m.Success) { return $m.Groups[1].Value }
+    return $null
+}
+
+# The only path from install_driver.ps1 to the registry. Writes the UMD contract to the class key
+# of each bound adapter that is verified to run the package just installed: the device reports
+# that published INF and driver version and names its class key itself, and the key records the
+# same INF and version. Every other key is left alone, including keys of absent GPUs, other
+# packages and other vendors. Returns one row per bound adapter (Name, InstanceId, Key, Wired,
+# Reason, Names), or nothing when Test-NvUmdWiringAllowed refuses.
 function Set-NvAdapterUmdPaths {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $true)]$InstallState,
-        [Parameter(Mandatory = $true)]$Binding,
+        [AllowNull()][AllowEmptyString()][string]$PublishedInf,
+        [AllowNull()][AllowEmptyString()][string]$PackageVersion,
         [Parameter(Mandatory = $true)][string]$UmdDir
     )
 
-    if (-not (Test-NvUmdWiringAllowed -InstallState $InstallState -Binding $Binding)) { return }
+    if (-not (Test-NvUmdWiringAllowed -InstallState $InstallState)) { return }
     $classRoot = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}'
-    $subkeys = Get-ChildItem $classRoot -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -match '^\d{4}$' }
-    foreach ($sk in $subkeys) {
-        $props = Get-ItemProperty $sk.PSPath -ErrorAction SilentlyContinue
-        if ($props.InfPath -and ($props.DriverDesc -match 'nvdriver' -or $props.ProviderName -match 'nvdriver')) {
-            # Direct3D, Vulkan, OpenGL and OpenCL for 64- and 32-bit clients, all from the
-            # same package; stale paths left on the key by an earlier package are removed.
-            $wired = Set-NvUmdRegistryValues -KeyPath $sk.PSPath -UmdDir $UmdDir
-            [pscustomobject]@{ Key = $sk.PSChildName; Names = @($wired | ForEach-Object Name) }
+    $devices = @($InstallState.BoundDevices)
+    $keys = @($devices | ForEach-Object { "$(Get-NvDisplayClassKeyName -DriverKey $_.DriverKey)" })
+    for ($i = 0; $i -lt $devices.Count; $i++) {
+        $dev = $devices[$i]
+        $key = $keys[$i]
+        $reason = $null
+        if (-not $PublishedInf -or -not $PackageVersion) {
+            $reason = 'the installed package has no known published name and driver version'
+        } elseif ("$($dev.InfName)" -ine $PublishedInf -or "$($dev.DriverVersion)" -ne $PackageVersion) {
+            $reason = "not verified on $PublishedInf version $PackageVersion (reports INF '$($dev.InfName)', version '$($dev.DriverVersion)')"
+        } elseif (-not $key) {
+            $reason = "the device names no display class key ('$($dev.DriverKey)')"
+        } elseif (@($keys | Where-Object { $_ -eq $key }).Count -gt 1) {
+            $reason = "class key $key is named by more than one adapter"
+        } else {
+            $props = Get-ItemProperty -Path "$classRoot\$key" -ErrorAction SilentlyContinue
+            if ("$($props.InfPath)" -ine $PublishedInf -or "$($props.DriverVersion)" -ne $PackageVersion) {
+                $reason = "class key $key records INF '$($props.InfPath)', version '$($props.DriverVersion)'"
+            }
+        }
+        $names = @()
+        if (-not $reason) {
+            # Direct3D, Vulkan, OpenGL and OpenCL for 64- and 32-bit clients, all from the same
+            # package; stale paths left on the key by an earlier package are removed.
+            $names = @(Set-NvUmdRegistryValues -KeyPath "$classRoot\$key" -UmdDir $UmdDir | ForEach-Object Name)
+        }
+        [pscustomobject]@{
+            Name       = $dev.Name
+            InstanceId = $dev.InstanceId
+            Key        = $key
+            Wired      = -not $reason
+            Reason     = $reason
+            Names      = $names
         }
     }
 }

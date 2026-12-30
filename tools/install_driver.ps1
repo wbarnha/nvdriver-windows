@@ -247,6 +247,7 @@ $probeBoundDevices = {
                 if ($null -eq $problem) { $problem = 0 }
                 $infName = (Get-PnpDeviceProperty -InstanceId $dev.InstanceId -KeyName 'DEVPKEY_Device_DriverInfPath' -ErrorAction SilentlyContinue).Data
                 $drvVer = (Get-PnpDeviceProperty -InstanceId $dev.InstanceId -KeyName 'DEVPKEY_Device_DriverVersion' -ErrorAction SilentlyContinue).Data
+                $driverKey = (Get-PnpDeviceProperty -InstanceId $dev.InstanceId -KeyName 'DEVPKEY_Device_Driver' -ErrorAction SilentlyContinue).Data
                 $found += [pscustomobject]@{
                     Name          = $dev.FriendlyName
                     InstanceId    = $dev.InstanceId
@@ -254,6 +255,7 @@ $probeBoundDevices = {
                     ProblemCode   = [int]$problem
                     InfName       = "$infName"
                     DriverVersion = "$drvVer"
+                    DriverKey     = "$driverKey"
                 }
             }
         }
@@ -270,6 +272,8 @@ $probeBoundDevices = {
                     ProblemCode   = [int]$dev.ConfigManagerErrorCode
                     InfName       = "$($signed.InfName)"
                     DriverVersion = "$($signed.DriverVersion)"
+                    # CIM does not report it, so this path wires no class key.
+                    DriverKey     = ''
                 }
             }
         }
@@ -331,8 +335,8 @@ if ($installState.Outcome -eq 'ExpectedCode43') {
 
 # Wire the local DriverStore UMD paths (Direct3D / Vulkan / OpenGL / OpenCL, 64- and 32-bit)
 # when stock NVIDIA user-mode libraries exist. Set-NvAdapterUmdPaths writes only after every
-# bound GPU started cleanly or waits for a restart and one is known to be on this package, so
-# a failed, Code 43 or unidentified install leaves class-key UMD registry values untouched.
+# bound GPU started cleanly or waits for a restart, and only the class keys of adapters verified
+# to be on this package, so a failed, Code 43 or unidentified install leaves them untouched.
 # A machine-local package already names its matching UMD branch in the INF: reuse that
 # directory rather than another version from the DriverStore, so every path comes from one
 # package and stale paths left on the reused class key by an earlier package are cleared.
@@ -347,12 +351,17 @@ if (Test-Path (Join-Path $PackageDir 'nvcubins.bin')) {
         Select-Object -First 1 | ForEach-Object { Split-Path -Parent $_.FullName }
 }
 if ($hostUmdDir) {
-    foreach ($row in Set-NvAdapterUmdPaths -InstallState $installState -Binding $binding -UmdDir $hostUmdDir) {
-        Write-Host "==> Wired local DriverStore UMD paths on $($row.Key) from $hostUmdDir" -ForegroundColor Cyan
-        Write-Host ("    " + ($row.Names -join ", "))
+    $rows = @(Set-NvAdapterUmdPaths -InstallState $installState -PublishedInf $publishedInf -PackageVersion $packageVersion -UmdDir $hostUmdDir)
+    foreach ($row in $rows) {
+        if ($row.Wired) {
+            Write-Host "==> Wired local DriverStore UMD paths for $($row.Name) [$($row.InstanceId)] on class key $($row.Key) from $hostUmdDir" -ForegroundColor Cyan
+            Write-Host ("    " + ($row.Names -join ", "))
+        } else {
+            Write-Warning "UMD registry paths left unchanged for $($row.Name) [$($row.InstanceId)]: $($row.Reason)."
+        }
     }
-    if ($installState.Outcome -ne 'ExpectedCode43' -and -not (Test-NvUmdWiringAllowed -InstallState $installState -Binding $binding)) {
-        Write-Warning "UMD registry paths were left unchanged: no GPU is known to be on the package just installed. Restart Windows if a restart is pending, then run this installer again."
+    if ($installState.Outcome -ne 'ExpectedCode43' -and @($rows | Where-Object Wired).Count -eq 0) {
+        Write-Warning "No adapter was wired. Restart Windows if a restart is pending, then run this installer again."
     }
 }
 
