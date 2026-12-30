@@ -921,3 +921,163 @@ fn pre_gsp_interrupt_wake_completes_tracked_fence_after_gp_get_advances() {
     runtime.unpublish(&mut mapped);
     unsafe { mapped.unmap() };
 }
+
+#[test]
+fn gr_owner_retain_and_unpublish_restore_mmu_state_and_release_lease() {
+    use nv_win_abi::wddm::PciResourceBar;
+    use nv_win_core::gpu::MmioAccess;
+
+    let bar = PciResourceBar {
+        bar_index: 0,
+        flags: 0,
+        physical_address: 0x2000_0000,
+        size: 0x0080_0000,
+    };
+    let mut mapped = unsafe { MappedBar0::map(bar) }.expect("mock BAR");
+    MmioAccess::write32(&mut mapped, 0x0002_240c, 2);
+    MmioAccess::write32(&mut mapped, 0x0010_0ce0, 0x2b);
+    MmioAccess::write32(&mut mapped, 0x0012_006c, 2);
+    MmioAccess::write32(&mut mapped, 0x0010_0cd0, 7);
+    MmioAccess::write32(&mut mapped, 0x0010_0cd4, 5);
+
+    // Pre-bring-up PMC/hub snapshot for teardown restore.
+    MmioAccess::write32(&mut mapped, 0x200, 0x0000_1001);
+    let hub = [0x0100_9063u32, 0x0002_0011, 0x0123_4500, 0x0123_6500];
+    let copies = [0x0000_0001u32, 0x0002_0011, 0x0123_4500, 0x0123_6500];
+    for (index, &reg) in [0x10_0c80u32, 0x10_0cc4, 0x10_0cc8, 0x10_0ccc]
+        .iter()
+        .enumerate()
+    {
+        MmioAccess::write32(&mut mapped, reg, hub[index]);
+        MmioAccess::write32(&mut mapped, reg + 0x000f_a000, copies[index]);
+    }
+    let mmu_state = {
+        let mut io = crate::gr::GrIo::new(&mut mapped);
+        gr_boot::save_mmu_state(&mut io).expect("MMU snapshot")
+    };
+
+    let (plan, owner) = PreGspRuntime::prepare_owned(
+        &mut mapped,
+        256 << 20,
+        16 << 30,
+        None,
+        wddm_plan::GP107_RESERVED_BYTES,
+    )
+    .unwrap();
+    let mut runtime = PreGspRuntime::default();
+    runtime.activate(plan, owner).unwrap();
+    let gr_plan = GrPlan {
+        instance_bytes: 0x1000,
+        bundle_offset: 0x1000,
+        bundle_bytes: 0x3000,
+        pagepool_offset: 0x4000,
+        pagepool_bytes: 0x2_0000,
+        attrib_offset: 0x2_4000,
+        attrib_bytes: 0x20_7c00,
+        mmu_write_offset: 0x22c000,
+        mmu_read_offset: 0x24c000,
+        total_bytes: 0x26c000,
+        netlist_bytes: 0,
+    };
+    let context = gr_boot::GrContextSizes {
+        main: 0x11_1800,
+        zcull: 0xf_0c00,
+        pm: 0xb300,
+        preempt: 0x14_0e00,
+    };
+    let free_before = runtime.owner_free_ranges().to_vec();
+    let vram = runtime.allocate_vram(0x272000, 0x1000).unwrap();
+    let instance_fb = vram.address();
+    assert_eq!(vram.bytes(), 0x272000);
+    assert_ne!(runtime.owner_free_ranges(), &free_before[..]);
+    runtime
+        .retain_gr(gr_plan, vram, mmu_state, context, Topology::EMPTY, 7)
+        .unwrap();
+    assert!(runtime.gr_owned());
+    assert_eq!(runtime.gr_instance_fb(), instance_fb);
+    assert_eq!(runtime.gr_table_fb(), instance_fb + 0x26c000);
+    assert_eq!(runtime.gr_context(), context);
+    assert_eq!(runtime.gr_golden_step(), 7);
+    assert_eq!(runtime.gr_table_bytes(), 0x6000);
+
+    // Bring-up mutated GR/FIFO and the hub words; unpublish must quiesce and
+    // restore the saved snapshot before dropping the owner.
+    MmioAccess::write32(&mut mapped, 0x200, 0x0000_1101);
+    for &reg in &[0x10_0c80u32, 0x10_0cc4, 0x10_0cc8, 0x10_0ccc] {
+        MmioAccess::write32(&mut mapped, reg, 0xdead_beef);
+        MmioAccess::write32(&mut mapped, reg + 0x000f_a000, 0xdead_beef);
+    }
+    let mutated = 0xdead_beefu32;
+    runtime.unpublish(&mut mapped);
+    assert!(!runtime.gr_owned());
+    assert!(runtime.is_empty());
+    assert_eq!(MmioAccess::read32(&mapped, 0x200), 0x0000_1001);
+    assert_eq!(
+        MmioAccess::read32(&mapped, 0x10_0c80),
+        (mutated & !0x1800) | (hub[0] & 0x1800)
+    );
+    assert_eq!(
+        MmioAccess::read32(&mapped, 0x10_0cc4),
+        (mutated & !0x0006_0000) | (hub[1] & 0x0006_0000)
+    );
+    assert_eq!(MmioAccess::read32(&mapped, 0x10_0cc8), hub[2]);
+    assert_eq!(MmioAccess::read32(&mapped, 0x10_0ccc), hub[3]);
+    for (index, &reg) in [0x10_0c80u32, 0x10_0cc4, 0x10_0cc8, 0x10_0ccc]
+        .iter()
+        .enumerate()
+    {
+        assert_eq!(
+            MmioAccess::read32(&mapped, reg + 0x000f_a000),
+            copies[index]
+        );
+    }
+    unsafe { mapped.unmap() };
+}
+
+#[test]
+fn gr_owner_retain_rejects_bad_lease_without_changing_ownership() {
+    use nv_win_abi::wddm::PciResourceBar;
+    let bar = PciResourceBar {
+        bar_index: 0,
+        flags: 0,
+        physical_address: 0x2000_0000,
+        size: 0x0080_0000,
+    };
+    let mut mapped = unsafe { MappedBar0::map(bar) }.expect("mock BAR");
+    nv_win_core::gpu::MmioAccess::write32(&mut mapped, 0x0002_240c, 2);
+    nv_win_core::gpu::MmioAccess::write32(&mut mapped, 0x0010_0ce0, 0x2b);
+    nv_win_core::gpu::MmioAccess::write32(&mut mapped, 0x0012_006c, 2);
+    nv_win_core::gpu::MmioAccess::write32(&mut mapped, 0x0010_0cd0, 7);
+    nv_win_core::gpu::MmioAccess::write32(&mut mapped, 0x0010_0cd4, 5);
+    let (plan, owner) = PreGspRuntime::prepare_owned(
+        &mut mapped,
+        256 << 20,
+        16 << 30,
+        None,
+        wddm_plan::GP107_RESERVED_BYTES,
+    )
+    .unwrap();
+    let mut runtime = PreGspRuntime::default();
+    runtime.activate(plan, owner).unwrap();
+    let free_before = runtime.owner_free_ranges().to_vec();
+    let vram = runtime.allocate_vram(0x1000, 0x1000).unwrap();
+    let gr_plan = GrPlan {
+        total_bytes: 0x26c000,
+        ..GrPlan::EMPTY
+    };
+    assert_eq!(
+        runtime.retain_gr(
+            gr_plan,
+            vram,
+            gr_boot::MmuState::EMPTY,
+            gr_boot::GrContextSizes::EMPTY,
+            Topology::EMPTY,
+            0
+        ),
+        Err(StageFError::Reserve)
+    );
+    assert!(!runtime.gr_owned());
+    assert_eq!(runtime.owner_free_ranges(), &free_before[..]);
+    runtime.unpublish(&mut mapped);
+    unsafe { mapped.unmap() };
+}

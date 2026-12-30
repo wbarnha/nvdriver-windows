@@ -66,6 +66,13 @@ pub struct GrContextSizes {
 }
 
 impl GrContextSizes {
+    pub const EMPTY: Self = Self {
+        main: 0,
+        zcull: 0,
+        pm: 0,
+        preempt: 0,
+    };
+
     pub const fn as_array(&self) -> [u32; 4] {
         [self.main, self.zcull, self.pm, self.preempt]
     }
@@ -163,6 +170,15 @@ pub struct MmuState {
     pmc_enable: u32,
     hub: [u32; 4],
     copies: [u32; 4],
+}
+
+impl MmuState {
+    /// Zero-valid placeholder for owners that do not currently hold GR.
+    pub const EMPTY: Self = Self {
+        pmc_enable: 0,
+        hub: [0; 4],
+        copies: [0; 4],
+    };
 }
 
 fn read_valid<I: Io>(io: &mut I, register: u32) -> Result<u32, StateError> {

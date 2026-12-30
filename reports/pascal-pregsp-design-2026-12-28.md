@@ -512,6 +512,42 @@ passed, `.sys` 839,168 bytes SHA-256
 `d50c4cd9884e4b8875337322da5d01919c90bb684847899af85a2a99b5ecd3bc`, largest
 stack 888 B, 0 SIMD.
 
+**Persistent GR/golden-context ownership landed (`kernel-wddm/src/stage_f.rs`,
+`pregsp.rs`, `dxgk.rs`, `[V]` host-mocked, behind `Trial\PreGspGrOwn` on top of
+`Trial\PreGspPublish`):** `PreGspRuntime` gains `GrOwner`: one combined persistent
+VRAM lease (`0x26c000` staging + `0x6000` page tables = `0x272000`, 4 KiB
+aligned) holding the GR instance/global context buffers/hub MMU debug buffers
+followed contiguously by the Pascal page-table block, plus the saved `MmuState`,
+context sizes, topology and golden step. `pregsp::gr_plan_and_netlist` shares
+the GP10x role/FECS/GPCCS/netlist validation and decode with Stage E;
+`pregsp::enable_gr_ownership` loads the staged `pascal_gp10x.bin`, reserves the
+lease from the published `PreGspRuntime::allocate_vram`, builds and PRAMIN-uploads
+the instance and page tables over the combined zeroed range (posted flush), saves
+the PMC/hub snapshot, and runs `gr_boot::run_gr` (GR+PFIFO cycle, hub MMU debug
+buffers, `gp106_gr_init::init`, GPCCS then FECS start, context-size discovery and
+golden-context creation). On success it calls `PreGspRuntime::retain_gr` and
+does **not** call `restore_gr_state`: FECS/GPCCS and the golden context stay
+owned until unpublish. On failure it restores the saved MMU state (resetting
+GR/PFIFO), releases the lease when cleanup succeeded, logs `PreGspGrOwn` tag 0
+(`ERR_GR_OWN = 18`), optional golden diagnostics tag 3 and cleanup tag 4, and
+`pre_gsp_publish` logs `PreGspPub` code 12, unpublishes and returns Code 43
+(fail closed). `PreGspRuntime::unpublish` restores the saved `MmuState` before
+dropping the owner (cleanup failure logs `PreGspGrOwn` tag 4). Logs:
+`PreGspGrOwn` tag 1 `[1, instance_fb, total_bytes | table_bytes<<32,
+golden_step | gpc<<8 | tpc<<16 | rop<<24]`, tag 2 `[2, main | zcull<<32,
+pm | preempt<<32, 0]`, tag 3 `[status | step<<32, fecs_mailbox0 |
+gr_status<<32, unload_failed]`, tag 4 `[detail, 0, 0]`, tag 0 `[18, detail, 0,
+0]`. Host tests: miniport `stage_f` retain/unpublish MMU restore and invalid
+lease release, and env-gated `pregsp::gr_own_prepare_reserves_combined_lease_and_uploads_tables`
+(real container combined lease + PRAMIN upload). Still host-mocked only:
+per-channel GR context creation over this persistent golden context and live
+silicon verification remain open; `Trial\PreGspGrOwn` requires
+`Trial\PreGspPublish` and is not approved for the dock. Validation:
+`target\validate-after-pascal-gr-own.log` ALL 6/6 gates passed; workspace lib
+6138 passed / 164 ignored, miniport 494 passed, `.sys` 845,824 bytes SHA-256
+`7816e4a05250ae1eeb4417b250d7e7b19ade58d608277e99b3618c5b6e4214c5`, largest
+stack 888 B, 0 SIMD.
+
 ### Stage F - WDDM adapter publication
 Only after the pre-GSP receipt proves MC/ACR/PMU/FECS and memory are owned can StartDevice
 attempt the existing WDDM publication path (VidMm VRAM/MMU segments, BARs, interrupts,
@@ -725,19 +761,21 @@ fences to faulted. A PRAMIN spinlock serializes the shared `0x1700` window acros
 setup, DISPATCH submissions and poller reads; `PreGspRuntime` uses a state spinlock plus a
 mapped `RootPage` handle so `MmMapIoSpace*` is never called under a spinlock. Submission
 pushbuffers must live below the Pascal 40-bit GP-entry VA limit (a higher VA fails closed as
-a faulted fence); engine/FIFO/GR bring-up is still required before hardware executes the
-runlist. `gp106_bootstrap::Heap::release_range` / `FbOwner::release_range` allow range
-release without long-lived tokens. Still open for live Stage F: persistent FECS/GPCCS/PGRAPH
-golden-context ownership and silicon verification of the host-tested interrupt path (PTOP/FIFO
-engine discovery, the Stage E netlist/GR buffer plan, `pre_gsp::intr_plan` and kernel
-`pregsp_intr` are host-tested behind `Trial\PreGspIntr`; channels are published on runlist 0
-and the completion worker can be woken by GR/CE/PMU/FECS hardware interrupts, with the
-`GP_GET` timeout poll retained only as a lost-edge fallback), per-PDB targeted TLB invalidation
-for the WDDM channels, 2 MiB Pascal big pages, WPR/display ranges excluded from the Windows
-segment, live verification of the Pascal BAR1 host-aperture table owner / host-aperture DDIs
-(host-tested), and a non-zero GPU UUID; `Trial\PreGspPublish` and `Trial\PreGspIntr` are
-host-tested only and must not be enabled on the dock until the hardware test plan's
-prerequisite stages are reviewed.
+a faulted fence); per-channel GR context creation over the persistent golden context is still
+required before hardware executes the runlist. `gp106_bootstrap::Heap::release_range` /
+`FbOwner::release_range` allow range release without long-lived tokens. Still open for live
+Stage F: per-channel GR context creation over the host-tested persistent FECS/GPCCS/golden
+ownership (`Trial\PreGspGrOwn`) and silicon verification of that path and the host-tested
+interrupt path (PTOP/FIFO engine discovery, the Stage E netlist/GR buffer plan,
+`pre_gsp::intr_plan` and kernel `pregsp_intr` are host-tested behind `Trial\PreGspIntr`;
+channels are published on runlist 0 and the completion worker can be woken by
+GR/CE/PMU/FECS hardware interrupts, with the `GP_GET` timeout poll retained only as a
+lost-edge fallback), per-PDB targeted TLB invalidation for the WDDM channels, 2 MiB Pascal
+big pages, WPR/display ranges excluded from the Windows segment, live verification of the
+Pascal BAR1 host-aperture table owner / host-aperture DDIs (host-tested), and a non-zero GPU
+UUID; `Trial\PreGspPublish`, `Trial\PreGspGrOwn` and `Trial\PreGspIntr` are host-tested only
+and must not be enabled on the dock until the hardware test plan's prerequisite stages are
+reviewed.
 
 ## 4. Stage gates and logging
 
@@ -784,11 +822,15 @@ rearm<<32 | vector_mask<<40]` or `[0, detail, 0, 0]`), `PreGspIntrEn` (completio
 hardware enable: `[1, nonstall_mask, stall_mask, rearm_code]` or `[0, code, 0, 0]`),
 `PreGspIntrTop` `[flags, slots | stuck<<32, pgraph | pgraph_after<<32, parked | foreign<<32]`,
 `PreGspIntrSrc` `[fecs_host, fecs_falcon | gpccs_falcon<<32, pmu_status, pmu_pending]` (both
-capped at 64 records per start), `PreIntrNoS` when the synchronized switch falls back direct,
-`PreGspPub` (publication result `[1, fb_bytes, local_bytes, aperture_bytes]` or `[0, code,
-detail, 0]` with code 4 not published / 5 VRAM reserve / 6 root shim / 7 BAR1
-host-aperture/USERD binding / 8 channel submission / 9 runlist submission / 10 engine
-discovery / 11 interrupt route configure), `PreGspVram`
+capped at 64 records per start), `PreIntrNoS` when the synchronized switch falls back direct, `PreGspGrOwn` (persistent GR
+ownership: tag 1 `[1, instance_fb, total_bytes | table_bytes<<32, golden_step | gpc<<8 |
+tpc<<16 | rop<<24]`, tag 2 `[2, main | zcull<<32, pm | preempt<<32, 0]`, tag 3 `[status |
+step<<32, fecs_mailbox0 | gr_status<<32, unload_failed]`, tag 4 `[detail, 0, 0]` cleanup,
+tag 0 `[18, detail, 0, 0]`; `ERR_GR_OWN = 18`), `PreGspPub` (publication result `[1,
+fb_bytes, local_bytes, aperture_bytes]` or `[0, code, detail, 0]` with code 4 not published /
+5 VRAM reserve / 6 root shim / 7 BAR1 host-aperture/USERD binding / 8 channel submission /
+9 runlist submission / 10 engine discovery / 11 interrupt route configure / 12 persistent GR
+ownership), `PreGspVram`
 `[system_shim_fb, local_bytes, fb_bytes,
 owner_bytes]`, `PreGspBar1` (binding `[1, userd_pool_fb, userd_va, bar1_table_fb]`, where
 `userd_va` is the published host-aperture end (224 MiB for a 256 MiB BAR1) or `0x200000`

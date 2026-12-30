@@ -44,6 +44,23 @@ pub struct Topology {
 }
 
 impl Topology {
+    /// Zero-valid topology used when no persistent GR context is owned.
+    pub const EMPTY: Self = Self {
+        pascal: PascalTopology {
+            ppc_tpc_counts: [[0; 3]; 6],
+            ppc_tpc_masks: [[0; 3]; 6],
+            ppc_masks: [0; 6],
+            max_tpc_per_ppc: 0,
+            min_tpc_per_ppc: 0,
+            gpc_max: 0,
+            tpc_max: 0,
+        },
+        tpcs: [0; MAX_GPCS],
+        gpc_count: 0,
+        tpc_count: 0,
+        rop_count: 0,
+    };
+
     /// The geometry fields of [`GoldenRegions`], with the init lists still empty.
     pub fn regions(&self) -> GoldenRegions<'static> {
         let mut regions = GoldenRegions {

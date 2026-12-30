@@ -4267,6 +4267,22 @@ unsafe fn pre_gsp_publish(
         ctx.pre_gsp.bar1_userd_va(),
         ctx.pre_gsp.bar1_fb(),
     );
+    // Persistent GR/golden-context ownership is opt-in on top of publication
+    // (`Trial\PreGspGrOwn`). On success FECS/GPCCS and the golden staging
+    // buffers stay owned until unpublish; any failure restores GR and refuses
+    // publication (fail closed).
+    if unsafe { driver_settings::trial_dword("PreGspGrOwn") }.is_some() {
+        if let Err(error) = crate::pregsp::enable_gr_ownership(
+            &mut ctx.pre_gsp,
+            &mut ctx.bar0_map,
+            identity.boot_id.chip_id,
+        ) {
+            klog::record(b"PreGspPub", 0, 12, u64::from(error.detail), 0);
+            ctx.pre_gsp.unpublish(&mut ctx.bar0_map);
+            ctx.pregsp_intr.reset();
+            return NtStatus::NOT_SUPPORTED.raw();
+        }
+    }
     klog::record(
         b"PreGspEng",
         1,

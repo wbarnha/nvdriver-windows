@@ -93,6 +93,7 @@ const ERR_FB: u32 = 14;
 const ERR_ENGINE: u32 = 15;
 const ERR_GR: u32 = 16;
 const ERR_GR_RUN: u32 = 17;
+const ERR_GR_OWN: u32 = 18;
 
 fn fb_error(error: FbError) -> StageCError {
     let detail = match error {
@@ -652,17 +653,13 @@ impl StageEPrepared {
     }
 }
 
-/// Validates the GP10x GR roles/FECS/GPCCS/netlist, decodes the netlist into a
-/// DMA scratch buffer and reserves the GR staging VRAM range (instance page,
-/// bundle/pagepool/attribute global context buffers and the two hub MMU debug
-/// buffers) plus the separate Pascal page-table block from `fb`. No register
-/// write or upload is issued.
-#[inline(never)]
-pub(crate) fn stage_e_prepare(
+/// Validates the GP10x GR plan and decodes the netlist init lists into a DMA
+/// scratch buffer, returning the plan, the decoded bytes and the four list
+/// lengths. No VRAM allocation or register write occurs here.
+fn gr_plan_and_netlist(
     pack: &Pack<'_>,
     chip_id: u32,
-    fb: &mut FbOwner,
-) -> Result<StageEPrepared, StageCError> {
+) -> Result<(gr_plan::GrPlan, AlignedDma, [usize; 4]), StageCError> {
     let plan = gr_plan::plan(pack, chip_id).map_err(gr_error)?;
     let mut workspace_alloc =
         unsafe { DmaAllocation::alloc_coherent(size_of::<Workspace>(), DEFAULT_DMA_MAX_PHYS) }
@@ -684,6 +681,21 @@ pub(crate) fn stage_e_prepare(
     if lengths.iter().any(|&length| length == 0) {
         return Err(StageCError::new(ERR_GR, 5));
     }
+    Ok((plan, netlist, lengths))
+}
+
+/// Validates the GP10x GR roles/FECS/GPCCS/netlist, decodes the netlist into a
+/// DMA scratch buffer and reserves the GR staging VRAM range (instance page,
+/// bundle/pagepool/attribute global context buffers and the two hub MMU debug
+/// buffers) plus the separate Pascal page-table block from `fb`. No register
+/// write or upload is issued.
+#[inline(never)]
+pub(crate) fn stage_e_prepare(
+    pack: &Pack<'_>,
+    chip_id: u32,
+    fb: &mut FbOwner,
+) -> Result<StageEPrepared, StageCError> {
+    let (plan, netlist, lengths) = gr_plan_and_netlist(pack, chip_id)?;
     let table_bytes = plan.page_table_bytes().ok_or(StageCError::new(ERR_GR, 8))?;
     let mut vram = match fb.allocate(plan.total_bytes, 0x1000) {
         Ok(vram) => vram,
@@ -970,6 +982,337 @@ pub(crate) unsafe fn run_stage_e_entry(identity: &ProbedIdentity, bar0: &mut Map
         }
     };
     let _ = run_stage_e_with_fb(&pack, identity.boot_id.chip_id, bar0, &mut fb, false);
+}
+
+fn stage_f_owner_error(error: crate::stage_f::StageFError) -> StageCError {
+    match error {
+        crate::stage_f::StageFError::Fb(error) => fb_error(error),
+        crate::stage_f::StageFError::Reserve => StageCError::new(ERR_FB, 0x109),
+        crate::stage_f::StageFError::NotPublished => StageCError::new(ERR_WDDM, 0x10),
+        _ => StageCError::new(ERR_FB, 0x10a),
+    }
+}
+
+/// Prepared persistent GR ownership: plan/netlist plus one combined VRAM lease
+/// holding the staging buffers followed by the Pascal page-table block.
+struct GrOwnPrepared {
+    plan: gr_plan::GrPlan,
+    netlist: AlignedDma,
+    #[allow(dead_code)]
+    lengths: [usize; 4],
+    vram: FbAllocation,
+}
+
+fn gr_own_prepare(
+    pack: &Pack<'_>,
+    chip_id: u32,
+    runtime: &mut crate::stage_f::PreGspRuntime,
+) -> Result<GrOwnPrepared, StageCError> {
+    let (plan, netlist, lengths) = gr_plan_and_netlist(pack, chip_id)?;
+    let table_bytes = plan
+        .page_table_bytes()
+        .ok_or(StageCError::new(ERR_GR_OWN, 0x10))?;
+    let total = plan
+        .total_bytes
+        .checked_add(table_bytes)
+        .ok_or(StageCError::new(ERR_GR_OWN, 0x11))?;
+    let mut vram = runtime
+        .allocate_vram(total, 0x1000)
+        .map_err(stage_f_owner_error)?;
+    if vram.bytes() != total || vram.address() & 0xfff != 0 {
+        let _ = runtime.release_vram(&mut vram);
+        return Err(StageCError::new(ERR_GR_OWN, 0x12));
+    }
+    Ok(GrOwnPrepared {
+        plan,
+        netlist,
+        lengths,
+        vram,
+    })
+}
+
+fn gr_own_upload(prepared: &GrOwnPrepared, bar0: &mut MappedBar0) -> Result<(), StageCError> {
+    let plan = prepared.plan;
+    let table_bytes = plan
+        .page_table_bytes()
+        .ok_or(StageCError::new(ERR_GR_OWN, 0x10))? as usize;
+    let buffer_bytes = 0x1000usize
+        .checked_add(table_bytes)
+        .ok_or(StageCError::new(ERR_GR_OWN, 0x13))?;
+    let mut pages = unsafe { AlignedDma::alloc(buffer_bytes, 4, DEFAULT_DMA_MAX_PHYS) }
+        .ok_or(StageCError::new(ERR_ALLOC, 33))?;
+    let instance_fb = prepared.vram.address();
+    let tables_fb = instance_fb
+        .checked_add(plan.total_bytes)
+        .ok_or(StageCError::new(ERR_GR_OWN, 0x14))?;
+    {
+        let (instance_page, tables) = pages.as_mut_slice().split_at_mut(0x1000);
+        gr_plan::build_page_tables(
+            instance_fb,
+            instance_fb,
+            tables_fb,
+            plan.total_bytes,
+            instance_page,
+            tables,
+        )
+        .map_err(|_| StageCError::new(ERR_GR_OWN, 0x14))?;
+    }
+    zero_fb_bytes(bar0, instance_fb, prepared.vram.bytes())
+        .map_err(|_| StageCError::new(ERR_GR_OWN, 0x15))?;
+    let bytes = pages.as_slice();
+    write_fb_bytes(bar0, instance_fb, &bytes[..0x1000])
+        .map_err(|_| StageCError::new(ERR_GR_OWN, 0x16))?;
+    write_fb_bytes(bar0, tables_fb, &bytes[0x1000..])
+        .map_err(|_| StageCError::new(ERR_GR_OWN, 0x17))?;
+    if !crate::pascal_mmu::flush_posted_writes(bar0) {
+        return Err(StageCError::new(ERR_GR_OWN, 0x18));
+    }
+    Ok(())
+}
+
+fn restore_owned_gr(bar0: &mut MappedBar0, state: &gr_boot::MmuState) -> Option<u32> {
+    let mut io = crate::gr::GrIo::new(bar0);
+    let cleanup = gr_boot::restore_gr_state(&mut io, state);
+    match (cleanup, io.error()) {
+        (Ok(()), None) => None,
+        (Err(error), _) => Some(0x100 | error.detail()),
+        (Ok(()), Some(status)) => Some(0x1_0000 | status.0),
+    }
+}
+
+struct GrOwnRun {
+    result: Result<(gr_boot::MmuState, gr_boot::GrRunReport), StageCError>,
+    golden: Option<nv_win_core::gpu::gr_golden::GoldenOutcome>,
+    cleanup_error: Option<u32>,
+}
+
+/// Runs the GR bring-up over the persistent lease. On success the FECS/GPCCS
+/// and golden-context state is left running and the saved MMU state is
+/// returned for later teardown; on failure GR/PFIFO are restored.
+#[inline(never)]
+fn gr_own_bringup(prepared: &GrOwnPrepared, bar0: &mut MappedBar0) -> GrOwnRun {
+    let lists =
+        match nv_win_core::gpu::gp104_gr_boot::NetlistInitLists::parse(prepared.netlist.as_slice())
+        {
+            Ok(lists) => lists,
+            Err(_) => {
+                return GrOwnRun {
+                    result: Err(StageCError::new(ERR_GR_OWN, 0x20)),
+                    golden: None,
+                    cleanup_error: None,
+                }
+            }
+        };
+    if let Err(error) = gr_own_upload(prepared, bar0) {
+        return GrOwnRun {
+            result: Err(error),
+            golden: None,
+            cleanup_error: None,
+        };
+    }
+    let plan = prepared.plan;
+    let instance_fb = prepared.vram.address();
+    let state = {
+        let mut io = crate::gr::GrIo::new(bar0);
+        match gr_boot::save_mmu_state(&mut io) {
+            Ok(state) => state,
+            Err(error) => {
+                let detail = match io.error() {
+                    Some(status) => 0x1_0000 | status.0,
+                    None => 0x100 | error.detail(),
+                };
+                return GrOwnRun {
+                    result: Err(StageCError::new(ERR_GR_OWN, detail)),
+                    golden: None,
+                    cleanup_error: None,
+                };
+            }
+        }
+    };
+    let (result, latched) = {
+        let mut io = crate::gr::GrIo::new(bar0);
+        let result = gr_boot::run_gr(
+            &mut io,
+            &lists,
+            &plan.global_ctx_buffers(),
+            instance_fb,
+            instance_fb + plan.mmu_write_offset,
+            instance_fb + plan.mmu_read_offset,
+        );
+        let latched = io.error();
+        (result, latched)
+    };
+    match result {
+        Ok(report) if report.ok() && latched.is_none() => GrOwnRun {
+            result: Ok((state, report)),
+            golden: None,
+            cleanup_error: None,
+        },
+        Ok(report) => {
+            let detail = if report.ok() {
+                match latched {
+                    Some(status) => 0x1_0000 | status.0,
+                    None => 0x1_0000,
+                }
+            } else {
+                0x2000_0000
+                    | ((report.golden.step & 0x7) << 24)
+                    | (report.golden.status.0 & 0x00ff_ffff)
+            };
+            let golden = if report.ok() {
+                None
+            } else {
+                Some(report.golden)
+            };
+            let cleanup_error = restore_owned_gr(bar0, &state);
+            GrOwnRun {
+                result: Err(StageCError::new(ERR_GR_OWN, detail)),
+                golden,
+                cleanup_error,
+            }
+        }
+        Err(error) => {
+            let detail = match latched {
+                Some(status) => error.detail() | (1 << 31) | (status.0 & 0x7fff),
+                None => error.detail(),
+            };
+            let cleanup_error = restore_owned_gr(bar0, &state);
+            GrOwnRun {
+                result: Err(StageCError::new(ERR_GR_OWN, detail)),
+                golden: None,
+                cleanup_error,
+            }
+        }
+    }
+}
+
+/// Persistent GR/golden-context ownership, gated by `Trial\PreGspGrOwn` on top
+/// of `Trial\PreGspPublish`. Loads the staged container, reserves one combined
+/// VRAM lease from the published owner, uploads the instance/page tables,
+/// starts GPCCS/FECS and runs PGRAPH init + golden save; on success FECS/GPCCS
+/// and the staging buffers stay owned until unpublish. Failure restores the
+/// saved MMU state and releases the lease when cleanup succeeded.
+#[inline(never)]
+pub(crate) fn enable_gr_ownership(
+    runtime: &mut crate::stage_f::PreGspRuntime,
+    bar0: &mut MappedBar0,
+    chip_id: u32,
+) -> Result<(), StageCError> {
+    let firmware = match unsafe { crate::firmware::load_driver_store_pascal_fw() } {
+        Ok(firmware) => firmware,
+        Err(status) => {
+            let error = StageCError::new(ERR_GR_OWN, 0x1_0000 | (status.raw() as u32));
+            klog::record(
+                b"PreGspGrOwn",
+                0,
+                u64::from(error.code),
+                u64::from(error.detail),
+                0,
+            );
+            return Err(error);
+        }
+    };
+    let pack = match Pack::parse(firmware.as_slice()) {
+        Ok(pack) => pack,
+        Err(error) => {
+            let error = StageCError::new(ERR_GR_OWN, 0x100 | (error.code() & 0xff));
+            klog::record(
+                b"PreGspGrOwn",
+                0,
+                u64::from(error.code),
+                u64::from(error.detail),
+                0,
+            );
+            return Err(error);
+        }
+    };
+    let mut prepared = match gr_own_prepare(&pack, chip_id, runtime) {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            klog::record(
+                b"PreGspGrOwn",
+                0,
+                u64::from(error.code),
+                u64::from(error.detail),
+                0,
+            );
+            return Err(error);
+        }
+    };
+    let instance_fb = prepared.vram.address();
+    let table_bytes = prepared.plan.page_table_bytes().unwrap_or(0);
+    let total_bytes = prepared.plan.total_bytes;
+    let run = gr_own_bringup(&prepared, bar0);
+    match run.result {
+        Ok((mmu_state, report)) => {
+            let vram = core::mem::replace(&mut prepared.vram, FbAllocation::empty());
+            if let Err(error) = runtime.retain_gr(
+                prepared.plan,
+                vram,
+                mmu_state,
+                report.context,
+                report.topology,
+                report.golden.step,
+            ) {
+                let cleanup = restore_owned_gr(bar0, &mmu_state);
+                if let Some(detail) = cleanup {
+                    klog::record(b"PreGspGrOwn", 4, u64::from(detail), 0, 0);
+                }
+                let detail = 0x30 | (error.detail() & 0xff);
+                klog::record(
+                    b"PreGspGrOwn",
+                    0,
+                    u64::from(ERR_GR_OWN),
+                    u64::from(detail),
+                    0,
+                );
+                return Err(StageCError::new(ERR_GR_OWN, detail));
+            }
+            let geometry = u64::from(report.golden.step & 0xff)
+                | (u64::from(report.topology.gpc_count) << 8)
+                | (u64::from(report.topology.tpc_count) << 16)
+                | (u64::from(report.topology.rop_count) << 24);
+            klog::record(
+                b"PreGspGrOwn",
+                1,
+                instance_fb,
+                total_bytes | (table_bytes << 32),
+                geometry,
+            );
+            klog::record(
+                b"PreGspGrOwn",
+                2,
+                u64::from(report.context.main) | (u64::from(report.context.zcull) << 32),
+                u64::from(report.context.pm) | (u64::from(report.context.preempt) << 32),
+                0,
+            );
+            Ok(())
+        }
+        Err(error) => {
+            if let Some(golden) = run.golden {
+                klog::record(
+                    b"PreGspGrOwn",
+                    3,
+                    u64::from(golden.status.0) | (u64::from(golden.step) << 32),
+                    u64::from(golden.fecs_mailbox0) | (u64::from(golden.gr_status) << 32),
+                    u64::from(golden.unload_failed),
+                );
+            }
+            if let Some(detail) = run.cleanup_error {
+                klog::record(b"PreGspGrOwn", 4, u64::from(detail), 0, 0);
+            } else {
+                let _ = runtime.release_vram(&mut prepared.vram);
+            }
+            klog::record(
+                b"PreGspGrOwn",
+                0,
+                u64::from(error.code),
+                u64::from(error.detail),
+                0,
+            );
+            Err(error)
+        }
+    }
 }
 
 /// Learns the WPR allocation request by composing into a CPU staging buffer.
