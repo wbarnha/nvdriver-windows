@@ -4,6 +4,13 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-30 · GP107 pre-GSP, second review: seven findings (branch `fix/gp107-pregsp-review-round-2` on `ab0a70b`, host work only)
+
+- Fixed: POST display structure overrun, reserved VRAM visible to Windows, engine reset and adapter reset contracts, submissions to a channel whose shutdown failed, lost faults after several overflows, hardware access after surprise removal, UMD wiring beside an expected Code 43.
+- Reporting changes Windows sees: invalid memory ranges in the local segment, `HwQueuePacketCap` 14, `QueryEngineStatus` not responsive after 2 s without progress.
+- Still open: no Pascal engine reset (a hung engine ends in bugcheck 0x116), completions rely on `GP_GET`, and the 32 root tables can run out in a long session (fails closed).
+- [V] offline only. Details, counts and the checks not run: `reports/gp107-pregsp-review-2026-12-30.md`, "Second review". Before any VM run: `tools\validate_all.ps1` on Windows.
+
 ## 2026-12-26 · GPU PDI: `GPU_GET_INFO_V2` indices 0x23 / 0x24 from the GB202 register pair (issue #157, trial build 20.0.16.2633, host work only)
 
 - **Symptom [T]:** `nvidia-smi -q` prints "GPU PDI: Invalid Argument" on nvdriver; the firmware answers the whole control with 0x1f when the list names 0x23 / 0x24. Stock returns `0x876bb717` / `0x4396bf1b` on this card.

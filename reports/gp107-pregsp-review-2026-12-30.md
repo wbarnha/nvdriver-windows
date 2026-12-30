@@ -6,6 +6,11 @@
 no hardware, VM, driver load, GSP behavior change, or registry gate change.
 All statements below are offline `[V]` results unless marked otherwise.
 
+The first part of this report is the first review. The second review of commit
+`ab0a70b` found seven more defects, some of them in the corrections below; see
+[Second review](#second-review-seven-findings). Where the two differ, the second
+review describes the current code, and the affected paragraphs say so.
+
 ## Findings and corrections
 
 ### 1. `PreGspRuntime::unpublish()` released possibly live VRAM and ignored stop failures
@@ -103,10 +108,10 @@ ownership.
   re-verifies quiescence, and only then drops queued notifications. It never
   fabricates a completed fence or a reset/preemption register sequence.
 - `reset_from_timeout()` gates pre-GSP success on `quiesce_for_reset()` and
-  refuses with `RstTmoWhy 5` otherwise. `reset_engine()` uses the same gate and
-  realigns each lane's submitted cursor to its last delivered completion after
-  discarding notifications. `QueryEngineStatus` reports Responsive from
-  readable pre-GSP status registers via `engine_status_readable`.
+  refuses with `RstTmoWhy 5` otherwise. *Superseded by second review finding 3:*
+  `reset_engine()` used the same adapter-wide gate and moved the submitted
+  cursor back, and `QueryEngineStatus` reported Responsive from readable
+  registers alone.
 - Limitation: no documented Pascal pre-GSP engine reset sequence is available
   in this tree; the conservative behavior is to succeed only if the hardware is
   already verifiably quiescent, otherwise refuse (which can lead to OS bugcheck
@@ -142,6 +147,9 @@ When full, the submission was rejected and `queue_failed_submission()` returned
 false, so no completion record existed for the last fence. `submitted` stayed
 ahead of `completed` forever and `preempt_ready()` could never acknowledge a
 preemption. Hardware admission was also not tied atomically to queue capacity.
+
+*Superseded by second review finding 5:* the per-node overflow latch described
+here kept only the newest overflowed fence and has been removed.
 
 **Correction.**
 - `PreGspRuntime::submit_command_atomic()` checks capacity under the state lock
@@ -184,21 +192,27 @@ to hardware, faulted notification for 257, preemption ack, and queue reuse) and
    not retired and has `live_users > 0`; a physical address reused after a
    destroy/move gets a fresh table set. A failed destroy leaves the slot
    orphaned, never proof of root ownership.
-4. Every accepted pre-GSP submission has either one queued completion record or
-   one bounded per-node overflow latch committed under the same state lock as
-   admission. `lane.submitted` advances only after that commit; per-node
-   completions are delivered in submission order; `lane.completed` advances
-   with wrap-aware ordering and never moves backwards/older.
-5. Pre-GSP reset success requires verified quiescence (hardware records,
-   channel GP_GET/CCSR state and GR idle/readable state); pending software-only
-   notifications may be discarded only after that verification; no fence value
-   or hardware reset sequence is invented.
-6. Every hardware poll is bounded (`TLB_POLL_LIMIT`/`BIND_POLL_LIMIT`); retained
-   root tables (`MAX_ROOT_TABLES = 32`) and overflow latches
-   (`SCHEDULER_NODES`) are fixed-size, and the state lock is a DPC-level
-   spinlock with no blocking calls.
+4. Every pre-GSP submission that `SubmitCommand` accepts, faulted ones included,
+   owns one record in a single FIFO of 512, reserved under the state lock before
+   any hardware write. At most 256 submissions reach the hardware at once; the
+   other half keeps one faulted fence for each refused submission. No record is
+   overwritten or merged. When no record is free, `SubmitCommand` returns an
+   error (bugcheck 0x119) rather than losing a fence.
+5. An engine reset ends only its own node, and only when that node is verifiably
+   idle. An adapter reset needs every node idle, then ends every node. Both
+   change the scheduler state inside `DxgkCbSynchronizeExecution`, and a batch
+   collected before a reset is not delivered after it. No hardware reset
+   sequence is invented.
+6. A channel takes work only while its slot is `accepting`. Shutdown clears that
+   first, and a channel whose shutdown fails is quarantined: it is left out of
+   later runlists and never takes work again.
+7. After a surprise removal is flagged, no path starts a new BAR0, BAR1 or
+   PRAMIN access. The one access already past the check is not recalled.
+8. Every hardware poll is bounded (`TLB_POLL_LIMIT`/`BIND_POLL_LIMIT`); retained
+   root tables (`MAX_ROOT_TABLES = 32`) and root slots (`MAX_ROOTS = 8`) are
+   fixed, and the state lock is a DPC-level spinlock with no blocking calls.
 
-## Verification status
+## Verification status of the first review
 
 Offline only: no driver load, no GPU, no VFIO VM, no physical hardware. Host
 mocks provide BAR0/PRAMIN memory and status words, not real hardware state
@@ -246,8 +260,8 @@ Exact local results on the final tree (2026-12-30):
   from the existing referenced `wait_gr_idle` port, not measured on a GP107.
 - VidMm/root-page physical lifetime/reuse behavior, `SetRootPageTable`
   callback reentry patterns, and `DestroyContext` failure quarantine behavior.
-- Real WDDM fence wrap timing and acceptance of coalesced/faulted overflow
-  completion notifications by `dxgkrnl`.
+- Real WDDM fence wrap timing and acceptance of faulted completion
+  notifications for refused submissions by `dxgkrnl`.
 - BAR1 restore and GR restore failure behavior on real hardware, and surprise
   removal with a gone device.
 - No verified Pascal pre-GSP engine reset/preemption/microcode sequence exists
@@ -262,12 +276,11 @@ Exact local results on the final tree (2026-12-30):
    promising TDR recovery for a genuinely hung engine; otherwise treat a
    timeout reset refusal as expected fail-closed behavior.
 3. Stress `SetRootPageTable`/root moves and context destroy under Driver
-   Verifier + VidMm; verify the 32-table retirement bound does not exhaust the
-   driver VRAM window in normal workloads and that a retirement can be reclaimed
-   safely only at unpublish.
+   Verifier + VidMm and count how fast the 32 root tables are used up; see
+   "Root-table limit" in the second review.
 4. Exercise queue saturation/preemption on the VM with real WDDM submissions
-   and confirm the coalesced overflow faulted notification semantics with
-   `dxgkrnl`; verify IRQL and `DxgkCbSynchronizeExecution` constraints of the
+   and confirm that `dxgkrnl` keeps to the reported hardware queue cap and
+   accepts the faulted notifications of refused submissions; verify IRQL and `DxgkCbSynchronizeExecution` constraints of the
    completion worker and submit path.
 5. Test surprise removal and StopDevice/RemoveDevice retry after a failed
    channel stop; verify no BAR0 access occurs after surprise removal.
@@ -288,3 +301,176 @@ local-segment exclusions) with no conflicts. Combined validation on this tree
 - Release `.sys`: 871,424 bytes, SHA-256
   `0ba908c4b64282dd6a01f8d146b14db59f53853ab1e7db499d44efff172f5843`;
   PE gate `passed: true`, largest stack **968 B**, 0 SIMD instructions.
+
+## Second review: seven findings
+
+Branch `fix/gp107-pregsp-review-round-2`, based on `ab0a70b`. Every result is
+offline `[V]`. The WDDM contracts were read in Microsoft's published WDK
+documentation. No VM, driver load, registry change or GPU was involved.
+
+### 1. POST display ownership overran the caller's structure (critical)
+
+`DxgkDdiStopDeviceAndReleasePostDisplayOwnership` zeroed 0x28 bytes through a
+pointer to the 0x20 byte `DXGK_DISPLAY_INFORMATION`: eight bytes of the caller's
+stack were overwritten, and Windows was told of an empty display. The DDI now
+takes a typed `DxgkDisplayInformation` pointer. StartDevice keeps what `DxgkCbAcquirePostDisplayOwnership` returned,
+and the DDI writes it back only after the device has stopped. It returns
+`STATUS_NOT_SUPPORTED`, writing nothing, without valid saved information or on a
+removed device.
+
+Tests: three `post_display_release_*`.
+
+### 2. Reserved VRAM was still addressable by Windows (high)
+
+The excluded ranges were only subtracted from the size of the local segment.
+Windows saw a shorter segment that still contained the VGA, WPR/VPR and scanout
+pages. The segment now keeps its real extent and every excluded page is reported
+at its physical position: `NumInvalidMemoryRanges` in the modern descriptor and
+the ranges themselves through `DXGKQAITYPE_SEGMENTMEMORYSTATE`. The legacy
+descriptors cannot express this and are refused when ranges exist. Page-table
+updates and the CPU host aperture refuse a mapping that touches an excluded
+page, before any write.
+
+The publication plan grew with these lists, which first took two functions past
+the 1,024 byte stack limit. It is now filled in place (`pre_gsp_activate`).
+
+Tests: `segment_keeps_exclusions_at_their_physical_position`,
+`overlapping_and_adjacent_exclusions_are_one_invalid_range`,
+`pre_gsp_segment_memory_state_reports_the_published_invalid_ranges`,
+`pre_gsp_host_aperture_never_maps_an_excluded_page`,
+`pre_gsp_page_tables_never_map_an_excluded_page`,
+`pre_gsp_driver_vram_never_overlaps_windows_or_an_excluded_range`.
+
+### 3. Engine reset and adapter reset were mixed up (high)
+
+`DxgkDdiResetEngine` checked and discarded the work of every node, and moved the
+submitted cursor back. The contract is per node: `LastAbortedFenceId` must be a
+fence Windows knows on that node, or bugcheck 0x119 follows. After an adapter
+reset, by contrast, the last submitted fence of every node counts as completed.
+Each path now does its own job (`reset_node`, `quiesce_for_reset`). A busy engine
+makes the engine reset fail with nothing changed, and Windows moves on to the
+adapter reset. `QueryEngineStatus` also needs progress: a node with work and no
+completion for 2 seconds is not responsive.
+
+Tests: `pre_gsp_engine_reset_of_busy_work_changes_nothing`,
+`pre_gsp_engine_reset_ends_only_its_own_node`,
+`pre_gsp_adapter_reset_after_a_refused_engine_reset_ends_every_node`,
+`pre_gsp_query_engine_status_needs_readable_registers_and_progress`,
+`pre_gsp_completion_batch_collected_before_a_reset_is_dropped`,
+`pre_gsp_reset_without_synchronization_fails_and_ends_nothing`. Existing tests
+that expected the wrong contract were corrected.
+
+### 4. A failed channel shutdown left scheduling enabled (high)
+
+After a failed suspend or stop the slot still took submissions and stayed in the
+runlist. `RootSlot.accepting` is now cleared before the shutdown begins; a failed
+shutdown quarantines the slot and keeps its memory until a retry succeeds or the
+driver unpublishes.
+
+Tests: `pre_gsp_failed_suspend_takes_no_more_work`,
+`pre_gsp_failed_shutdown_stays_out_of_later_runlists_and_is_retried_once`,
+`pre_gsp_failed_root_replacement_takes_no_work_against_the_old_root`,
+`pre_gsp_failed_first_bind_keeps_the_instance_memory_until_unbound`.
+
+### 5. Several overflows lost all but the newest fault (high)
+
+The latch from the first review held one fence for each node. It is replaced by
+the FIFO of invariant 4. The driver also reports `HwQueuePacketCap = 14`: with 9
+nodes and 2 priorities that is 252 packets, inside the 256 the hardware side
+takes, and a compile-time assertion keeps the numbers consistent.
+
+Tests: `completion_records_are_ordered_unique_and_never_overwritten`,
+`pre_gsp_caps_bound_the_packets_windows_queues`,
+`pre_gsp_overflows_deliver_every_fence_once_and_in_order` (257, 258, 400 and 512
+submissions, fence wrap, a refused notification and preemption),
+`pre_gsp_overflow_on_two_nodes_after_a_partial_drain_keeps_each_order`,
+`pre_gsp_submission_without_a_record_is_an_error_and_never_silent`,
+`pre_gsp_malformed_ranges_and_unreadable_channels_still_deliver_faults`.
+
+### 6. Hardware was still accessed after a surprise removal (high)
+
+Only the teardown looked at the removal flag. A `Presence` flag is now part of
+the BAR0 and BAR1 accessors themselves and is checked before every access.
+`DxgkDdiNotifySurpriseRemoval` sets it first, then withdraws the interrupt path.
+DDIs on a removed adapter finish without hardware access.
+
+Tests: `pre_gsp_surprise_removal_ends_every_hardware_access`,
+`pre_gsp_removal_at_any_access_stops_the_operation_there` (ten operations, with
+the removal placed at each of their accesses),
+`pre_gsp_host_aperture_calls_of_a_removed_adapter_succeed_without_access`.
+
+### 7. A pending restart hid an expected Code 43 (medium)
+
+With `-AllowExpectedCode43`, `pnputil` exit 3010 or a second GPU in Code 14
+turned the outcome into `RebootRequired`, and the installer then wired user-mode
+drivers to an adapter that had not started. `RestartPending` is now reported
+beside the outcome. `Set-NvAdapterUmdPaths` is the only registry path and writes
+only if every bound GPU started or waits for a restart, and one is known to be on
+the package just installed. A healthy GPU whose package cannot be identified is
+therefore no longer wired either; the installer warns instead. Failures such as
+Code 52 are rejected as before. `switch_driver.ps1` needed no change.
+
+Tests: `tools/test_install_driver.ps1` cases 24, 26 (17 mocked states) and 27.
+
+### Root-table limit
+
+A retired table set is kept until unpublish, because the driver has no proof that
+the GPU's translation caches and the old WDDM root no longer refer to it. Each
+new root physical address of a live context uses one of the 32 sets, so a long
+session that creates contexts with ever different roots **can** use them up; the
+8 root slots are shared with quarantined channels in the same way. The next
+`SetRootPageTable` then fails and the context does not run. Nothing is reclaimed
+early: that needs a verified TLB invalidate and a lifetime guarantee this tree
+does not have. This limits session length, and the VM run must measure it.
+
+### Known limitations
+
+- No verified Pascal pre-GSP engine reset exists. A hung engine is not recovered:
+  engine reset and adapter reset both fail, which ends in bugcheck 0x116.
+- `GP_GET` reaching `GP_PUT` shows that the entries were fetched, not that their
+  work finished. Resets also check CCSR and GR; ordinary completions rely on
+  `GP_GET`, so a fence can be reported before its work is done.
+- `DxgkDdiSubmitCommandVirtual` is not implemented pre-GSP and returns
+  `STATUS_NOT_SUPPORTED`, which that DDI's contract does not list.
+- The paging operations MapAperture and UpdateContextAllocation call the GB202
+  TLB flush also on a pre-GSP adapter. Not changed here.
+- `DXGKQAITYPE_SEGMENTMEMORYSTATE` is read and written through the output buffer.
+  That follows static analysis `[D]`; the documentation does not say it plainly.
+  It fails closed and must be checked in the VM.
+- After an adapter reset, the paging context works again only after Windows calls
+  `SetRootPageTable` for it.
+- The driver cannot verify that the returned POST display target is still
+  connected.
+- The INF of a machine-local package can itself carry user-mode driver values that
+  PnP writes at install time. The installer's guard does not cover those.
+
+### Validation of the second review
+
+Run on Linux with Rust 1.100.1. Miniport, clippy, format and `.sys` results are for the
+final code.
+
+| Check | Result |
+| --- | --- |
+| `cargo fmt --check`, workspace and `kernel-wddm` | pass |
+| `cargo clippy --workspace --all-targets -- -D warnings` | pass |
+| `cargo test --workspace` | 6,465 passed, 0 failed, 164 ignored (46 targets) |
+| `cargo test -p nv-win-core --example compare_paging` | 11 passed |
+| `cargo test --release`, `tests/miniport` | 553 passed, 0 failed (530 before) |
+| Python suites of `validate_all.ps1` (10) | 114 run, 0 failed, 3 skipped |
+| `tools/check_wddm_callbacks.py` | 104 callbacks checked, pass |
+| `tools/test_install_driver.ps1`, PowerShell 7.4.6 | 27 cases, pass |
+| Release `.sys`, cross-built with `lld-link` | 906,240 bytes, SHA-256 `04a7d55a678415e99c2b6b106c5c26ffda4a08244ecac7f086da10190e7fcb04` |
+| `tools/check_kernel_module.py` on that `.sys` | pass, largest stack 904 bytes (1,016 before), 0 SIMD instructions |
+
+Not run: `tools/validate_all.ps1` as one command on Windows, Windows PowerShell
+5.1, a link against the real WDK libraries and version resource (this build uses
+the repository's `.def` import libraries), `inf2cat`, `signtool`, Driver Verifier,
+any VM and any GPU.
+
+### Readiness for an isolated VM
+
+The offline blockers of this review are closed. Only the staged, read-only probes
+of a disposable VFIO VM with KDNET are a reasonable next step, after the Windows
+gate has passed. Publication (`Trial\PreGspPublish`) still needs its own review:
+the items under "Blockers before first VFIO VM run" and the limitations
+above are open, and TDR recovery of a hung engine must be expected to fail.

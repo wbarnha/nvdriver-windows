@@ -71,8 +71,10 @@ driver, certificate, or GPU state was changed.**
    the installed package is the one bound, it leaves the package staged/bound,
    skips UMD registry wiring, prints the expected-Code-43 device detail, and
    exits 0. Without the switch, Code 43 still throws; Code 52, degraded devices,
-   Code 14 pending-reboot, no-bound-device and mismatched-package handling are
-   unchanged. Tests: `tools/test_install_driver.ps1` 25 cases passed.
+   no-bound-device and mismatched-package handling are unchanged. A pending
+   restart (exit 3010 or Code 14) is reported beside Code 43 and never leads to
+   UMD wiring; wiring also needs a GPU known to be on the installed package.
+   Tests: `tools/test_install_driver.ps1` 27 cases passed.
 4. This runbook records the Option B host-specific steps, the expected Code 43
    install behavior, the real Trial registry path, and rollback details.
 
@@ -116,7 +118,8 @@ driver, certificate, or GPU state was changed.**
    - imports `nvdriver_wddm_test.cer` into LocalMachine Root + TrustedPublisher,
      `pnputil /add-driver ... /install`, waits for bind, verifies the bound device
      is on the package just installed, leaves the package bound, skips UMD
-     registry wiring, and exits 0 on the expected Code 43 result.
+     registry wiring, and exits 0 on the expected Code 43 result. It says so if a
+     restart is also pending; restart manually before reading the final state.
    - Without `-AllowExpectedCode43`, ProblemCode 43 still throws
      `"bound ... did not start cleanly"` (exit 1) while leaving the package bound
      and UMD registry unwired; use the switch for the clean Phase 1 flow.
