@@ -116,8 +116,10 @@ fn display_error_detail(error: display_plan::Error) -> u32 {
 /// Reads the Pascal EVO VGA-workspace base (`0x619f04`) and GP106 fault-buffer
 /// entry count (`0x2a78`), logs `PreGspVga`/`PreGspResv`, and returns the
 /// top-of-VRAM display reservation. Unreadable register words fall back to the
-/// conservative `0x250000` + VGA-extra range; readable words use the GP106
-/// reserved-region chain (derived reserved region + 4-head ISO heap).
+/// conservative display range including the maximum `0x40000` console top
+/// extra (`0x290000` without VGA extra, `0x390000` for unreadable VGA);
+/// readable words use the GP106 reserved-region chain (derived reserved region
+/// + 4-head ISO heap).
 #[inline(never)]
 fn pascal_evo_display_reservation(
     bar0: &MappedBar0,
@@ -151,7 +153,7 @@ fn pascal_evo_display_reservation(
             u64::from(vga_unreadable),
             0,
         );
-        return display_plan::pascal_evo_display_range(fb_bytes, vga_extra);
+        return display_plan::pascal_evo_conservative_display_range(fb_bytes, vga_extra);
     }
     match display_plan::pascal_evo_reserved_display_range(fb_bytes, raw_fault, vga_extra) {
         Ok((range, reserved)) => {
@@ -641,10 +643,10 @@ impl PreGspRuntime {
     /// 4-head ISO heap and log `PreGspVga`/`PreGspResv`. When the reserved
     /// region derives, a diagnostic `PreGspHeap` lower bound is computed from
     /// the LTC count (`0x12006c`) and geometry (`0x17e3f4`). Unreadable words
-    /// fall back to the conservative `0x250000` + VGA-extra range; fused-off
-    /// display skips the reads. `plan` is written only on success, in
-    /// place: it is too large to be copied through a return value on a kernel
-    /// stack.
+    /// fall back to the conservative display range including the maximum
+    /// `0x40000` console top extra; fused-off display skips the reads. `plan`
+    /// is written only on success, in place: it is too large to be copied
+    /// through a return value on a kernel stack.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn prepare_owned_with_display(
