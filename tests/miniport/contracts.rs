@@ -5590,6 +5590,7 @@ fn pre_gsp_stage_f_excludes_post_display_console_range_and_fails_closed() {
     nv_win_core::gpu::MmioAccess::write32(&mut mapped, 0x0002_240c, 2);
     nv_win_core::gpu::MmioAccess::write32(&mut mapped, 0x0010_0ce0, 0x2b); // 4 GiB
     nv_win_core::gpu::MmioAccess::write32(&mut mapped, 0x0012_006c, 2);
+    nv_win_core::gpu::MmioAccess::write32(&mut mapped, 0x0017_e3f4, 0x401c_0002);
     nv_win_core::gpu::MmioAccess::write32(&mut mapped, 0x0010_0cd0, 7);
     nv_win_core::gpu::MmioAccess::write32(&mut mapped, 0x0010_0cd4, 5);
     const BAR1_PA: u64 = 0x5000_0000;

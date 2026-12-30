@@ -313,6 +313,49 @@ pub fn reserved_region(
     })
 }
 
+/// GP106/Pascal internal-heap lower bound derived from the LTC count
+/// (`0x12006c`), LTC geometry (`0x17e3f4`) and the derived top reserved
+/// region. Attribute-buffer, framebuffer-fault, fault-method-buffer, access-map
+/// and PMA/context-upper-bound terms are not yet derived and contribute zero or
+/// the smaller `HeapSizes::from_state` value, so `bytes` is a lower bound.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeapLowerBound {
+    pub ltc_count: u32,
+    pub geometry: p::Geometry,
+    pub comptag: Option<p::Store>,
+    pub usable_after_reserved: u64,
+    pub known_other_bytes: u64,
+    pub bytes: u64,
+}
+
+/// Runs `_nv045238rm`/`_nv044284rm` comptag sizing on the pre-reserved usable
+/// size and `_nv043815rm` on the post-reserved usable size with the known
+/// runlist/USERD/context lower-bound terms.
+pub fn internal_heap_lower_bound(
+    usable: u64,
+    reserved_size: u64,
+    ltc_count_reg: u32,
+    ltc_geometry: u32,
+) -> Result<HeapLowerBound, p::Error> {
+    let ltc_count = ltc_count_reg & 0x1f;
+    let usable_after_reserved = usable.checked_sub(reserved_size).ok_or(p::Error::Regions)?;
+    let geometry = p::comptag_geometry(ltc_geometry)?;
+    let comptag = p::comptag_store_aligned(geometry, ltc_count, usable, 0x800, 0x1_0000)?;
+    let comptag_bytes = comptag.map_or(0, |store| store.request.size);
+    let sizes = HeapSizes::from_state(0, false, false, 0);
+    let known_other_bytes =
+        u64::from(sizes.runlists) + u64::from(sizes.userd) + sizes.context + u64::from(sizes.fault);
+    let bytes = p::internal_heap_bytes(usable_after_reserved, comptag_bytes, 0, known_other_bytes);
+    Ok(HeapLowerBound {
+        ltc_count,
+        geometry,
+        comptag,
+        usable_after_reserved,
+        known_other_bytes,
+        bytes,
+    })
+}
+
 /// Execute the GP106 region/reservation producers up to heap-region setup.
 /// `table` is initially empty; it retains the user, internal and reserved
 /// descriptors. This does not initialize DRAM or grant hardware ownership.

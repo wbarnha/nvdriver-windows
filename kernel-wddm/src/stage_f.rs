@@ -162,6 +162,7 @@ fn pascal_evo_display_reservation(
                 reserved.size,
                 u64::from(reserved.hidden_bytes),
             );
+            pascal_evo_heap_preview(bar0, fb_bytes, reserved.size);
             Ok(range)
         }
         Err(error) => {
@@ -173,6 +174,55 @@ fn pascal_evo_display_reservation(
                 0,
             );
             Err(error)
+        }
+    }
+}
+
+/// Reads the GP106 LTC count (`0x12006c`) and LTC geometry (`0x17e3f4`),
+/// derives the comptag store and internal-heap lower bound, and logs
+/// `PreGspHeap` tag 1 `[ltc_count, comptag_bytes, heap_lower_bound]` or tag 0
+/// `[raw_ltc, raw_geometry, detail]`. Diagnostic only; never fails publication.
+#[inline(never)]
+fn pascal_evo_heap_preview(bar0: &MappedBar0, fb_bytes: u64, reserved_size: u64) {
+    let raw_ltc =
+        nv_win_core::gpu::MmioAccess::read32(bar0, nv_win_core::mmu::placement::LTC_COUNT);
+    let raw_geometry =
+        nv_win_core::gpu::MmioAccess::read32(bar0, nv_win_core::mmu::placement::LTC_GEOMETRY);
+    if display_plan::vga_register_unreadable(raw_ltc)
+        || display_plan::vga_register_unreadable(raw_geometry)
+    {
+        crate::klog::record(
+            b"PreGspHeap",
+            0,
+            u64::from(raw_ltc),
+            u64::from(raw_geometry),
+            0,
+        );
+        return;
+    }
+    match nv_win_core::mmu::gp106::internal_heap_lower_bound(
+        fb_bytes,
+        reserved_size,
+        raw_ltc,
+        raw_geometry,
+    ) {
+        Ok(preview) => {
+            crate::klog::record(
+                b"PreGspHeap",
+                1,
+                u64::from(preview.ltc_count),
+                preview.comptag.map_or(0, |store| store.request.size),
+                preview.bytes,
+            );
+        }
+        Err(_) => {
+            crate::klog::record(
+                b"PreGspHeap",
+                0,
+                u64::from(raw_ltc),
+                u64::from(raw_geometry),
+                1,
+            );
         }
     }
 }
@@ -588,10 +638,13 @@ impl PreGspRuntime {
     /// the GP106 fault-buffer entry count at `0x2a78` are read once; readable
     /// words derive the stock reserved region (display instance + BAR1/BAR2
     /// instance blocks + BAR2 page levels + `_nv044084rm` VGA extra) plus the
-    /// 4-head ISO heap and log `PreGspVga`/`PreGspResv`. Unreadable words fall
-    /// back to the conservative `0x250000` + VGA-extra range; fused-off display
-    /// skips the reads. `plan` is written only on success, in place: it is
-    /// too large to be copied through a return value on a kernel stack.
+    /// 4-head ISO heap and log `PreGspVga`/`PreGspResv`. When the reserved
+    /// region derives, a diagnostic `PreGspHeap` lower bound is computed from
+    /// the LTC count (`0x12006c`) and geometry (`0x17e3f4`). Unreadable words
+    /// fall back to the conservative `0x250000` + VGA-extra range; fused-off
+    /// display skips the reads. `plan` is written only on success, in
+    /// place: it is too large to be copied through a return value on a kernel
+    /// stack.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn prepare_owned_with_display(
