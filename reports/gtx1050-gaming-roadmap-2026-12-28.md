@@ -82,8 +82,14 @@ returns `STATUS_NOT_SUPPORTED` (Code 43). Everything below M0 is planned work.
   XVE rearm only for single MSI, GR/CE non-stall + GR stall/PGRAPH/FECS host/Falcon/PMU
   decode and acknowledge, park/rearm storm safety, synchronized enable/mask, DPC wake
   event for the completion thread, and tracked-fence completion after an interrupt wake +
-  `GP_GET` advance. All host-mocked only; `Trial\PreGspStageERun`/`StageE`/`Publish`/
-  `PreGspIntr` are not approved on the dock.
+  `GP_GET` advance. Persistent GR/golden-context ownership (`Trial\PreGspGrOwn`, host-mocked):
+  `PreGspRuntime::GrOwner` retains a combined `0x272000` staging+tables VRAM lease, saved
+  MMU snapshot, context sizes, topology and golden step; `pregsp::enable_gr_ownership` uploads
+  instance/page tables, runs the GR bring-up sequence and keeps GPCCS/FECS + golden context
+  live without `restore_gr_state`; failure restores GR/PFIFO and refuses publication
+  (`PreGspPub` code 12), while unpublish restores the saved MMU snapshot. All host-mocked
+  only; `Trial\PreGspStageERun`/`StageE`/`Publish`/`PreGspIntr`/`PreGspGrOwn` are not approved
+  on the dock.
 - Ported but not wired to StartDevice: `gp106_acr`, `gp106_wpr`, `wpr_blob`,
   `gp106_sec2_boot/control/run`, `gp106_upload`, `acr_load`, `gp104_pmu_init`,
   `gp104_sec2`, `gp106_gr_init`, `gr_fecs_start`, `gr_golden`, etc. (offline/unit-tested).
@@ -199,12 +205,15 @@ returns `STATUS_NOT_SUPPORTED` (Code 43). Everything below M0 is planned work.
   Kernel `stage_e_upload`/`stage_e_bringup` build and PRAMIN-upload the instance+page tables,
   run the sequence via `GrIo`, and always reset/restore PMC/hub state; `Trial\PreGspStageERun`
   is reachable only through the chained Stage C+CUpload+CRun+DRun+Stage E gates and releases
-  staging leases only when cleanup succeeded (`PreGspGrRun` tags 1-4). Persistent
-  golden-context ownership for live WDDM channels does not exist yet, and the diagnostic
-  cleanup discards the golden context. The hardware interrupt path is now host-mocked behind
-  `Trial\PreGspIntr` (PTOP routes, MSI/MSI-X selection, GR/CE/PGRAPH/FECS/PMU decode, parked
-  rearm, synchronized enable/mask, DPC wake event for the completion worker); it is not
-  silicon-verified yet.
+  staging leases only when cleanup succeeded (`PreGspGrRun` tags 1-4). Diagnostic Stage E
+  cleanup still discards its golden context; the separate host-mocked
+  `Trial\PreGspGrOwn` publication path (`PreGspRuntime::GrOwner`) now keeps FECS/GPCCS and
+  the golden context live over one persistent combined `0x272000` staging+tables lease
+  until unpublish, with saved MMU restore on teardown/failure. Per-channel GR context
+  creation over that golden context is still open. The hardware interrupt path is now
+  host-mocked behind `Trial\PreGspIntr` (PTOP routes, MSI/MSI-X selection,
+  GR/CE/PGRAPH/FECS/PMU decode, parked rearm, synchronized enable/mask, DPC wake event for
+  the completion worker); it is not silicon-verified yet.
 - Pre-GSP `DxgkDdiSubmitCommand` + fence/runlist plumbing landed host-tested: published
   channels are added to runlist 0 as single-channel Pascal TSGs (`0x2270`/`0x2274`,
   `0x2284` pending poll); `SubmitCommand` writes the GPFIFO entry, rings the BAR1 USERD
@@ -214,17 +223,18 @@ returns `STATUS_NOT_SUPPORTED` (Code 43). Everything below M0 is planned work.
   immediately and failed submissions (including pushbuffer VAs above the 40-bit GP-entry
   limit) complete faulted. PRAMIN/state/runlist spinlocks serialize PASSIVE setup with
   DISPATCH submissions.
-  Remaining blockers for a real published Pascal adapter: persistent golden-context/GR
-  ownership for a live WDDM channel and live silicon verification of interrupt delivery
-  (PTOP/FIFO engine discovery, Stage E netlist/GR buffer prepare, the host-mocked FECS/GPCCS
-  start + golden-context sequence and the host-mocked `Trial\PreGspIntr` path exist; channels
-  sit on runlist 0, complete from `GP_GET` polling or a decoded hardware interrupt wake, and
-  submitted work is not expected to execute on silicon yet), per-PDB targeted TLB invalidation
-  for the WDDM channels, 2 MiB pages, excluding WPR/display ranges from the Windows segment,
-  non-zero GPU UUID, and live validation of the BAR1 host-aperture table owner / host-aperture
-  DDIs and all other Stage F paths (host-mocked only so far) under the hardware test plan.
-  `Trial\PreGspStageERun`, `Trial\PreGspStageE`, `Trial\PreGspPublish` and
-  `Trial\PreGspIntr` must not be enabled on the dock yet.
+  Remaining blockers for a real published Pascal adapter: per-channel GR context creation over
+  the host-mocked persistent golden context and live silicon verification of GR/interrupt
+  delivery (PTOP/FIFO engine discovery, Stage E netlist/GR buffer prepare, the host-mocked
+  FECS/GPCCS start + golden-context sequence, `Trial\PreGspGrOwn` persistent ownership and the
+  host-mocked `Trial\PreGspIntr` path exist; channels sit on runlist 0, complete from
+  `GP_GET` polling or a decoded hardware interrupt wake, and submitted work is not expected to
+  execute on silicon yet), per-PDB targeted TLB invalidation for the WDDM channels, 2 MiB
+  pages, excluding WPR/display ranges from the Windows segment, non-zero GPU UUID, and live
+  validation of the BAR1 host-aperture table owner / host-aperture DDIs and all other Stage F
+  paths (host-mocked only so far) under the hardware test plan. `Trial\PreGspStageERun`,
+  `Trial\PreGspStageE`, `Trial\PreGspPublish`, `Trial\PreGspGrOwn` and `Trial\PreGspIntr`
+  must not be enabled on the dock yet.
 
 ### M4 — Compute/graphics engine + user-mode interface
 - FIFO channel/runlist, GR context, compute and 3D classes, engine discovery for WDDM.

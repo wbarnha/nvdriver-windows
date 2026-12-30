@@ -20,6 +20,9 @@ use crate::pci::MappedBar0;
 use nv_win_core::fifo::pascal_channel::{
     self, GPFIFO_BYTES, GPFIFO_ENTRIES, USERD_BYTES, USERD_SLOTS,
 };
+use nv_win_core::gpu::gp106_gr_init::Topology;
+use nv_win_core::gpu::pre_gsp::gr_boot;
+use nv_win_core::gpu::pre_gsp::gr_plan::GrPlan;
 use nv_win_core::gpu::pre_gsp::state_probe::PreGspStateProbe;
 use nv_win_core::gpu::pre_gsp::wddm_plan::{self, PublicationPlan};
 use nv_win_core::mmu::pascal_wddm::{
@@ -217,11 +220,41 @@ impl CompletedFence {
     };
 }
 
+/// Persistent Pascal GR/golden-context ownership. The VRAM lease holds the
+/// instance page/global context buffers/hub MMU debug buffers contiguously
+/// followed by the page-table block (`table_bytes`); `mmu_state` is the saved
+/// pre-bring-up PMC/hub snapshot used to quiesce GR on unpublish.
+pub(crate) struct GrOwner {
+    pub(crate) owned: bool,
+    pub(crate) plan: GrPlan,
+    pub(crate) table_bytes: u64,
+    pub(crate) vram: FbAllocation,
+    pub(crate) mmu_state: gr_boot::MmuState,
+    pub(crate) context: gr_boot::GrContextSizes,
+    pub(crate) topology: Topology,
+    pub(crate) golden_step: u32,
+}
+
+impl GrOwner {
+    pub(crate) const EMPTY: Self = Self {
+        owned: false,
+        plan: GrPlan::EMPTY,
+        table_bytes: 0,
+        vram: FbAllocation::empty(),
+        mmu_state: gr_boot::MmuState::EMPTY,
+        context: gr_boot::GrContextSizes::EMPTY,
+        topology: Topology::EMPTY,
+        golden_step: 0,
+    };
+}
+
 /// All-zero-valid unpublished Stage F state; zeroed pool memory is `EMPTY`.
 pub(crate) struct PreGspRuntime {
     pub published: bool,
     pub plan: PublicationPlan,
     owner: FbOwner,
+    /// Persistent GR/golden context owned by this publication.
+    gr: GrOwner,
     roots: [RootSlot; MAX_ROOTS],
     root_count: u8,
     root_tables: [RootTable; MAX_ROOTS],
@@ -256,6 +289,7 @@ impl PreGspRuntime {
         published: false,
         plan: PublicationPlan::EMPTY,
         owner: FbOwner::empty(),
+        gr: GrOwner::EMPTY,
         roots: [RootSlot::EMPTY; MAX_ROOTS],
         root_count: 0,
         root_tables: [RootTable::EMPTY; MAX_ROOTS],
@@ -280,6 +314,8 @@ impl PreGspRuntime {
         !self.published
             && self.plan == PublicationPlan::EMPTY
             && self.owner.is_empty()
+            && !self.gr.owned
+            && !self.gr.vram.is_held()
             && self.root_count == 0
             && self.userd_pool_fb == 0
             && self.bar1_fb == 0
@@ -373,6 +409,7 @@ impl PreGspRuntime {
         self.published = true;
         self.plan = plan;
         self.owner = owner;
+        self.gr = GrOwner::EMPTY;
         self.root_count = 0;
         self.roots = [RootSlot::EMPTY; MAX_ROOTS];
         self.root_tables = [RootTable::EMPTY; MAX_ROOTS];
@@ -430,6 +467,21 @@ impl PreGspRuntime {
     /// unmaps the BAR1 window and drops the persistent VRAM owner. Active
     /// reservations live in that owner and disappear with it.
     pub(crate) fn unpublish(&mut self, bar0: &mut MappedBar0) {
+        if self.gr.owned {
+            let detail = {
+                let mut io = crate::gr::GrIo::new(bar0);
+                let cleanup = gr_boot::restore_gr_state(&mut io, &self.gr.mmu_state);
+                match (cleanup, io.error()) {
+                    (Ok(()), None) => 0,
+                    (Err(error), _) => 0x100 | error.detail(),
+                    (Ok(()), Some(status)) => 0x1_0000 | status.0,
+                }
+            };
+            if detail != 0 {
+                crate::klog::record(b"PreGspGrOwn", 4, u64::from(detail), 0, 0);
+            }
+        }
+        self.gr = GrOwner::EMPTY;
         if self.bar1_bound
             && crate::pascal_mmu::restore_userd_bar1(bar0, self.previous_block, self.previous_userd)
                 .is_err()
@@ -557,6 +609,103 @@ impl PreGspRuntime {
             return Err(StageFError::NotPublished);
         }
         self.owner.release(lease).map_err(StageFError::Fb)
+    }
+
+    /// Retains a combined GR staging/table VRAM lease and its brought-up
+    /// golden-context state. Invalid geometry or range releases the lease and
+    /// leaves any earlier ownership untouched.
+    #[inline(never)]
+    pub(crate) fn retain_gr(
+        &mut self,
+        plan: GrPlan,
+        mut vram: FbAllocation,
+        mmu_state: gr_boot::MmuState,
+        context: gr_boot::GrContextSizes,
+        topology: Topology,
+        golden_step: u32,
+    ) -> Result<(), StageFError> {
+        if !self.published || self.owner.is_empty() {
+            return Err(StageFError::NotPublished);
+        }
+        let Some(table_bytes) = plan.page_table_bytes() else {
+            let _ = self.release_vram(&mut vram);
+            return Err(StageFError::Reserve);
+        };
+        let Some(total) = plan.total_bytes.checked_add(table_bytes) else {
+            let _ = self.release_vram(&mut vram);
+            return Err(StageFError::Reserve);
+        };
+        let start = vram.address();
+        let end = start.checked_add(vram.bytes());
+        let valid = !self.gr.owned
+            && !plan.is_empty()
+            && vram.is_held()
+            && vram.bytes() == total
+            && start & 0xfff == 0
+            && start >= self.plan.segments.local_bytes
+            && end.is_some_and(|end| end <= self.plan.memory.fb_bytes);
+        if !valid {
+            let _ = self.release_vram(&mut vram);
+            return Err(StageFError::Reserve);
+        }
+        self.gr = GrOwner {
+            owned: true,
+            plan,
+            table_bytes,
+            vram,
+            mmu_state,
+            context,
+            topology,
+            golden_step,
+        };
+        Ok(())
+    }
+
+    pub(crate) fn gr_owned(&self) -> bool {
+        self.gr.owned
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn gr_instance_fb(&self) -> u64 {
+        if self.gr.owned {
+            self.gr.vram.address()
+        } else {
+            0
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn gr_table_fb(&self) -> u64 {
+        if self.gr.owned {
+            self.gr.vram.address() + self.gr.plan.total_bytes
+        } else {
+            0
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn gr_plan(&self) -> GrPlan {
+        self.gr.plan
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn gr_context(&self) -> gr_boot::GrContextSizes {
+        self.gr.context
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn gr_topology(&self) -> Topology {
+        self.gr.topology
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn gr_golden_step(&self) -> u32 {
+        self.gr.golden_step
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn gr_table_bytes(&self) -> u64 {
+        self.gr.table_bytes
     }
 
     fn allocate_channel_pages(&mut self) -> Result<ChannelAllocation, StageFError> {

@@ -508,10 +508,28 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
       routing, and stop mask/reset. Host tests: core `intr_plan` 10, miniport `pregsp_intr` 4,
       contracts ISR/DPC, stage_f interrupt-wake tracked-fence completion. `Trial\PreGspIntr`
       requires `Trial\PreGspPublish`; both remain host-tested only.
-- Gap: the six-client PMU ACR shadow, SEC2 runner/PMU start, VRAM owner and host-tested
-  interrupt path are staged/wired offline, but live hardware readiness still needs exclusive
-  framebuffer ownership/display reservation policy, kernel DMA/IOMMU + BAR2/PRAMIN ownership,
-  and hardware verification of the GP107 PTOP/SEC2/PMU/interrupt sequences.
+    - Persistent GR/golden-context ownership (`Trial\PreGspGrOwn`, host-mocked):
+      `PreGspRuntime::GrOwner` retains one combined `0x272000` VRAM lease (GR staging
+      `0x26c000` + page tables `0x6000`) with saved `MmuState`, context sizes, topology and
+      golden step. `pregsp::enable_gr_ownership` loads the staged container, shares
+      `gr_plan_and_netlist`, builds/PRAMIN-uploads instance+tables over the combined range,
+      saves MMU state, runs `gr_boot::run_gr` (cycle, hub debug buffers, gp106 init,
+      GPCCS/FECS start, context sizes, golden creation), and retains the live FECS/GPCCS +
+      golden state without `restore_gr_state`. Failure restores GR/PFIFO and releases the
+      lease when cleanup succeeds; `pre_gsp_publish` logs `PreGspGrOwn` + fail-closed
+      `PreGspPub` code 12 and unpublishes. `unpublish` restores the saved MMU snapshot before
+      dropping the owner (cleanup failure logs `PreGspGrOwn` tag 4). Logs: `PreGspGrOwn`
+      tag 1 `[1, instance_fb, total_bytes | table_bytes<<32, golden_step | gpc<<8 | tpc<<16 |
+      rop<<24]`, tag 2 `[2, main | zcull<<32, pm | preempt<<32, 0]`, tag 3 golden failure,
+      tag 4 cleanup, tag 0 `[18, detail, 0, 0]` (`ERR_GR_OWN = 18`). Host tests: miniport
+      `stage_f` retain/unpublish MMU restore and invalid-lease release; env-gated real-container
+      `gr_own_prepare_reserves_combined_lease_and_uploads_tables`. Per-channel GR context
+      creation over the persistent golden context remains open.
+- Gap: the six-client PMU ACR shadow, SEC2 runner/PMU start, VRAM owner, persistent GR
+  ownership and interrupt path are staged/wired offline, but live hardware readiness still
+  needs exclusive framebuffer ownership/display reservation policy, kernel DMA/IOMMU +
+  BAR2/PRAMIN ownership, per-channel GR context creation, and hardware verification of the
+  GP107 PTOP/SEC2/PMU/GR/interrupt sequences.
 - Validation after Stage B (`[V]`, `target\validate-after-stageb-final.log`):
   `tools\validate_all.ps1` with LLVM on `PATH` **ALL 6/6 GATES PASSED** (fmt, clippy
   `-D warnings`, workspace + miniport 443 tests + Python gate tests, release `.sys`
@@ -704,6 +722,18 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
   the pre-existing LNK4216 linker-info warning). `Trial\PreGspStageERun`,
   `Trial\PreGspStageE`, `Trial\PreGspPublish` and `Trial\PreGspIntr` remain
   host-tested only and are not enabled on the dock.
+- Validation after persistent GR/golden-context ownership (`[V]`,
+  `target\validate-after-pascal-gr-own.log`): `tools\validate_all.ps1` with LLVM
+  on `PATH` **ALL 6/6 GATES PASSED** (fmt, clippy `-D warnings`, workspace lib
+  6138 passed / 164 ignored, miniport 494 tests incl. `stage_f` retain/unpublish
+  MMU restore + invalid-lease release and env-gated real-container
+  `gr_own_prepare_reserves_combined_lease_and_uploads_tables`, Python gate tests,
+  release `.sys` 845,824 bytes SHA-256
+  `7816e4a05250ae1eeb4417b250d7e7b19ade58d608277e99b3618c5b6e4214c5`, PE gate
+  `passed: true`, largest stack 888 B, 0 SIMD, 0 errors; kernel build has only
+  the pre-existing LNK4216 linker-info warning). `Trial\PreGspStageERun`,
+  `Trial\PreGspStageE`, `Trial\PreGspPublish`, `Trial\PreGspIntr` and
+  `Trial\PreGspGrOwn` remain host-tested only and are not enabled on the dock.
 
 ## Work plan
 

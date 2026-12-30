@@ -678,3 +678,55 @@ fn stage_e_prepare_decodes_netlist_and_reserves_gr_vram() {
     host::use_distinct_phys(false);
     assert_eq!(host::pool_balance(), before);
 }
+
+#[test]
+fn gr_own_prepare_reserves_combined_lease_and_uploads_tables() {
+    let Some(path) = std::env::var_os("NV_WIN_PASCAL_FIRMWARE") else {
+        std::eprintln!("NV_WIN_PASCAL_FIRMWARE unset; skipping");
+        return;
+    };
+    let bytes = std::fs::read(path).unwrap();
+    let pack = Pack::parse(&bytes).unwrap();
+    let pool_before = host::pool_balance();
+    let bar = PciResourceBar {
+        bar_index: 0,
+        flags: 0,
+        physical_address: 0x2000_0000,
+        size: 0x0080_0000,
+    };
+    let mut mapped = unsafe { MappedBar0::map(bar) }.expect("mock MmMapIoSpace allocates");
+    mapped.write32(0x0002_240c, 2).unwrap();
+    mapped.write32(0x0010_0ce0, 0x2b).unwrap();
+    mapped.write32(0x0012_006c, 2).unwrap();
+    mapped.write32(0x0010_0cd0, 7).unwrap();
+    mapped.write32(0x0010_0cd4, 5).unwrap();
+    let (plan, owner) = crate::stage_f::PreGspRuntime::prepare_owned(
+        &mut mapped,
+        256 << 20,
+        16 << 30,
+        None,
+        nv_win_core::gpu::pre_gsp::wddm_plan::GP107_RESERVED_BYTES,
+    )
+    .unwrap();
+    let mut runtime = crate::stage_f::PreGspRuntime::default();
+    runtime.activate(plan, owner).unwrap();
+    let free_before = std::vec::Vec::from(runtime.owner_free_ranges());
+    host::use_distinct_phys(true);
+    let mut prepared = gr_own_prepare(&pack, 0x137, &mut runtime).expect("persistent GR prepare");
+    assert_eq!(prepared.plan.total_bytes, 0x26c000);
+    assert_eq!(prepared.plan.page_table_bytes(), Some(0x6000));
+    assert_eq!(prepared.lengths, [2472, 7680, 6216, 12288]);
+    assert_eq!(prepared.vram.bytes(), 0x272000);
+    assert_eq!(prepared.vram.address() & 0xfff, 0);
+    assert_ne!(runtime.owner_free_ranges(), &free_before[..]);
+    gr_own_upload(&prepared, &mut mapped).expect("persistent GR PRAMIN upload");
+    runtime
+        .release_vram(&mut prepared.vram)
+        .expect("release combined GR lease");
+    assert_eq!(runtime.owner_free_ranges(), &free_before[..]);
+    drop(prepared);
+    runtime.unpublish(&mut mapped);
+    unsafe { mapped.unmap() };
+    host::use_distinct_phys(false);
+    assert_eq!(host::pool_balance(), pool_before);
+}
