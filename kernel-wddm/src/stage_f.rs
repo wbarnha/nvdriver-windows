@@ -2131,16 +2131,21 @@ impl PreGspRuntime {
         (pdbs, count)
     }
 
-    /// Invalidates Pascal TLB entries for WDDM root `root_pa`: one per-PDB
-    /// all-VA invalidate for every channel root shim attached to that root,
-    /// or the global all-PDB/all-VA invalidate when no channel is attached.
-    /// Caller holds `gsp_lock` (PASSIVE); this takes only the runtime state
-    /// spinlock to snapshot the shim list, then issues MMIO unlocked.
+    /// Invalidates Pascal TLB entries for WDDM root `root_pa` and requested
+    /// VA range `[start_va, end_va]`: one per-PDB all-VA invalidate for every
+    /// channel root shim attached to that root, or the global all-PDB/all-VA
+    /// invalidate when no channel is attached. Pascal GMMU v2 has no per-VA
+    /// range trigger, so each attached PDB is flushed over all VAs (a safe
+    /// superset of the requested range). Caller holds `gsp_lock` (PASSIVE);
+    /// this takes only the runtime state spinlock to snapshot the shim list,
+    /// then issues MMIO unlocked.
     #[inline(never)]
     pub(crate) fn flush_tlb_root(
         &mut self,
         bar0: &mut impl nv_win_core::gpu::MmioAccess,
         root_pa: u64,
+        start_va: u64,
+        end_va: u64,
     ) -> Result<(), NvStatus> {
         if !self.published {
             return Err(NvStatus(0x40));
@@ -2150,7 +2155,7 @@ impl PreGspRuntime {
             return crate::pascal_mmu::flush_all(&mut *bar0);
         }
         for pdb in &pdbs[..count] {
-            crate::pascal_mmu::invalidate_channel_pdb(&mut *bar0, *pdb)?;
+            crate::pascal_mmu::invalidate_channel_range(&mut *bar0, *pdb, start_va, end_va)?;
         }
         Ok(())
     }

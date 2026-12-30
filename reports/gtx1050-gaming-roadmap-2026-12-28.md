@@ -236,8 +236,10 @@ returns `STATUS_NOT_SUPPORTED` (Code 43). Everything below M0 is planned work.
   now host-mocked as well: per-channel leases, per-root `0xA000` aux GR tables, golden clone +
   `CLONED_HEADER_WORDS` patch, WFI/RAMFC bind and per-PDB TLB invalidate of the channel root
   shim before enable, logging `PreGspGrCtx`, with full release on context/root teardown. WDDM
-  FlushTlb targets every channel root-shim PDB attached to the requested root (all-VA
-  `0x8000_00c1`) and falls back to global `flush_all` only when no slot matches. Pascal
+  FlushTlb passes its VA range through and targets every channel root-shim PDB attached to
+  the requested root (per-PDB all-VA `0x8000_00c1`, because Pascal GMMU v2 has no per-VA
+  range trigger; `mmu_v2_pascal::supports_va_range_invalidate()` is false) and falls back to
+  global `flush_all` only when no slot matches. Pascal
   2 MiB large-page support is host-tested too: `CAPS_FLAGS` becomes `0xdd`
   (`LargePageSupported`) and middle-level WDDM large entries encode a Pascal v2 PTE in the
   low half of the dual PDE0 slot with the high half zeroed (placement required, alignment
@@ -274,9 +276,9 @@ returns `STATUS_NOT_SUPPORTED` (Code 43). Everything below M0 is planned work.
   host-mocked FECS/GPCCS start + golden-context sequence, `Trial\PreGspGrOwn` persistent
   ownership + per-channel cloned MAIN contexts, and the host-mocked `Trial\PreGspIntr` path
   exist; channels sit on runlist 0, complete from `GP_GET` polling or a decoded hardware
-  interrupt wake, and submitted work is not expected to execute on silicon yet), per-VA
-  range TLB invalidation beyond the host-mocked per-PDB all-VA sequence, WDDM large-page
-  allocation behaviour on silicon beyond the host-tested 2 MiB PTE encoding, internal
+  interrupt wake, and submitted work is not expected to execute on silicon yet), WDDM
+  large-page allocation behaviour on silicon beyond the host-tested 2 MiB PTE encoding,
+  internal
   display-instance/ISO/Pascal-EVO VGA-workspace reservations beyond the WDDM POST-display
   console framebuffer (the VGA/display aperture, discovered WPR protected ranges and
   BAR1-mapped POST console range are now excluded from the local budget and active VPR fails

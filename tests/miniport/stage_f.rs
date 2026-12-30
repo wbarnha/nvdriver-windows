@@ -1405,7 +1405,9 @@ fn flush_tlb_root_prefers_attached_channel_pdbs_and_falls_back_globally() {
     assert_eq!(runtime.root_flush_pdbs(0x9999_0000).1, 0);
 
     let mut trace = TlbTrace::ready();
-    runtime.flush_tlb_root(&mut trace, 0x1234_5000).unwrap();
+    runtime
+        .flush_tlb_root(&mut trace, 0x1234_5000, 0x10000, 0x1ffff)
+        .unwrap();
     assert_eq!(trace.count, 2);
     assert_eq!(trace.triggers[..2], [0x8000_00c1, 0x8000_00c1]);
     assert_eq!(
@@ -1414,15 +1416,21 @@ fn flush_tlb_root_prefers_attached_channel_pdbs_and_falls_back_globally() {
     );
     assert_eq!(trace.upper, 0);
 
+    // Pascal GMMU v2 has no per-VA range trigger: any range (including the
+    // zero/global form) is served by the same per-PDB all-VA invalidate.
     trace.reset();
-    runtime.flush_tlb_root(&mut trace, 0x2222_2000).unwrap();
+    runtime
+        .flush_tlb_root(&mut trace, 0x2222_2000, 0, 0)
+        .unwrap();
     assert_eq!(trace.count, 1);
     assert_eq!(trace.pdbs[0], ((shim_c >> 12) as u32) << 4);
     assert_eq!(trace.triggers[0], 0x8000_00c1);
 
     // A root with no attached channel falls back to the global invalidate.
     trace.reset();
-    runtime.flush_tlb_root(&mut trace, 0x9999_0000).unwrap();
+    runtime
+        .flush_tlb_root(&mut trace, 0x9999_0000, 0x1_0000_0000, 0x1_00ff_ffff)
+        .unwrap();
     assert_eq!(trace.count, 1);
     assert_eq!(trace.pdbs[0], 0);
     assert_eq!(trace.upper, 0);
@@ -1432,7 +1440,7 @@ fn flush_tlb_root_prefers_attached_channel_pdbs_and_falls_back_globally() {
     trace.reset();
     trace.ctrl = 0;
     assert_eq!(
-        runtime.flush_tlb_root(&mut trace, 0x1234_5000),
+        runtime.flush_tlb_root(&mut trace, 0x1234_5000, 0x10000, 0x1ffff),
         Err(NvStatus(0x40))
     );
     assert_eq!(trace.count, 0);
@@ -1440,7 +1448,7 @@ fn flush_tlb_root_prefers_attached_channel_pdbs_and_falls_back_globally() {
     runtime.unpublish(&mut mapped).unwrap();
     trace.reset();
     assert_eq!(
-        runtime.flush_tlb_root(&mut trace, 0x1234_5000),
+        runtime.flush_tlb_root(&mut trace, 0x1234_5000, 0x10000, 0x1ffff),
         Err(NvStatus(0x40))
     );
     assert_eq!(trace.count, 0);

@@ -314,10 +314,12 @@ pub(super) unsafe fn flush(
     }
     if pre_gsp {
         let _guard = super::GspLockGuard::acquire(&ctx.gsp_lock);
-        if let Err(status) = ctx
-            .pre_gsp
-            .flush_tlb_root(&mut ctx.bar0_map, request.root_segment_offset)
-        {
+        if let Err(status) = ctx.pre_gsp.flush_tlb_root(
+            &mut ctx.bar0_map,
+            request.root_segment_offset,
+            request.start_virtual_address,
+            request.end_virtual_address,
+        ) {
             klog::record(
                 b"PreGspTlb",
                 u64::from(status.0 as u32),

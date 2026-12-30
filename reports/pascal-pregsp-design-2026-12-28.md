@@ -650,13 +650,40 @@ only its shim, unknown root falls back global, no-spaces error),
 `contracts::pre_gsp_flush_tlb_targets_attached_channel_root_shim_pdb` (full
 BuildPagingBuffer DDI targeted/fallback/fail-closed flow), and updated
 `contracts::pre_gsp_set_root_binds_gr_context_when_persistent_gr_ownership_is_held`.
-Still host-mocked only: the derived Pascal sequence targets one PDB over all
-VAs, so per-VA range invalidation remains underived, and silicon verification
-plus the Trial gates remain open. Validation:
-`target\validate-after-pascal-channel-tlb.log` ALL 6/6 gates passed; workspace
-lib 6142 passed / 164 ignored, miniport 501 passed, `.sys` 857,600 bytes
-SHA-256 `42477062b3e5768417ccafe509e58ad0f009111939fcadbeeb5f18949c236638`,
-largest stack 888 B, 0 SIMD.
+Still host-mocked only: silicon verification plus the Trial gates remain open.
+Validation: `target\validate-after-pascal-channel-tlb.log` ALL 6/6 gates passed;
+workspace lib 6142 passed / 164 ignored, miniport 501 passed, `.sys` 857,600
+bytes SHA-256
+`42477062b3e5768417ccafe509e58ad0f009111939fcadbeeb5f18949c236638`, largest
+stack 888 B, 0 SIMD.
+
+**Pascal GMMU v2 FlushTlb VA-range handling (`legacy_hal.rs`, `pascal_mmu.rs`,
+`stage_f.rs`, `dxgk/page_table.rs`, `[V]` host-tested behind
+`Trial\PreGspPublish`):** Pascal GMMU v2 has no per-VA range TLB invalidate
+primitive. `_nv040941rm` / `_nv040663rm` program only the PDB
+(`0x100cb8`/`0x100cec`) and the `0x100cbc` trigger fields ALL_VA, ALL_PDB,
+REPLAY, SYS_MEMBAR, ACK_TYPE and CACHE_LEVEL; no VA base/size register exists
+in the Pascal MMIO interface. Targeted VA invalidation
+(`MEM_OP_C/D` `MMU_TLB_INVALIDATE_TARGETED`) belongs to the Turing/Ampere
+host-channel classes (`C46F`/`C56F`), not Pascal GMMU v2.
+`mmu_v2_pascal::supports_va_range_invalidate()` now records that fact
+(`false`), and `PreGspRuntime::flush_tlb_root` passes the WDDM `FlushTlb`
+`start_virtual_address`/`end_virtual_address` through
+`pascal_mmu::invalidate_channel_range`, which deliberately issues the per-PDB
+all-VA invalidate as a safe superset for every attached channel root shim
+(global fallback remains all-PDB/all-VA). Host tests: core
+`pascal_mmu_v2_levels_pde_pte_tlb_and_fault_buffer_match_rea` asserts the
+capability flag; miniport
+`pascal_mmu::channel_range_invalidation_falls_back_to_per_pdb_all_va` covers
+narrow, zero/global and 32-bit-crossing ranges (all program the shim PDB and
+`0x8000_00c1`; invalid shims fail before writes) and
+`stage_f::flush_tlb_root_prefers_attached_channel_pdbs_and_falls_back_globally`
+now varies the range across targeted/global/error paths. Silicon verification
+of the all-VA fallback and the Trial gates remain open. Validation:
+`target\validate-after-pascal-tlb-range.log` ALL 6/6 gates passed; workspace lib
+6146 passed / 164 ignored, miniport 529 passed, `.sys` 873,984 bytes SHA-256
+`0f76316713504367c3252da34148c9ef80fbed305806cc06aaa22933430cea40`, largest
+stack 1000 B, 0 SIMD.
 
 **Pascal 2 MiB large-page encoding for WDDM CPU page tables landed
 (`src/nvidia/src/mmu/pascal_wddm.rs`, `rmapi/mod.rs`, `[V]` host-tested,

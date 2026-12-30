@@ -320,11 +320,12 @@ enable/mask and DPC wake-event delivery to the completion worker. Live silicon
 interrupt delivery, persistent golden-context ownership and per-channel GR
 MAIN context binding/execution over it remain unverified on silicon (creation,
 cloning, mapping and release are host-mocked), so submitted work is not expected
-to execute on silicon yet; WDDM FlushTlb is host-mocked to issue a per-PDB
+to execute on silicon yet; WDDM FlushTlb passes its VA range through but Pascal
+GMMU v2 has no per-VA range trigger, so it is host-mocked to issue a per-PDB
 all-VA invalidate (`0x8000_00c1`) for each channel root shim attached to the
 requested root, falling back to global `flush_all` when no slot matches, and
-SetRootPageTable's GR binding flush targets only its channel shim (per-VA range
-invalidation is not derived); pushbuffer VAs must be below 1 TiB (higher VAs
+SetRootPageTable's GR binding flush targets only its channel shim; pushbuffer
+VAs must be below 1 TiB (higher VAs
 fail closed as faulted fences); all PRAMIN/CCSR/MMIO/runlist/root-page/BAR1
 writes, the BAR1 table owner, engine discovery, the Stage E GR path, persistent
 GR ownership, per-channel GR context mapping, per-PDB TLB invalidation, 2 MiB

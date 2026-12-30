@@ -581,7 +581,23 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
       incl. `pascal_mmu::channel_pdb_invalidation_targets_one_shim_without_all_pdb`,
       `stage_f::flush_tlb_root_prefers_attached_channel_pdbs_and_falls_back_globally`,
       `contracts::pre_gsp_flush_tlb_targets_attached_channel_root_shim_pdb`, and updated
-      GR-binding test. Per-VA range invalidation and silicon validation remain open.
+      GR-binding test. Pascal has no per-VA range trigger (next bullet); silicon validation
+      remains open.
+    - Pascal GMMU v2 FlushTlb VA-range handling (`[V]` host-tested):
+      `mmu_v2_pascal::supports_va_range_invalidate()` returns `false`: the Pascal MMIO
+      invalidate (`_nv040941rm`/`_nv040663rm`) programs only PDB `0x100cb8`/`0x100cec`
+      and trigger `0x100cbc` fields ALL_VA/ALL_PDB/REPLAY/SYS_MEMBAR/ACK_TYPE/CACHE_LEVEL
+      (no VA base/size register); targeted `MEM_OP_C/D` `MMU_TLB_INVALIDATE_TARGETED`
+      belongs to Turing/Ampere host classes (`C46F`/`C56F`). `PreGspRuntime::flush_tlb_root`
+      now accepts the WDDM `FlushTlb` `start_virtual_address`/`end_virtual_address` range
+      and routes each attached channel root shim through
+      `pascal_mmu::invalidate_channel_range`, which deliberately issues the per-PDB
+      all-VA invalidate (`0x8000_00c1`) as a safe superset; the no-attached-root fallback
+      remains global all-PDB/all-VA. Host tests: core `legacy_hal` capability assertion;
+      miniport `pascal_mmu::channel_range_invalidation_falls_back_to_per_pdb_all_va`
+      (narrow, zero/global and 32-bit-crossing ranges all program the shim PDB and
+      `0x8000_00c1`, invalid PDB fails before writes) and updated
+      `stage_f::flush_tlb_root_prefers_attached_channel_pdbs_and_falls_back_globally`.
     - Pascal 2 MiB large-page encoding for WDDM CPU page tables (`[V]` host-tested):
       `pascal_wddm::CAPS_FLAGS` becomes `0xdd` (`LargePageSupported` bit 6) and
       `fill_gpu_mmu_caps` advertises it for Pascal while keeping
@@ -951,6 +967,18 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
   `16c970892b7f874c830f9053280d866414da6918e7fd0c1565814b929bfa3c4c`, PE gate
   `passed: true`, largest stack 1000 B, 0 SIMD, 0 errors; kernel build has only the
   pre-existing LNK4216 linker-info warning). `Trial\PreGspStageERun`,
+  `Trial\PreGspStageE`, `Trial\PreGspPublish`, `Trial\PreGspIntr` and
+  `Trial\PreGspGrOwn` remain host-tested only and are not enabled on the dock.
+- Validation after Pascal GMMU v2 FlushTlb VA-range handling (`[V]`,
+  `target\validate-after-pascal-tlb-range.log`): `tools\validate_all.ps1` with
+  LLVM on `PATH` **ALL 6/6 GATES PASSED** (fmt, clippy `-D warnings`, workspace
+  lib 6146 passed / 164 ignored, miniport 529 tests incl.
+  `pascal_mmu::channel_range_invalidation_falls_back_to_per_pdb_all_va` and
+  updated `stage_f::flush_tlb_root_prefers_attached_channel_pdbs_and_falls_back_globally`,
+  Python gate tests, release `.sys` 873,984 bytes SHA-256
+  `0f76316713504367c3252da34148c9ef80fbed305806cc06aaa22933430cea40`, PE gate
+  `passed: true`, largest stack 1000 B, 0 SIMD, 0 errors; kernel build has only
+  the pre-existing LNK4216 linker-info warning). `Trial\PreGspStageERun`,
   `Trial\PreGspStageE`, `Trial\PreGspPublish`, `Trial\PreGspIntr` and
   `Trial\PreGspGrOwn` remain host-tested only and are not enabled on the dock.
 

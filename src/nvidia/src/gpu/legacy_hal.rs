@@ -970,6 +970,18 @@ pub mod mmu_v2_pascal {
         ctrl != u32::MAX && ctrl & MMU_CTRL_PRI_FIFO_EMPTY != 0
     }
 
+    /// Pascal GMMU v2 has no per-VA range TLB invalidate: `_nv040941rm` /
+    /// `_nv040663rm` program only the PDB (`0x100cb8`/`0x100cec`) and the
+    /// trigger (`0x100cbc`) fields ALL_VA, ALL_PDB, REPLAY, SYS_MEMBAR,
+    /// ACK_TYPE and CACHE_LEVEL; no VA base/size register exists. Targeted VA
+    /// invalidation (`MEM_OP_C/D` `MMU_TLB_INVALIDATE_TARGETED`) belongs to the
+    /// Turing/Ampere host-channel classes (`C46F`/`C56F`), not Pascal GMMU v2.
+    /// A requested VA range therefore falls back to an ALL_VA invalidate of
+    /// the target PDB, which is a safe superset.
+    pub const fn supports_va_range_invalidate() -> bool {
+        false
+    }
+
     /// Pascal fault interrupt control via `NV_PMC_INTR_EN_SET(0)` / `NV_PMC_INTR_EN_CLEAR(0)`
     /// (`_nv040696rm` / `_nv040684rm`), vs Volta `NV_PFB_PRI_MMU_FAULT_BUFFER_*` (`0x100a2c`/`0x100a34`).
     pub const NV_PMC_INTR_EN_SET_0: u32 = 0x0000_0160;
@@ -3639,7 +3651,9 @@ mod tests {
         );
         assert_eq!(mmu_v2_pascal::decode_pte(local_raw).peer_id, 0);
 
-        // Pascal TLB invalidate writes BOTH 0x100cb8 and 0x100cec
+        // Pascal TLB invalidate writes BOTH 0x100cb8 and 0x100cec and has no
+        // per-VA range trigger; range requests use the ALL_VA superset.
+        assert!(!mmu_v2_pascal::supports_va_range_invalidate());
         let params = mmu_v2_pascal::TlbInvalidateParams {
             pdb_phys: 0x0000_0501_2345_6000,
             pdb_is_sysmem: true,

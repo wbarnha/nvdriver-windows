@@ -909,6 +909,22 @@ pub(crate) fn invalidate_channel_pdb(
     Ok(())
 }
 
+/// Per-PDB Pascal TLB invalidate serving a WDDM `FlushTlb` VA range.
+/// Pascal GMMU v2 has no per-VA range trigger (`mmu_v2_pascal::
+/// supports_va_range_invalidate()` is false: `0x100cbc` has no VA base/size
+/// field and only the `0x100cb8`/`0x100cec` PDB registers exist), so the
+/// requested `[start_va, end_va]` range is deliberately served by the per-PDB
+/// all-VA invalidate, a safe superset of the requested range.
+#[inline(never)]
+pub(crate) fn invalidate_channel_range(
+    bar0: &mut impl MmioAccess,
+    shim_fb: u64,
+    _start_va: u64,
+    _end_va: u64,
+) -> Result<(), NvStatus> {
+    invalidate_channel_pdb(bar0, shim_fb)
+}
+
 /// Global Pascal MMU TLB invalidation (`_nv040941rm` / `_nv040663rm`) for the
 /// pre-GSP publication path: waits for PRI FIFO space, writes both PDB
 /// registers, triggers all-PDB/all-VA invalidation, and polls FIFO empty.
