@@ -73,8 +73,9 @@ returns `STATUS_NOT_SUPPORTED` (Code 43). Everything below M0 is planned work.
   overlapping allocations, release/rollback and low-VRAM failure. Still Trial-gated/Code 43;
   live exclusive FB ownership and hardware verification remain open.
 - Later follow-ups (2026-12-29, `feat/gp107-pregsp`): gated Stage F publication
-  (`Trial\PreGspPublish`: POST probe, VRAM owner, 3840 MiB local segment, BAR1 host-aperture
-  owner/DDIs, Pascal channel VA/PDB/USERD/GPFIFO submission/runlist/completion poller); GP104
+  (`Trial\PreGspPublish`: POST probe, VRAM owner, 3840 MiB local segment minus VGA/display and
+  discovered WPR protected ranges, BAR1 host-aperture owner/DDIs, Pascal channel
+  VA/PDB/USERD/GPFIFO submission/runlist/completion poller); GP104
   PTOP engine/FIFO discovery into `EngineInventory`; Stage E GR plan + FECS/GPCCS start /
   PGRAPH init / golden context (`Trial\PreGspStageE`, `Trial\PreGspStageERun`); and the
   Pascal hardware interrupt path (`Trial\PreGspIntr`, host-tested): PTOP-derived 11-route
@@ -240,8 +241,12 @@ returns `STATUS_NOT_SUPPORTED` (Code 43). Everything below M0 is planned work.
   2 MiB large-page support is host-tested too: `CAPS_FLAGS` becomes `0xdd`
   (`LargePageSupported`) and middle-level WDDM large entries encode a Pascal v2 PTE in the
   low half of the dual PDE0 slot with the high half zeroed (placement required, alignment
-  and range checked before writes, secondary bank supported). The hardware interrupt path is
-  now host-mocked behind `Trial\PreGspIntr` (PTOP routes, MSI/MSI-X selection,
+  and range checked before writes, secondary bank supported). Stage F segment budgeting also
+  excludes the reserved 256 KiB VGA/display aperture plus the discovered WPR protected ranges
+  (passed from `FbOwner::protected()`; active VPR refuses discovery with `VprScrubRequired`)
+  and any caller-supplied display/firmware ranges, merged and clipped before subtracting from
+  the 256 MiB-reserved local budget; a fifth disjoint range fails closed. The hardware
+  interrupt path is now host-mocked behind `Trial\PreGspIntr` (PTOP routes, MSI/MSI-X selection,
   GR/CE/PGRAPH/FECS/PMU decode, parked rearm, synchronized enable/mask, DPC wake event for
   the completion worker); it is not silicon-verified yet.
 - Pre-GSP `DxgkDdiSubmitCommand` + fence/runlist plumbing landed host-tested: published
@@ -261,9 +266,11 @@ returns `STATUS_NOT_SUPPORTED` (Code 43). Everything below M0 is planned work.
   exist; channels sit on runlist 0, complete from `GP_GET` polling or a decoded hardware
   interrupt wake, and submitted work is not expected to execute on silicon yet), per-VA
   range TLB invalidation beyond the host-mocked per-PDB all-VA sequence, WDDM large-page
-  allocation behaviour on silicon beyond the host-tested 2 MiB PTE encoding, excluding
-  WPR/display ranges from the Windows segment, non-zero GPU UUID, and live validation of the
-  BAR1 host-aperture table owner / host-aperture DDIs and all other Stage F paths
+  allocation behaviour on silicon beyond the host-tested 2 MiB PTE encoding, discovering
+  display-engine/console reservations beyond the VGA/display aperture (the VGA/display aperture
+  and discovered WPR protected ranges are now excluded from the local budget and active VPR
+  fails closed), non-zero GPU UUID, and live validation of the BAR1 host-aperture table owner /
+  host-aperture DDIs and all other Stage F paths
   (host-mocked only so far) under the hardware test plan. `Trial\PreGspStageERun`, `Trial\PreGspStageE`,
   `Trial\PreGspPublish`, `Trial\PreGspGrOwn` and `Trial\PreGspIntr` must not be enabled on the
   dock yet.

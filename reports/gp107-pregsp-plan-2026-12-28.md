@@ -294,9 +294,9 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
     - Host tests: core `pascal_wddm` 8 tests; miniport `pascal_mmu` 2; `stage_f` owner/window
       test; `contracts` Pascal UpdatePageTable, SetRootPageTable shim, FlushTlb tests (467
       miniport tests total).
-    - Live caveat: 2 MiB large-page support landed later in this plan (see above), no
-      WPR/display exclusion from the Windows segment, and PRAMIN/MMIO root/TLB writes are
-      host-mocked only (channel binding/release follow below).
+    - Live caveat: 2 MiB large-page support landed later in this plan (see above), WPR/display
+      Windows-segment exclusion also landed in a later follow-up below, and PRAMIN/MMIO root/TLB
+      writes are host-mocked only (channel binding/release follow below).
       Keep `Trial\PreGspPublish` disabled on the dock.
   - Seventh follow-up (Pascal channel PDB binding + root-slot release, `[V]` host tests):
     - `RootSlot` now owns a shim page plus a 4 KiB Pascal instance-block page from the
@@ -313,8 +313,9 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
     - Host tests: core `pascal_wddm` channel instance vector (9 total), miniport `pascal_mmu`
       instance/bind tests (3), `stage_f` owner/slot reuse/release, contracts SetRoot bind +
       DestroyContext release. Still open at that point: per-PDB targeted invalidation and
-      2 MiB large pages (both landed in later follow-ups below), WPR/display exclusion,
-      engine/FIFO/GR, interrupts, BAR1 host aperture, UUID; host-mocked only.
+      2 MiB large pages (both landed in later follow-ups below), WPR/display exclusion (landed
+      in a later follow-up below), engine/FIFO/GR, interrupts, BAR1 host aperture, UUID;
+      host-mocked only.
   - Eighth follow-up (RAMFC/GPFIFO/USERD setup + CCSR enable/disable, `[V]` host tests):
     - `src/nvidia/src/fifo/pascal_channel.rs`: Pascal RAMFC encoder/validator (USERD pointer
       `0x08`/`0x0c`, signature `0x10`, acquire `0x30`, GPFIFO base/entries `0x48`/`0x4c`,
@@ -596,13 +597,37 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
       miniport 502 incl.
       `contracts::pre_gsp_pascal_large_page_update_encodes_a_2m_pte_in_the_low_half`.
       Silicon large-page behaviour and WDDM large-page allocation policy remain open.
+    - Stage F Windows-segment WPR/VPR + VGA/display exclusions (`[V]` host-tested):
+      `wddm_plan::ExcludedRanges` stores up to `MAX_EXCLUDED_RANGES = 4` sorted disjoint
+      physical VRAM intervals, merges overlapping/adjacent inputs, clips to `fb_bytes` for
+      `bytes_within`, and returns `false` on a fifth disjoint interval (`Error::TooManyExclusions`,
+      Plan detail 4). `VGA_DISPLAY_RANGE = [0, VGA_BYTES)` (256 KiB, shared with the VRAM heap's
+      `gp106_bootstrap::VGA_BYTES`) is always excluded; `wddm_plan::plan`, `publication` and
+      `PreGspRuntime::plan_from_probe` take an `excluded: &[Range]` slice for discovered WPR/VPR
+      protected ranges and display/firmware reservations. `WddmMemoryPlan` adds `excluded_bytes`
+      and computes `windows_local_upper_bound = fb_bytes - reserved_bytes - excluded_bytes`
+      before the 256 MiB minimum check, so `SegmentPlan`/published local descriptors and all WDDM
+      budgets shrink by the union. `FbOwner` retains the two discovered WPR protected ranges
+      (`FbOwner::protected()`), and `PreGspRuntime::prepare_owned` passes them to
+      `wddm_plan::publication`; active VPR still fails `FbOwner::discover` with
+      `vram::Error::VprScrubRequired` after restoring selectors, so no plan exists over a locked
+      VPR. Read-only `pregsp::stage_f_plan`/`stage_f_report` apply the fixed VGA/display exclusion
+      only. Host tests: core `wddm_plan` 5 incl.
+      `wpr_vpr_and_display_ranges_merge_clip_and_fail_closed` (overlap merging, clipping,
+      overflow fail-closed, VGA/display + WPR + display subtraction); miniport 503 incl.
+      `pregsp::stage_f_plan_excludes_discovered_wpr_and_vga_display_ranges`,
+      `fb` protected-range + active-VPR refusal assertions, updated Stage F budgets and
+      `contracts` published segment descriptors (flat mock: 3840 MiB - 256 KiB locally; real
+      discovery additionally subtracts WPR ranges). Display-engine/console reservations beyond
+      the VGA aperture and silicon verification remain open.
 - Gap: the six-client PMU ACR shadow, SEC2 runner/PMU start, VRAM owner, persistent GR
   ownership, host-mocked per-channel GR context creation, per-PDB channel TLB invalidation,
-  host-tested 2 MiB large-page PTE encoding and interrupt path are staged/wired offline, but
-  live hardware readiness still needs exclusive framebuffer ownership/display reservation
-  policy, kernel DMA/IOMMU + BAR2/PRAMIN ownership, and hardware verification of the GP107
-  PTOP/SEC2/PMU/GR/interrupt sequences, per-channel GR context binding and large-page
-  allocation behaviour.
+  host-tested 2 MiB large-page PTE encoding, host-tested Stage F VGA/display and WPR/VPR
+  segment exclusions and interrupt path are staged/wired offline, but live hardware readiness
+  still needs exclusive framebuffer ownership/display reservation policy (display reservations
+  beyond the legacy VGA aperture are not discovered yet), kernel DMA/IOMMU + BAR2/PRAMIN
+  ownership, and hardware verification of the GP107 PTOP/SEC2/PMU/GR/interrupt sequences,
+  per-channel GR context binding and large-page allocation behaviour.
 - Validation after Stage B (`[V]`, `target\validate-after-stageb-final.log`):
   `tools\validate_all.ps1` with LLVM on `PATH` **ALL 6/6 GATES PASSED** (fmt, clippy
   `-D warnings`, workspace + miniport 443 tests + Python gate tests, release `.sys`
@@ -848,6 +873,20 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
   the pre-existing LNK4216 linker-info warning). `Trial\PreGspStageERun`,
   `Trial\PreGspStageE`, `Trial\PreGspPublish`, `Trial\PreGspIntr` and
   `Trial\PreGspGrOwn` remain host-tested only and are not enabled on the dock.
+- Validation after Stage F VGA/display + WPR/VPR segment exclusions (`[V]`,
+  `target\validate-after-pascal-segment-exclusions.log`): `tools\validate_all.ps1` with
+  LLVM on `PATH` **ALL 6/6 GATES PASSED** (fmt, clippy `-D warnings`, workspace
+  lib 6143 passed / 164 ignored, miniport 503 tests incl.
+  `pregsp::stage_f_plan_excludes_discovered_wpr_and_vga_display_ranges`, updated
+  Stage F/contracts segment budgets and `fb` active-VPR/protected assertions, Python gate
+  tests, release `.sys` 860,672 bytes SHA-256
+  `bdaa7574218870da72f001010b092b294a6f18ae5916084c034afcd925d5bf91`, PE gate
+  `passed: true`, largest stack 984 B, 0 SIMD, 0 errors; kernel build has only the
+  pre-existing LNK4216 linker-info warning). `PreGspRuntime::prepare_owned` is
+  `#[inline(never)]` to keep the exclusion scratch out of `pre_gsp_publish`'s stack
+  frame. `Trial\PreGspStageERun`, `Trial\PreGspStageE`, `Trial\PreGspPublish`,
+  `Trial\PreGspIntr` and `Trial\PreGspGrOwn` remain host-tested only and are not enabled
+  on the dock.
 
 ## Work plan
 

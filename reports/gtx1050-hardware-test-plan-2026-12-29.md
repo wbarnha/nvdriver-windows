@@ -14,8 +14,10 @@ the recommended path is an isolated test environment.
   path, host-mocked `Trial\PreGspIntr` hardware interrupt path, host-mocked
   `Trial\PreGspGrOwn` persistent GR/golden-context ownership, host-mocked
   per-channel GR MAIN context creation over that golden context, host-mocked
-  per-PDB Pascal TLB invalidation for WDDM channels, and host-mocked Pascal 2 MiB
-  large-page PTE encoding with `LargePageSupported` advertised);
+  per-PDB Pascal TLB invalidation for WDDM channels, host-mocked Pascal 2 MiB
+  large-page PTE encoding with `LargePageSupported` advertised, and host-mocked
+  Stage F exclusion of the 256 KiB VGA/display aperture plus discovered WPR
+  protected ranges (active VPR refuses discovery) from the Windows local budget);
   `tools\validate_all.ps1` 6/6 gates pass with LLVM on `PATH`.
   StartDevice on Pascal is still fail-closed: read-only preflight, logs
   `PreGspProbe`, `PreGspCfg`, `PreGspFw` (43-role container), `PreGspStop` code
@@ -215,8 +217,10 @@ debug buffers, runs PGRAPH init, starts GPCCS then FECS, queries context sizes
 (capacity-checked at 2 MiB) and runs the golden-context sequence, then
 resets/restores PMC/hub state (`PreGspGrRun` tags 1-4). These paths are implemented and host-mocked offline with real VRAM leases,
 but the VRAM heap reserves only VGA `0x40000` and discovered WPR ranges (not
-display/console/BAR pages), the stock driver must be unbound to own the
-framebuffer, and the GP107 PTOP/SEC2/PMU/FECS/GPCCS/GR sequences are not
+display-engine/console/BAR pages beyond that; the Stage F local-segment budget
+also excludes the fixed 256 KiB VGA/display aperture and the discovered WPR
+ranges, and active VPR refuses discovery), the stock driver must be unbound to own
+the framebuffer, and the GP107 PTOP/SEC2/PMU/FECS/GPCCS/GR sequences are not
 hardware-verified; do not enable any run key on real hardware until those
 ownership assumptions and a reviewed live test are in place.
 
@@ -240,7 +244,9 @@ performs the reversible VPR/WPR selector probe.
 The Stage F publication gate `Trial\PreGspPublish` is present in the driver but
 must not be enabled in Phase 2 or Phase 3 yet. With it, StartDevice builds
 `PublicationPlan` from the POSTed probe, reversible VRAM discovery (4 GiB
-board -> 3840 MiB local after the 256 MiB GP107 reserve) and the Pascal BAR1
+board -> 3840 MiB local after the 256 MiB GP107 reserve, minus the 256 KiB
+VGA/display aperture and the discovered WPR ranges, e.g. 3839.25 MiB with two
+256 KiB WPRs) and the Pascal BAR1
 host aperture (`pascal_wddm::bar1_host_aperture`: top 32 MiB of BAR1 reserved,
 so a 256 MiB BAR1 publishes a 224 MiB / 0xE00-page CPU host aperture in the
 Modern local-segment descriptor and sets the 0x2000 local flag), retains the
@@ -312,8 +318,8 @@ invalidation is not derived); pushbuffer VAs must be below 1 TiB (higher VAs
 fail closed as faulted fences); all PRAMIN/CCSR/MMIO/runlist/root-page/BAR1
 writes, the BAR1 table owner, engine discovery, the Stage E GR path, persistent
 GR ownership, per-channel GR context mapping, per-PDB TLB invalidation, 2 MiB
-large-page PTE encoding, the interrupt path and the host-aperture DDIs are
-host-mocked only.
+large-page PTE encoding, Stage F VGA/display + WPR segment exclusions, the
+interrupt path and the host-aperture DDIs are host-mocked only.
 Expected records: `PreGspIntr`, `PreGspIntrCfg` (with `Trial\PreGspIntr`:
 `[1, gr_bit, ce_mask | nonstall<<32, stall | rearm<<32 | vector_mask<<40]` or
 `[0, detail, 0, 0]` and `PreGspPub` code 11 fail-closed), `PreGspIntrEn`
@@ -330,7 +336,10 @@ fecs_mailbox0|gr_status<<32, unload_failed]`, tag 4 cleanup detail, tag 0
 2 MiB region, and `PreGspPub` code 12 fail-closed),
 `PreGspVram`, `PreGspEng` (`[1,
 hardware_count, mask_lo, mask_hi]` or failure `[0, 15, detail, 0]`),
-`PreGspPub` tag 1 `[fb_bytes, local_bytes, aperture_bytes]`, `PreGspBar1`
+`PreGspPub` tag 1 `[fb_bytes, local_bytes, aperture_bytes]` (on a flat mock
+4 GiB board with the 256 MiB GP107 reserve, `local_bytes = 3840 MiB - 256 KiB`
+for the VGA/display aperture; real discovery also subtracts both WPR ranges),
+`PreGspBar1`
 (`[1, userd_pool_fb, userd_va, table_fb]`, with `userd_va` = 224 MiB for a 256
 MiB host-aperture BAR1 or 0x200000 without a host aperture, or failure),
 `HostApMap`/`HostApUnmap` on the first host-aperture DDI calls (with

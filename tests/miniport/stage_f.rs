@@ -35,30 +35,69 @@ fn plan_from_probe_builds_gp107_publication_and_rejects_bad_inputs() {
         16 << 30,
         host,
         wddm_plan::GP107_RESERVED_BYTES,
+        &[],
     )
     .unwrap();
     assert_eq!(plan.memory.fb_bytes, 4 << 30);
     assert_eq!(plan.memory.reserved_bytes, 256 << 20);
-    assert_eq!(plan.memory.windows_local_upper_bound, 3840 << 20);
-    assert_eq!(plan.segments.local_bytes, 3840 << 20);
+    assert_eq!(plan.memory.excluded_bytes, wddm_plan::VGA_DISPLAY_BYTES);
+    assert_eq!(
+        plan.memory.windows_local_upper_bound,
+        (3840 << 20) - wddm_plan::VGA_DISPLAY_BYTES
+    );
+    assert_eq!(
+        plan.segments.local_bytes,
+        (3840 << 20) - wddm_plan::VGA_DISPLAY_BYTES
+    );
     assert_eq!(plan.segments.aperture_bytes, 8 << 30);
     assert_eq!(plan.segments.host_aperture, host);
     assert_eq!(plan.system_memory_bytes, 16 << 30);
 
+    // Discovered WPR/VPR and display ranges are subtracted from the local
+    // budget; overlapping ranges are merged.
+    use nv_win_core::mmu::vram::Range;
+    let excluded = [
+        Range {
+            start: 0x10_0000,
+            end: 0x14_0000,
+        },
+        Range {
+            start: 0x12_0000,
+            end: 0x16_0000,
+        },
+    ];
+    let with_wpr = PreGspRuntime::plan_from_probe(
+        &p,
+        256 << 20,
+        16 << 30,
+        host,
+        wddm_plan::GP107_RESERVED_BYTES,
+        &excluded,
+    )
+    .unwrap();
     assert_eq!(
-        PreGspRuntime::plan_from_probe(&probe(0x2b, 0), 256 << 20, 0, None, 0),
+        with_wpr.memory.excluded_bytes,
+        wddm_plan::VGA_DISPLAY_BYTES + 0x6_0000
+    );
+    assert_eq!(
+        with_wpr.segments.local_bytes,
+        (3840 << 20) - wddm_plan::VGA_DISPLAY_BYTES - 0x6_0000
+    );
+
+    assert_eq!(
+        PreGspRuntime::plan_from_probe(&probe(0x2b, 0), 256 << 20, 0, None, 0, &[]),
         Err(StageFError::NotPosted)
     );
     assert_eq!(
-        PreGspRuntime::plan_from_probe(&probe(u32::MAX, 2), 256 << 20, 0, None, 0),
+        PreGspRuntime::plan_from_probe(&probe(u32::MAX, 2), 256 << 20, 0, None, 0, &[]),
         Err(StageFError::Plan(wddm_plan::Error::VramUnknown))
     );
     assert_eq!(
-        PreGspRuntime::plan_from_probe(&p, 0, 0, None, 0),
+        PreGspRuntime::plan_from_probe(&p, 0, 0, None, 0, &[]),
         Err(StageFError::Plan(wddm_plan::Error::Bar1Missing))
     );
     assert_eq!(
-        PreGspRuntime::plan_from_probe(&p, 256 << 20, 0, None, 8 << 30),
+        PreGspRuntime::plan_from_probe(&p, 256 << 20, 0, None, 8 << 30, &[]),
         Err(StageFError::Plan(wddm_plan::Error::VramTooSmall))
     );
 
@@ -106,7 +145,7 @@ fn activate_retains_owner_and_reserves_only_the_driver_vram_window() {
     )
     .expect("posted 4 GiB card owns a VRAM heap");
     let local = plan.segments.local_bytes;
-    assert_eq!(local, 3840 << 20);
+    assert_eq!(local, (3840 << 20) - wddm_plan::VGA_DISPLAY_BYTES);
     let mut runtime = PreGspRuntime::default();
     runtime.activate(plan, owner).unwrap();
     assert!(runtime.published);
@@ -201,11 +240,12 @@ fn activate_retains_owner_and_reserves_only_the_driver_vram_window() {
     runtime.release_root(&mut unmapped, 8).unwrap();
     assert_eq!(runtime.owner_free_ranges(), &after_pages[..]);
 
-    // A lease larger than the 256 MiB driver window would start below
-    // local_bytes; it must be refused and returned to the heap.
+    // A lease larger than the driver window (256 MiB reserve plus the
+    // 256 KiB VGA/display exclusion) would start below local_bytes; it must be
+    // refused and returned to the heap.
     let before_fail = runtime.owner_free_ranges().to_vec();
     assert!(matches!(
-        runtime.allocate_vram(256 << 20, 0x1000),
+        runtime.allocate_vram((256 << 20) + (1 << 20), 0x1000),
         Err(StageFError::Reserve)
     ));
     assert_eq!(runtime.owner_free_ranges(), &before_fail[..]);
@@ -215,11 +255,16 @@ fn activate_retains_owner_and_reserves_only_the_driver_vram_window() {
     assert!(runtime.root_shim(true, 0).is_none());
     assert_eq!(runtime.owner_bytes(), 0);
 
-    // Without a reserved window every driver lease is outside the driver
-    // region, so activation fails closed and leaves the runtime empty.
+    // Without a caller reserve only the VGA-excluded bytes remain as the driver
+    // window; a 2 GiB BAR1 table block no longer fits, so activation fails
+    // closed and leaves the runtime empty.
     let (no_reserve, owner) =
-        PreGspRuntime::prepare_owned(&mut mapped, 256 << 20, 16 << 30, None, 0).unwrap();
-    assert_eq!(no_reserve.segments.local_bytes, 4 << 30);
+        PreGspRuntime::prepare_owned(&mut mapped, 2 << 30, 16 << 30, None, 0).unwrap();
+    assert_eq!(
+        no_reserve.segments.local_bytes,
+        (4 << 30) - wddm_plan::VGA_DISPLAY_BYTES
+    );
+    assert_eq!(no_reserve.segments.host_aperture, None);
     let mut rejected = PreGspRuntime::default();
     assert_eq!(
         rejected.activate(no_reserve, owner),
@@ -263,6 +308,7 @@ fn prepare_runs_posted_probe_and_reversible_owner_on_bar0_mock() {
             16 << 30,
             host,
             wddm_plan::GP107_RESERVED_BYTES,
+            &[],
         )
         .unwrap()
     );

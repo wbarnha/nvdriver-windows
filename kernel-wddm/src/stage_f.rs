@@ -29,6 +29,7 @@ use nv_win_core::gpu::pre_gsp::{gr_boot, gr_ctx};
 use nv_win_core::mmu::pascal_wddm::{
     self, Bar1Plan, CHANNEL_TABLE_BYTES, INSTANCE_BYTES, ROOT_SHIM_BYTES,
 };
+use nv_win_core::mmu::vram::Range;
 use nv_win_core::segments::HostAperture;
 
 const MAX_ROOTS: usize = 8;
@@ -98,6 +99,7 @@ impl StageFError {
                 wddm_plan::Error::VramUnknown => 1,
                 wddm_plan::Error::Bar1Missing => 2,
                 wddm_plan::Error::VramTooSmall => 3,
+                wddm_plan::Error::TooManyExclusions => 4,
             },
             Self::Root(detail)
             | Self::Bar1(detail)
@@ -353,17 +355,27 @@ impl PreGspRuntime {
         system_memory_bytes: u64,
         host: Option<HostAperture>,
         reserved_bytes: u64,
+        excluded: &[Range],
     ) -> Result<PublicationPlan, StageFError> {
         if probe.posted() != Some(true) {
             return Err(StageFError::NotPosted);
         }
-        wddm_plan::publication(probe, bar1_bytes, system_memory_bytes, host, reserved_bytes)
-            .map_err(StageFError::Plan)
+        wddm_plan::publication(
+            probe,
+            bar1_bytes,
+            system_memory_bytes,
+            host,
+            reserved_bytes,
+            excluded,
+        )
+        .map_err(StageFError::Plan)
     }
 
     /// Read-only probe + reversible `FbOwner::discover` (restores selectors)
     /// followed by the publication plan, returning the live VRAM owner so
-    /// publication can retain it.
+    /// publication can retain it. Kept out of line so the exclusion scratch and
+    /// owner construction do not inflate the kernel StartDevice stack frame.
+    #[inline(never)]
     pub(crate) fn prepare_owned(
         bar0: &mut MappedBar0,
         bar1_bytes: u64,
@@ -376,12 +388,20 @@ impl PreGspRuntime {
             return Err(StageFError::NotPosted);
         }
         let owner = FbOwner::discover(&mut *bar0).map_err(StageFError::Fb)?;
+        let protected = owner.protected();
+        let mut excluded = [Range { start: 0, end: 0 }; 2];
+        let mut count = 0usize;
+        for range in protected.into_iter().flatten() {
+            excluded[count] = range;
+            count += 1;
+        }
         let plan = wddm_plan::publication(
             &probe,
             bar1_bytes,
             system_memory_bytes,
             host,
             reserved_bytes,
+            &excluded[..count],
         )
         .map_err(StageFError::Plan)?;
         Ok((plan, owner))
@@ -600,8 +620,9 @@ impl PreGspRuntime {
     }
 
     /// Allocates from the persistent VRAM owner, refusing any lease outside
-    /// the driver-reserved window `[local_bytes, fb_bytes)` (the top 256 MiB
-    /// on the 4 GiB GP107 plan). A refused lease is released before return.
+    /// the driver-reserved window `[local_bytes, fb_bytes)` (the 256 MiB GP107
+    /// reserve plus the excluded VGA/display and WPR/VPR ranges). A refused
+    /// lease is released before return.
     pub(crate) fn allocate_vram(
         &mut self,
         bytes: u64,

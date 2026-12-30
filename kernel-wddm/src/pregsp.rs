@@ -2153,13 +2153,14 @@ pub(crate) fn stage_f_plan(
     reserved_bytes: u64,
 ) -> Result<wddm_plan::WddmMemoryPlan, StageCError> {
     let probe = PreGspStateProbe::read(bar0);
-    wddm_plan::plan(&probe, bar1_bytes, reserved_bytes).map_err(|error| {
+    wddm_plan::plan(&probe, bar1_bytes, reserved_bytes, &[]).map_err(|error| {
         StageCError::new(
             ERR_WDDM,
             match error {
                 wddm_plan::Error::VramUnknown => 1,
                 wddm_plan::Error::Bar1Missing => 2,
                 wddm_plan::Error::VramTooSmall => 3,
+                wddm_plan::Error::TooManyExclusions => 4,
             },
         )
     })

@@ -687,6 +687,40 @@ and WDDM large-page allocation behaviour remain open. Validation:
 `74065fcd7538ec631a9bcf0561983b1bf8708379cc3a21ce6866689c81696018`, largest
 stack 888 B, 0 SIMD.
 
+**Stage F Windows-segment exclusions landed (`wddm_plan.rs`, `fb.rs`,
+`stage_f.rs`, `pregsp.rs`, `[V]` host-tested):** `wddm_plan::ExcludedRanges`
+tracks up to four disjoint physical VRAM intervals and merges
+overlapping/adjacent inputs. The legacy VGA/display aperture
+`[0, VGA_DISPLAY_BYTES)` (256 KiB, `VGA_DISPLAY_RANGE`) is always excluded;
+callers add discovered WPR/VPR protected ranges and any display/firmware
+reservations via the new `excluded` slice on `wddm_plan::plan` /
+`publication` / `PreGspRuntime::plan_from_probe`. Ranges are clipped to
+`fb_bytes`, dropped when empty, and a fifth disjoint interval fails closed with
+`Error::TooManyExclusions` (Plan detail 4). `WddmMemoryPlan` now carries
+`excluded_bytes`, and `windows_local_upper_bound = fb_bytes - reserved_bytes -
+excluded_bytes`, so the local segment descriptor and all WDDM budgets shrink by
+the union. `FbOwner::discover` retains and exposes the two discovered WPR
+protected ranges through `FbOwner::protected()`; `prepare_owned` passes both to
+`publication`. Active VPR still fails `FbOwner::discover` with
+`vram::Error::VprScrubRequired` (restoring the original selectors), so no plan is
+built over a locked VPR; a scrubbed/inactive VPR has no protected range.
+`stage_f_plan`/`stage_f_report` are read-only and therefore apply only the
+fixed VGA/display exclusion. Host tests: core `wddm_plan` 5 (including
+`wpr_vpr_and_display_ranges_merge_clip_and_fail_closed`); miniport 503 including
+`pregsp::stage_f_plan_excludes_discovered_wpr_and_vga_display_ranges`, the
+`fb` active-VPR refusal/protected-range assertions, and updated Stage F/contract
+segment budgets (a flat mock 4 GiB board with the 256 MiB GP107 reserve now
+reports 3840 MiB - 256 KiB; a real discovery additionally subtracts both WPR
+ranges, e.g. 3840 MiB - 768 KiB for two 256 KiB WPRs in `tests/miniport/fb.rs`,
+and additional display reservations can be merged). Still host-tested only:
+display-engine/console reservations beyond the legacy VGA aperture are not
+discovered yet, and WPR/VPR exclusions are not silicon-verified. Validation:
+`target\validate-after-pascal-segment-exclusions.log` ALL 6/6 gates passed;
+workspace lib 6143 passed / 164 ignored, miniport 503 passed, `.sys` 860,672
+bytes SHA-256 `bdaa7574218870da72f001010b092b294a6f18ae5916084c034afcd925d5bf91`,
+largest stack 984 B (after keeping `PreGspRuntime::prepare_owned` out of line),
+0 SIMD.
+
 ### Stage F - WDDM adapter publication
 Only after the pre-GSP receipt proves MC/ACR/PMU/FECS and memory are owned can StartDevice
 attempt the existing WDDM publication path (VidMm VRAM/MMU segments, BARs, interrupts,
@@ -733,8 +767,9 @@ StopDevice/RemoveDevice unwinding.
 **Stage F publication wiring landed behind `Trial\PreGspPublish` (`kernel-wddm/src/stage_f.rs`,
 `dxgk.rs`, `wddm_plan.rs`; `[V]` host tests):** `wddm_plan::publication(probe, bar1_bytes,
 system_memory_bytes, host, reserved_bytes)` returns `PublicationPlan { memory, segments,
-system_memory_bytes }`; `GP107_RESERVED_BYTES = 256 MiB` leaves a 4 GiB GP107 board a
-3840 MiB Windows local segment. `stage_f::PreGspRuntime` (`published`, `plan`; all-zero is the
+system_memory_bytes }`; `GP107_RESERVED_BYTES = 256 MiB` initially left a 4 GiB GP107 board a
+3840 MiB Windows local segment (now reduced by the VGA/display aperture and discovered
+WPR/VPR ranges as described above). `stage_f::PreGspRuntime` (`published`, `plan`; all-zero is the
 unpublished default) is stored in `WddmAdapterContext::pre_gsp`. With `Trial\PreGspPublish`
 present, `pre_gsp_publish` requires a POSTed card (read-only `PreGspStateProbe`), runs the
 reversible `FbOwner::discover` selector probe (the owner is retained on activation), builds the plan from
@@ -916,8 +951,10 @@ and kernel `pregsp_intr` behind `Trial\PreGspIntr`; channels are published on ru
 the completion worker can be woken by GR/CE/PMU/FECS hardware interrupts, with the `GP_GET`
 timeout poll retained only as a lost-edge fallback), per-VA range TLB invalidation beyond
 the host-tested per-PDB all-VA sequence, WDDM large-page allocation behaviour on silicon
-beyond the host-tested 2 MiB PTE encoding, WPR/display ranges excluded from the Windows
-segment, live verification of the Pascal BAR1 host-aperture table owner / host-aperture DDIs
+beyond the host-tested 2 MiB PTE encoding, display-engine/console reservations beyond the
+legacy VGA aperture (the VGA/display aperture and discovered WPR protected ranges are now
+excluded from the local budget and active VPR fails closed), live verification of the Pascal
+BAR1 host-aperture table owner / host-aperture DDIs
 (host-tested), and a non-zero GPU UUID; `Trial\PreGspPublish`, `Trial\PreGspGrOwn`,
 `Trial\PreGspIntr`, `Trial\PreGspStageE` and `Trial\PreGspStageERun` are host-tested only and
 must not be enabled on the dock until the hardware test plan's prerequisite stages are

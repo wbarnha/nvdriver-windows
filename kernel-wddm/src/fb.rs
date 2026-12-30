@@ -66,6 +66,9 @@ impl FbAllocation {
 /// Unpublished VRAM heap owner built from live discovery facts.
 pub(crate) struct FbOwner {
     heap: Heap<HEAP_SLOTS>,
+    /// Discovered WPR/VPR protected ranges (the same ranges excluded from the
+    /// heap) kept for the Stage F Windows-segment budget.
+    protected: [Option<vram::Range>; 2],
 }
 
 impl FbOwner {
@@ -74,6 +77,7 @@ impl FbOwner {
     pub(crate) const fn empty() -> Self {
         Self {
             heap: Heap::empty(),
+            protected: [None, None],
         }
     }
 
@@ -96,8 +100,16 @@ impl FbOwner {
                 });
             }
         };
+        let protected = facts.protected();
         let heap = Heap::<HEAP_SLOTS>::new(facts).map_err(FbError::Heap)?;
-        Ok(Self { heap })
+        Ok(Self { heap, protected })
+    }
+
+    /// WPR/VPR protected ranges reported by the reversible selector discovery.
+    /// Active VPR was already refused with `vram::Error::VprScrubRequired`, so
+    /// a live owner only exposes existing WPR protected ranges here.
+    pub(crate) const fn protected(&self) -> [Option<vram::Range>; 2] {
+        self.protected
     }
 
     pub(crate) fn allocate(&mut self, bytes: u64, alignment: u64) -> Result<FbAllocation, FbError> {
