@@ -263,9 +263,14 @@ returns `STATUS_NOT_SUPPORTED` (Code 43). Everything below M0 is planned work.
   (`PreGspVga`/`PreGspResv`/`PreGspDispRes`), removed from the driver heap; a
   diagnostic `PreGspHeap` record derives the comptag store and internal-heap
   lower bound from `0x12006c`/`0x17e3f4` when the reserved region derives.
-  Unreadable register words fall back to the conservative display range
-  including the `0x40000` console max, and a derived reserved region reaching
-  1 MiB fails closed. Stage F publication now also reads the nine silicon fuse/PMC words through
+  Unreadable essential register words (`0x619f04` or `0x2a78`) fail publication
+  closed with the distinct diagnostic Display 9 instead of guessing a fallback
+  range; readable inputs whose derived reserved region reaches 1 MiB fail
+  closed with Display 6, and checked arithmetic rejects overflow/wrapped hidden
+  BAR2 counts. Reference combined reservations: `0x2a0000` baseline, `0x2e0000`
+  with a 256 KiB VGA extra, `0x330000` with a `0x90000` VGA extra (reserved
+  `0xf0000`, largest accepted); `0xa0000`/`0xf0000` VGA extra -> Display 6.
+  Stage F publication now also reads the nine silicon fuse/PMC words through
   BAR0 and completes GPU init with the 580.178.04 `_nv048788rm` SHA-1 hardware GPU UUID
   (`PreGspUuid` tag 1 `[uuid_lo, uuid_hi, 0]`), falling back to the zero placeholder
   (`PreGspUuid` tag 0, UUID/GID controls `NOT_READY`) when any read is a PRI-error or
@@ -273,22 +278,31 @@ returns `STATUS_NOT_SUPPORTED` (Code 43). Everything below M0 is planned work.
   interrupt path is now host-mocked behind `Trial\PreGspIntr` (PTOP routes, MSI/MSI-X selection,
   GR/CE/PGRAPH/FECS/PMU decode, parked rearm, synchronized enable/mask, DPC wake event for
   the completion worker); it is not silicon-verified yet.
-- Pre-GSP `DxgkDdiSubmitCommand` + fence/runlist plumbing landed host-tested: published
-  channels are added to runlist 0 as single-channel Pascal TSGs (`0x2270`/`0x2274`,
-  `0x2284` pending poll); `SubmitCommand` writes the GPFIFO entry, rings the BAR1 USERD
-  `GP_PUT` doorbell and queues the fence; a pre-GSP completion poller reads `GP_GET` through
-  PRAMIN and delivers `DMA_COMPLETED`/faulted packets via `DxgkCbSynchronizeExecution` +
-  `DxgkCbQueueDpc`, advancing `QueryCurrentFence`; zero-length submissions complete
-  immediately and failed submissions (including pushbuffer VAs above the 40-bit GP-entry
-  limit) complete faulted. PRAMIN/state/runlist spinlocks serialize PASSIVE setup with
-  DISPATCH submissions.
+- Pre-GSP `DxgkDdiSubmitCommand` + `DxgkDdiSubmitCommandVirtual` + fence/runlist plumbing
+  landed host-tested: published channels are added to runlist 0 as single-channel Pascal
+  TSGs (`0x2270`/`0x2274`, `0x2284` pending poll); a non-zero submission writes the DMA
+  buffer GPFIFO entry and a second release entry (WFI scope ALL, system membar, 4-byte
+  semaphore release to the channel completion page), rings the BAR1 USERD `GP_PUT`
+  doorbell and queues the fence. Completion, preemption acknowledgement, node progress and
+  resets wait for the completion semaphore; `GP_GET` advancement is never treated as
+  execution completion. Zero-length and refused submissions complete as software/faulted
+  notifications via `DxgkCbSynchronizeExecution` + `DxgkCbQueueDpc`; paging buffers with
+  commands and stock user-mode GPFIFO lists fault closed. Root replacement failures abort
+  and retire ownership (`abort_root_replacement`, GPU-visible pages retained) until a later
+  successful replacement; removed-adapter reset requires a successful synchronized commit
+  (otherwise `RstTmoWhy` 5/UNSUCCESSFUL with pending records retained). POST-display release
+  remains conservatively refused behind a false readiness gate pending a verified current
+  connectivity/DDC source; the installer resolves exact device class keys and validates all
+  intended destinations before writing. PRAMIN/state/runlist spinlocks serialize PASSIVE
+  setup with DISPATCH submissions.
   Remaining blockers for a real published Pascal adapter: live silicon verification of
   per-channel GR context binding/execution over the host-mocked persistent golden context and
   of GR/interrupt delivery (PTOP/FIFO engine discovery, Stage E netlist/GR buffer prepare, the
   host-mocked FECS/GPCCS start + golden-context sequence, `Trial\PreGspGrOwn` persistent
   ownership + per-channel cloned MAIN contexts, and the host-mocked `Trial\PreGspIntr` path
-  exist; channels sit on runlist 0, complete from `GP_GET` polling or a decoded hardware
-  interrupt wake, and submitted work is not expected to execute on silicon yet), WDDM
+  exist; channels sit on runlist 0, and submitted work is not expected to execute on silicon
+  yet; the release-semaphore sequence is host-tested only and normal operation remains gated
+  by the absent `Trial\PreGspPublish` readiness gate), WDDM
   large-page allocation behaviour on silicon beyond the host-tested 2 MiB PTE encoding,
   live validation of the host-tested Pascal EVO display-instance/ISO + VGA-workspace
   (`0x619f04`) reservations alongside the VGA/display aperture, discovered WPR protected

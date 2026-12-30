@@ -1,11 +1,26 @@
 # GTX 1050 Mobile (Lenovo TB3 Graphics Dock) hardware test plan
 
-29 December 2026. Branch `feat/gp107-pregsp`. This plan prepares the first
-real-hardware test of `nvdriver_wddm.sys` on the dock GPU
+29 December 2026. Branch `feat/gp107-pregsp`; the authoritative consolidated
+round-3 branch is `fix/gp107-pregsp-review-round-3` (see the review report's
+"Round 3 consolidation" section). This plan prepares the first real-hardware
+test of `nvdriver_wddm.sys` on the dock GPU
 (`PCI\VEN_10DE&DEV_1C8D&SUBSYS_506717AA`, GP107M, 4 GiB). **Nothing in this
 plan changes this laptop's boot/security configuration or installs a driver
 yet.** Test-signing on the daily-driver laptop needs explicit user approval;
 the recommended path is an isolated test environment.
+
+Consolidated validation (`target\validate-after-consolidation.log`, Windows
+host with LLVM on `PATH`): `tools\validate_all.ps1` passed **ALL 6/6 gates**;
+workspace lib 6155 passed / 164 ignored, release miniport 581 passed, Python
+stage-Pascal 31 tests (1 skipped), install-driver 37 cases, release `.sys`
+915,968 bytes SHA-256
+`032bea0d8d4b0bad3471cd153794b49ae7195ee30dc248261de353bdc251c9c8`, PE gate
+`passed: true`, largest stack 904 B, 0 SIMD, 0 errors (only the pre-existing
+`LNK4216` linker-info warning). Commits `8b45be3` (kernel/core/tests),
+`36ec8cb` (tools), documentation on top; alternative branch `c95b18e`
+unchanged. Offline only: no VM, hardware, driver install, registry or security
+change.
+
 
 ## 1. Current state and safety envelope
 
@@ -293,11 +308,23 @@ stock), update `wddm_state` CPU-aperture counters, and log `HostApMap`/
 `HostApUnmap` (first 24 calls) plus `HostApMapErr`/`HostApUnmapErr`.
 SetRootPageTable publishes bound channels on runlist 0 as single-channel
 Pascal TSGs (`0x2270`/`0x2274`, `0x2284` pending poll) and DestroyContext
-removes them before unbinding. `DxgkDdiSubmitCommand` for a published pre-GSP
-adapter writes the GPFIFO entry, rings the BAR1 USERD `GP_PUT` doorbell and
-queues the fence; the pre-GSP poller reads `GP_GET` via PRAMIN and delivers
-`DMA_COMPLETED`/faulted packets through `DxgkCbSynchronizeExecution` +
-`DxgkCbQueueDpc`, advancing `QueryCurrentFence`. `PreGspPublish` now also runs
+removes them before unbinding. Both `DxgkDdiSubmitCommand` and
+`DxgkDdiSubmitCommandVirtual` share the pre-GSP path: for a published adapter
+a non-zero DMA buffer appends the work GPFIFO entry and a second release entry
+(WFI scope ALL, system membar, 4-byte semaphore release to the channel's
+completion page), rings the BAR1 USERD `GP_PUT` doorbell, and queues the fence.
+Completion, preemption acknowledgement, node progress and resets wait for the
+completion semaphore to reach the record's payload; `GP_GET` advancement is
+never treated as execution completion. Zero-length and refused submissions
+complete as software/faulted notifications through
+`DxgkCbSynchronizeExecution` + `DxgkCbQueueDpc`, advancing
+`QueryCurrentFence`; stopping a channel completes fences whose release executed
+and faults the rest. Pre-GSP has no paging engine, so paging buffers with
+commands and stock user-mode GPFIFO lists complete faulted. Paging aperture
+operations use the Pascal all-PDB TLB invalidate (`0x8000_00c1`), and FlushTlb
+issues per-PDB all-VA invalidates for attached channel root shims (global
+fallback when none matches). Normal operation is still gated by
+`Trial\PreGspPublish`, absent on an installed system. `PreGspPublish` now also runs
 the read-only PTOP/FIFO engine discovery (`0x2004`, `0x2390..`, `0x22700..`)
 and fails closed (`PreGspPub` code 10) if no valid engine inventory/GR engine
 is found; the discovered `EngineInventory` is stored in `ctx.rm_server.engines`.
@@ -362,32 +389,35 @@ hardware_count, mask_lo, mask_hi]` or failure `[0, 15, detail, 0]`),
 `PreGspDisp` (state 0 unreadable fuse failure, 1 callback absent, 2 display
 fused off, 3 callback result `[status|width<<32, height|pitch<<32, physical]`),
 `PreGspCons` (`[1, start, end, bytes]` for a BAR1-mapped POST console range or
-`[0, detail, 0, 0]` for no range/failure), `PreGspVga` (when display is fused
-on: tag 1 `[raw_0x619f04, extra_bytes, 0]` for a readable Pascal EVO
-VGA-workspace base register, or tag 0 `[raw, 0x100000, 0]` when unreadable and
-the 1 MiB worst case is reserved; `extra_bytes` is 0 for an invalid bit 3 or
-PRI word, otherwise `fb_bytes - base` clamped to 64 KiB), `PreGspResv` (tag 1
+tag 0 `[detail, 0, 0, 0]` for no range/failure), `PreGspVga` (when display is
+fused on: tag 1 `[raw_0x619f04, extra_bytes, 0]` for a readable Pascal EVO
+VGA-workspace base register, tag 0 `[raw, 0, 0]` when unreadable, or tag 0
+`[raw, 0, detail]` on checked overflow; `extra_bytes` is 0 for an invalid bit 3
+or PRI word, otherwise `fb_bytes - base` clamped to 64 KiB), `PreGspResv` (tag 1
 `[reserved_base, reserved_size, hidden_bytes]` for the derived GP106/Pascal
 reserved region: `_nv044065rm` display instance + `_nv044075rm` BAR1/BAR2
 instance blocks and BAR2 page levels from fault-buffer entries `0x2a78` +
-`_nv043997rm` VGA extra; tag 0 `[raw_2a78, vga_unreadable, 0]` when either
-register is unreadable and the conservative fallback range is used, or
-`[raw_2a78, detail, 0]` on derivation failure), `PreGspHeap` (diagnostic after
+`_nv043997rm` VGA extra; tag 0 `[raw_2a78, vga_unreadable, 9]` when either
+essential register is unreadable, which fails publication with `Display(9)`;
+tag 0 `[raw_2a78, detail, 0]` on derivation failure, detail 6 for the 1 MiB
+reserved-region limit), `PreGspHeap` (diagnostic after
 a derived reserved region: tag 1 `[ltc_count, comptag_bytes, heap_lower_bound]`
 from `0x12006c`/`0x17e3f4` using `_nv045238rm`/`_nv044284rm` comptag sizing
 and `_nv043815rm` with the known runlist/USERD/context lower-bound terms; tag 0
 `[raw_ltc, raw_geometry, 0]` when either register is unreadable or
 `[raw_ltc, raw_geometry, 1]` on derivation failure; never fails publication),
 `PreGspDispRes` (`[1, start,
-end, bytes]` for the combined Pascal EVO top-of-VRAM reservation: derived
+end, bytes, 0]` for the combined Pascal EVO top-of-VRAM reservation: derived
 reserved region + 4-head ISO heap `0x240000` when the registers are readable
 (the derived reserved region includes the conservative `_nv044084rm` maximum
 `0x40000` console top extra because the `OBJDISP+0x1068` slot binding and GPU
 console flags are not derived pre-GSP; EVO display prefix `0x8000` -> baseline
 `0x60000 + 0x240000 = 0x2a0000` with no hidden window; `0x2e0000` with a
-256 KiB VGA extra). An unreadable `0x619f04` or `0x2a78` fails publication;
-tag 0 `[0, detail, 0, 0]` on failure, including detail 6 for a reserved region
-reaching 1 MiB or an unreadable register),
+256 KiB VGA extra; `0x330000` with a `0x90000` VGA extra where the reserved
+region is `0xf0000`). An unreadable `0x619f04` or `0x2a78` fails publication
+with `Display(9)`; tag 0 `[detail, 0, 0, 0]` on failure, with detail 9 for an
+unreadable register and detail 6 for a reserved region reaching 1 MiB
+(e.g. `0xa0000` or `0xf0000` VGA extra)),
 `PreGspPub` tag 1 `[fb_bytes, local_bytes, aperture_bytes]` (on a flat mock
 4 GiB board with the 256 MiB GP107 reserve, `local_bytes = 3840 MiB - 256 KiB`
 for the VGA/display aperture; real discovery also subtracts both WPR ranges and
@@ -419,6 +449,21 @@ precondition logs `PreGspPub` tag 0 and still returns Code 43.
 DDI takes the same pre-GSP path, and a fence completes when the channel's
 release semaphore reaches its payload, not when `GP_GET` advances. See
 `reports/gp107-pregsp-review-2026-12-30.md`, "Third review".
+
+**Consolidated 2026-12-30** (see "Round 3 consolidation" in the review report):
+failed `SetRootPageTable` transitions abort and retire root ownership (retaining
+GPU-visible pages for quarantine until unpublish) and recover on a later
+successful set; removed-adapter reset requires a successful synchronized commit
+(`RstTmoWhy` 5/UNSUCCESSFUL, pending records and epoch retained for retry) and
+never rewinds submitted fences; `PreGspResv` tag 0 distinguishes unreadable
+essential registers (detail 9, publication `Display(9)`) from readable
+derivation failures including the 1 MiB limit (`Display(6)`); POST-display
+release remains refused with `STATUS_NOT_SUPPORTED` behind a false readiness
+gate (`PostRelNo` detail 0 for an unrecognised/refused mode, 2 when the mode
+would be recognised but no verified current connectivity source exists); and the
+installer resolves each verified adapter's exact class key (`DEVPKEY_Device_Driver`
+or `Enum\<InstanceId>\Driver`) and validates all intended destinations before
+writing any UMD registry value.
 
 ## 4. Data to record per run
 

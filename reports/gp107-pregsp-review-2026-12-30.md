@@ -542,7 +542,17 @@ Tests: `release_segment_waits_for_idle_and_membar_before_the_release`,
 `pre_gsp_stalled_graphics_work_does_not_hold_back_the_copy_node`,
 `pre_gsp_unreadable_or_impossible_semaphore_completes_nothing`,
 `pre_gsp_destroy_completes_executed_fences_and_faults_the_rest`,
-`pre_gsp_rebound_channel_ignores_the_old_generation_semaphore`.
+`pre_gsp_rebound_channel_ignores_the_old_generation_semaphore`,
+`gpfifo_ring_wraparound_preserves_entries_and_rejects_full_ring`,
+`unpublish_retains_outstanding_hardware_fence_until_channel_stops`.
+
+Consolidation review: `GP_GET` advancement is never an input to
+`poll_completions`, `node_progress`, `channels_idle_locked`,
+`hardware_quiescent` or reset settlement; only the channel semaphore does.
+GPFIFO free-space accounting requires two entries (DMA buffer plus release),
+the release payload is latched with `GP_PUT`, and ring wrap/full-ring refusal
+is covered with the release-segment slots. Normal operation remains behind the
+explicit `Trial\PreGspPublish` readiness gate, absent on installed systems.
 
 Unverified: execution of the release on silicon. Known limits: a pushbuffer can
 write its own completion page (the same exposure as its GPFIFO and USERD, and
@@ -559,17 +569,29 @@ have received the old channel mapping.
 
 Change: a slot records its claim separately from its table attachment. The call
 drops the claim first and only a completed attach claims again; destroy,
-quarantine and release drop it once. `stage_f.rs` (`RootSlot::claims_root`,
-`begin_root_replacement`, `claim_root`, `drop_root_claim`, `open_submissions`,
-`attach_root_locked`, `detach_root_of_slot`), `dxgk.rs`
-(`dxgk_ddi_set_root_page_table`). Evidence `[D]`: the DDI has no return status.
+quarantine and release drop it once. Every failing `SetRootPageTable` path now
+calls `abort_root_replacement`, which stops the channel when bound (a failed
+stop leaves it bound and quarantined), retires the slot's claim and table
+reference, clears its current root pointers, and leaves it disabled and not
+accepting until a later complete replacement recovers it. Shared tables stay
+live for their other claiming contexts; GPU-visible pages remain retained
+until unpublish. `stage_f.rs` (`RootSlot::claims_root`,
+`begin_root_replacement`, `abort_root_replacement`, `claim_root`,
+`drop_root_claim`, `open_submissions`, `attach_root_locked`,
+`detach_root_of_slot`, test-only `ROOT_FAIL_*` injection points), `dxgk.rs`
+(`dxgk_ddi_set_root_page_table`), `pascal_mmu.rs` (`RootPage` map/PDE write
+injection). Evidence `[D]`: the DDI has no return status.
 
 Tests: `pre_gsp_failed_root_replacement_drops_the_old_root_claim`,
-`pre_gsp_failed_runlist_publication_claims_only_the_new_root`,
+`pre_gsp_failed_root_replacement_takes_no_work_against_the_old_root`,
+`pre_gsp_failed_runlist_publication_retires_both_roots`,
 `pre_gsp_old_root_address_reused_by_another_context_gets_its_own_tables`,
 `pre_gsp_shared_root_stays_claimed_by_the_context_that_kept_it`,
-`pre_gsp_set_root_takes_its_own_table_set_back`,
-`pre_gsp_failed_replacement_leaves_later_updates_of_the_old_root_alone`.
+`pre_gsp_set_root_same_root_reuses_table_and_failed_replacement_gets_fresh_one`,
+`pre_gsp_failed_replacement_leaves_later_updates_of_the_old_root_alone`,
+`pre_gsp_root_injection_points_retire_ownership_and_recover`,
+`pre_gsp_root_gr_prepare_failure_retires_ownership_and_recovers`,
+`pre_gsp_failed_root_replacement_preserves_shared_roots_and_fresh_reuse`.
 
 ### P3. The display reservation is derived or publication fails
 
@@ -578,21 +600,32 @@ smallest derived reservation, so a driver allocation could land inside the
 display region. `1e1538d` raised both numbers (fallback 0x290000, derived
 minimum 0x2a0000); the gap remained.
 
-Change: an unreadable `0x619f04` or `0x2a78` fails publication with Display 6.
-The fallback functions are gone. `stage_f.rs`
-(`pascal_evo_display_reservation`), `display_plan.rs`. Evidence `[D]`: the
-repository's GP106 reserved-region chain; its `_nv043823rm` 1 MiB check bounds a
-derived range at 0x330000. With the console extra of `1e1538d`, a VGA workspace
-more than 576 KiB below the top now fails publication.
+Change: an unreadable `0x619f04` or `0x2a78` fails publication with the distinct
+diagnostic `Display(9)` (`display_plan::Error::UnreadableRegister`); readable
+inputs whose derived reserved region reaches `_nv043823rm`'s 1 MiB refusal fail
+with `Display(6)` (`Error::ReservedRegion`), and checked arithmetic rejects
+overflow or wrapped hidden-BAR2 byte counts. The fallback functions are gone.
+`stage_f.rs` (`pascal_evo_display_reservation`), `display_plan.rs`, `gp106.rs`,
+`placement.rs`. Evidence `[D]`: the repository's GP106 reserved-region chain.
+Reference cases (2 GiB and 4 GiB): zero VGA extra -> `0x2a0000` combined;
+`0x40000` VGA extra -> `0x2e0000` (reserved `0xa0000`); `0x90000` VGA extra ->
+`0x330000` (reserved `0xf0000`, the largest accepted and proof the 1 MiB limit
+is on the reserved region only); `0xa0000` or `0xf0000` VGA extra -> reserved
+`0x100000`/`0x150000` -> `Display(6)`; 0x40000 fault entries -> `0x800000`
+hidden bytes / 20 tables / combined `0x2b0000`; 0x1000000 entries ->
+`Display(6)`.
 
 Tests: `pre_gsp_driver_allocations_never_intersect_a_reservation`,
+`pre_gsp_display_reservation_allocations_never_overlap_display_memory`,
+`pre_gsp_display_reservations_merge_overlapping_and_adjacent_without_double_count`,
 `fb_owner_excludes_overlapping_ranges_together`,
 `pre_gsp_stage_f_excludes_post_display_console_range_and_fails_closed`,
 `pascal_evo_display_instance_and_iso_heap_sizes`,
+`pascal_evo_vga_workspace_register_derivation_matches_stock`,
 `pascal_evo_reserved_display_range_uses_gp106_reserved_chain`.
 
 Unverified: whether GP107 answers both registers at POST. If it does not,
-publication is refused.
+publication is refused with `Display(9)`.
 
 ### P4. A reset of a removed adapter rewound submitted fences
 
@@ -601,17 +634,25 @@ adapter. The records were dropped and the reset cleanup then wrote the old
 completed fence over each lane's submitted fence: success, with node 3 moved
 from 13 back to 0 in the reproduction.
 
-Change: when Dxgkrnl cannot run the routine for a removed adapter, the lanes are
-settled directly; the cleanup no longer writes pre-GSP submitted fences; BAR1
-reads stop at a removed device like writes. `dxgk.rs` (`reset_from_timeout`,
-`settle_removed_pre_gsp`), `stage_f.rs` (`end_removed`), `pascal_mmu.rs`
-(`Bar1Window::read32`). Evidence `[D]`: the WDK callback contracts.
+Change: the synchronized commit must succeed before pending records are
+dropped. `end_removed` returns the commit result; a failed or missing
+`DxgkCbSynchronizeExecution` (including on a removed adapter) leaves pending
+records, lanes and the reset epoch intact and makes `reset_from_timeout` return
+`STATUS_UNSUCCESSFUL` (`RstTmoWhy` 5) for retry. On success the cleanup never
+writes tracking cursors over pre-GSP submitted fences, and BAR1 reads stop at a
+removed device like writes. `dxgk.rs` (`reset_from_timeout`), `stage_f.rs`
+(`end_removed`, `quiesce_for_reset`), `pascal_mmu.rs` (`Bar1Window::read32`).
+Evidence `[D]`: the WDK callback contracts.
 
-Tests: `pre_gsp_removed_adapter_reset_ends_every_fence_however_synchronization_behaves`,
-`pre_gsp_removal_inside_reset_or_delivery_ends_every_fence_without_synchronization`.
+Tests: `pre_gsp_removed_adapter_reset_propagates_sync_failure_and_recovers`,
+`pre_gsp_removal_inside_reset_or_delivery_keeps_pending_until_sync_succeeds`,
+`pre_gsp_end_removed_propagates_sync_failure_and_retries`,
+`pre_gsp_reset_without_synchronization_fails_and_ends_nothing`.
 
-Unverified: which removal DDIs Windows calls for this driver. Not covered: the
-raw BAR1 probe on the GSP path (`bar1.rs` `qword`) is not presence-gated.
+Unverified: which removal DDIs Windows calls for this driver; a removed adapter
+whose synchronized commit cannot run now refuses the reset rather than reporting
+success. Not covered: the raw BAR1 probe on the GSP path (`bar1.rs` `qword`) is
+not presence-gated.
 
 ### P5. UMD values go only to adapters verified on the installed package
 
@@ -619,19 +660,26 @@ Root cause: once one GPU was on the new package, the installer wrote the values
 to every display class key with an nvdriver provider, including a GPU on an
 older package and the key of a disconnected GPU (mocked reproduction).
 
-Change: each bound device names its class key (`DEVPKEY_Device_Driver`); it is
-written only when the device and that key report the published INF and driver
-version just installed. Missing, foreign or shared key names write nothing for
-that adapter, and skipped adapters are reported. The failure, Code 43 and
-restart gates are unchanged. `tools/umd_registry.ps1`
-(`Set-NvAdapterUmdPaths`), `tools/install_driver.ps1`.
+Change: each bound device names its class key (`DEVPKEY_Device_Driver`) or,
+when the probe has no such property (CIM path), its exact mapping is read from
+`Enum\<InstanceId>\Driver`. Only adapters whose device reports the published
+INF and driver version just installed are intended; every intended destination
+is validated (key format, uniqueness among bound adapters, class `InfPath` and
+`DriverVersion`, and an nvdriver provider/description) before any key is
+written. A missing, foreign, stale or shared destination blocks all intended
+writes; adapters on another package are skipped and reported. The failure,
+Code 43 and restart gates are unchanged. `tools/umd_registry.ps1`
+(`Get-NvDisplayClassKeyName`, `Get-NvEnumClassKeyName`,
+`Set-NvAdapterUmdPaths`), `tools/install_driver.ps1`.
 
-Tests: `tools/test_install_driver.ps1`, now 30 cases (all mocked, the real
-registry is never touched); 5 of 5 seeded faults in the new logic were caught.
+Tests: `tools/test_install_driver.ps1`, now 37 cases (all mocked, the real
+registry is never touched), covering multi-GPU/package isolation, exact
+`Enum\<InstanceId>\Driver` fallback, missing/wrong-class/stale mappings, foreign
+provider, ambiguity, Code 43, failed start and restart-pending states.
 
-The mocked tests ran under PowerShell 7.4.6 and, in CI, Windows PowerShell 5.1.
-Unverified: a real registry. An INF of a machine-local package can still carry
-UMD values that PnP writes.
+The mocked tests ran under Windows PowerShell 5.1 and PowerShell 7. Unverified:
+a real registry. An INF of a machine-local package can still carry UMD values
+that PnP writes.
 
 ### P6. POST display release is refused
 
@@ -639,18 +687,28 @@ Root cause: the DDI returned success with the mode acquired at start. It must
 check that the target still has a display, and this driver has no hot-plug or
 DDC read; its only connectivity state starts as connected and only becomes true.
 
-Change: the DDI returns `STATUS_NOT_SUPPORTED` before stopping anything and
-logs `PostRelNo` (`dxgk_ddi_stop_device_and_release_post_display_ownership`).
-Dxgkrnl then calls `StopDevice`. Evidence `[D]`: the DDI documentation, which
-also states that on a UEFI-only system a failed call leaves a black screen, the
-driver is not installed, and the user has to reboot.
+Change: the DDI keeps an explicit readiness gate (`post_display_handoff_ready`,
+permanently false until a verified current-connectivity source exists) and
+returns `STATUS_NOT_SUPPORTED` before any device access or stop, leaving
+`display_info` untouched; Dxgkrnl then calls `StopDevice`. The cached child
+state and acquired mode are never treated as proof of current connectivity.
+The consolidated preflight helper `post_display_current` (target/mode
+recognition via `establishes_display`/`released`, tracked child, readable
+display fuse, BAR1 physical/published binding, POSTed state, current
+VRAM/BAR1 range and published-plan exclusion coverage) is compiled and tested
+but is unreachable while the gate is false, ready for a future real HPD/DDC
+path. `dxgk.rs` (`dxgk_ddi_stop_device_and_release_post_display_ownership`,
+`post_display_current`, `pre_gsp_post_display`). Evidence `[D]`: the DDI
+documentation, which also states that on a UEFI-only system a failed call
+leaves a black screen, the driver is not installed, and the user has to reboot.
 
 Tests: `post_display_release_refuses_without_a_connectivity_source`,
 `post_display_release_refuses_removed_adapters_and_null_output`,
-`post_display_release_leaves_a_failing_stop_to_stop_device`.
+`post_display_release_leaves_a_failing_stop_to_stop_device`,
+`post_display_release_validation_requires_target_and_current_evidence`.
 
 Still missing: the handoff itself. It needs a verified hot-plug or DDC read for
-the scanning output.
+the scanning output; cached software connectivity is not sufficient.
 
 ### Audit of the documented limitations
 
@@ -733,3 +791,115 @@ publication: a paging engine or proof that VidMm
 never needs copy or fill on this configuration, measured slot and root-table use,
 and a silicon check of the release sequence. Expect TDR recovery of a hung engine
 to fail.
+
+## Round 3 consolidation (2026-12-30)
+
+The authoritative branch is `fix/gp107-pregsp-review-round-3` (`c05035b`, with
+the consolidated commits listed in `HANDOFF.md`). The independent OpenCode
+alternative `fix/gp107-pregsp-review-round-3-opencode` (`c95b18e`) was preserved
+unchanged for comparison; it was not merged wholesale and no commit was
+cherry-picked without inspection.
+
+### Reconciliation matrix
+
+| Subsystem | Authoritative round 3 (kept) | OpenCode alternative (reconciled) | Consolidated decision |
+| --- | --- | --- | --- |
+| GPU execution completion | Release-semaphore completion (`81ea344`), `GP_GET` is fetch only | Fault-closed hardware submissions (`Submit(7)`) | Keep the release-semaphore implementation as primary; port ring-wrap/full-ring and unpublish-retains-pending tests; harden negative coverage for unreadable/impossible semaphore. Normal operation stays behind the absent `Trial\PreGspPublish` gate. |
+| Root ownership | Root claim model (`f6cba56`) with rollback of newly installed root PDEs | `RootTransition` enum plus `abort_root_transition` on every failure | Keep one state machine (the claim model); add `abort_root_replacement` on every failed `DxgkDdiSetRootPageTable` path, failure-injection hooks in `stage_f`/`pascal_mmu`, and ported shared-root/GR/fresh-table/injection tests. No parallel transition enum. |
+| Display reservations | Derived GP106 chain + console max, fallback removed (`b78c8a4`) | Distinct `UnreadableRegister`, checked arithmetic, expanded 2/4 GiB and limit tests | Keep the derived chain, 32 KiB EVO instance, `0x40000` console max and 4-head ISO heap; port `Display(9)` for unreadable essential registers (`Display(6)` for invalid/1 MiB geometry), checked VGA/hidden/top arithmetic, and the expanded tests. No legacy fallback helper restored. |
+| POST-display ownership | Conservative refusal (`5d059e4`) | Target/mode helpers and `post_display_current` validation | Keep conservative refusal with an explicit false readiness gate and no device access before refusal; port pure `establishes_display`/`released` helpers, read-only `post_display_current` preflight/tests, and child-state tracking. Cached connectivity is never accepted as proof. |
+| Removed-adapter reset | No fence rewind and no device access after removal (`2ed32a8`) | `end_removed` returns commit result; failed sync keeps pending and refuses reset | Keep the no-rewind/no-access guarantees; adopt synchronized-commit failure propagation, pending retention for retry, and ported retry/missing-callback tests. Removed direct-settle fallback is gone. |
+| Installer UMD wiring | `DEVPKEY_Device_Driver` per-device verification (`6743c7b`) | Exact `Enum\<InstanceId>\Driver` mapping and validate-all-before-write | Merge: use device `DriverKey` or exact `Enum` fallback, validate every intended destination (key, uniqueness, INF/version, nvdriver provider/description) before writing, keep per-adapter reporting and all start/Code 43/restart gates; 37 mocked cases. |
+| Virtual submissions / paging TLB | Pre-GSP virtual submit path (`b04d0cd`) and Pascal all-PDB paging invalidate (`e90a96d`) | Not present | Kept both authoritative improvements. |
+| Reports/runbooks | Third-review report and validation | Alternative report wording and values | Updated the active report/plan/design/test-plan/runbook/roadmap statements to the consolidated behavior and receipts. |
+
+### Independent completion verification
+
+The retained semaphore implementation was checked against its encoding and
+state-machine boundaries rather than accepted on test counts alone:
+
+- **Release command:** `release_segment` emits `A16F WFI` with scope `1` (ALL,
+  deliberately wider than UVM's copy-channel scope 0 because a DMA buffer may
+  mix graphics/compute), then `A06F MEM_OP_A..D` with `SYS_MEMBAR` and MEMBAR,
+  then the 4-byte `SEMAPHORE A..D` release. `pascal_channel` and
+  `pascal_mmu::write_release_segment` place the 48-byte segment at
+  `payload % 64` in the channel's cached-off completion page (`PTE index 16 +
+  channel`, `VOL` set) and write the payload to its final word.
+- **Payload ordering:** payloads skip `0xffff_ffff` (bus-loss value), compare
+  across the u32 wrap with a signed distance, reject all-ones or values more
+  than 64 releases behind/ahead, and only allow a new release when its segment
+  slot is free; `release_payloads_*` and `release_segment_*` tests pin these
+  rules.
+- **GPFIFO accounting:** every hardware submission consumes two entries (DMA
+  buffer plus release), requires at least two free slots and a free release
+  slot, writes the release segment and both GPFIFO entries before the posted
+  flush and doorbell, and advances `GP_PUT`/`issued` only after the doorbell
+  write. Ring end wrap and full-ring refusal are covered by
+  `gpfifo_ring_wraparound_preserves_entries_and_rejects_full_ring`.
+- **Completion and preemption:** `poll_completions` tests only the channel
+  completion semaphore (`observed_release`), never `GP_GET`; unreadable or
+  impossible semaphore values complete nothing and keep the node blocked.
+  Preemption waits for the node's newest record and is acknowledged once.
+- **Channel lifetime and reset:** a newly bound channel zeroes the semaphore
+  with its channel image; `pre_gsp_rebound_channel_ignores_the_old_generation_semaphore`
+  proves an old-generation value cannot complete new work. `channel_idle` /
+  `channels_idle_locked` / `hardware_quiescent` require `GP_GET == GP_PUT`,
+  executed newest release, idle CCSR and idle GR. `quiesce_for_reset` stops
+  channels only after that proof, rechecks quiescence, then commits.
+  `stop_slot` keeps fences whose release executed and faults the rest.
+- **Readiness:** publication and live hardware submissions remain gated by
+  `Trial\PreGspPublish`, which is absent on an installed system; this task did
+  not create or enable it. The release sequence is host-tested only, not
+  silicon-verified.
+
+### Additional consolidated fixes
+
+- Root failure paths now call `abort_root_replacement` after validation,
+  allocation, PDE, GR, shim, flush, PDB-invalidate, bind/enable, record,
+  runlist and `open_submissions` failures; the slot drops its claim/table
+  reference, clears its current root, stops or quarantines the bound channel,
+  and recovers on a later complete replacement. `open_submissions` requires a
+  claimed, bound, enabled slot with a root table; `record_root` checks
+  consistency with an attached root. Tests cover shared-root preservation,
+  physical-address reuse, GR-prepare failure and all `ROOT_FAIL_*` points.
+- `PreGspResv` distinguishes unreadable registers (`Display(9)`, tag 0
+  `[raw_2a78, vga_unreadable, 9]`) from readable derivation failures
+  (`Display(6)` for the 1 MiB reserved-region limit, `Display(2)`/`Display(4)`
+  for overflow/VRAM insufficiency). Checked arithmetic covers VGA megabyte
+  rounding, hidden BAR2 bytes and `init_reserved` top calculation.
+- Removed-adapter reset now propagates a failed or missing synchronized commit
+  (`RstTmoWhy` 5, `STATUS_UNSUCCESSFUL`) and leaves pending records, lanes and
+  reset epoch intact for retry; the tracking cursor no longer overwrites
+  pre-GSP submitted fences. Tests cover every synchronization outcome, removal
+  during reset/delivery, retry and duplicate-notification prevention.
+- Installer UMD wiring resolves each verified adapter's exact display class key
+  from its own `DEVPKEY_Device_Driver` or, when absent, `Enum\<InstanceId>\Driver`;
+  validates all intended destinations before any write (including provider
+  identity and uniqueness) and leaves unrelated/stale/other-package keys
+  untouched.
+- POST-display release keeps the conservative `STATUS_NOT_SUPPORTED` refusal
+  behind a permanently false readiness gate (no device access, output
+  unchanged); the ported pure target/mode checks and `post_display_current`
+  preflight are compiled and tested for a future verified connectivity source.
+
+### Validation of the consolidation
+
+Host run on Windows with Rust 1.100.1, LLVM on `PATH`, and
+`NV_WIN_PASCAL_FIRMWARE=target\pascal-fw\pascal_gp10x.bin`; log
+`target\validate-after-consolidation.log`:
+
+- `tools\validate_all.ps1`: **ALL 6/6 VALIDATION GATES PASSED**
+- Workspace lib: **6155 passed**, 164 ignored, 0 failed
+- Release miniport: **581 passed**, 0 failed
+- Python: stage-Pascal 31 tests (1 skipped); install-driver 37 cases under
+  Windows PowerShell 5.1
+- Release `.sys`: **915,968 bytes**, SHA-256
+  `032bea0d8d4b0bad3471cd153794b49ae7195ee30dc248261de353bdc251c9c8`
+- PE gate: `passed: true`, largest stack **904 B**, **0 SIMD**, `errors: []`;
+  kernel build has only the pre-existing `LNK4216` linker-info warning
+
+Consolidated commits on the authoritative branch: `8b45be3` (kernel/core/tests),
+`36ec8cb` (tools), followed by the documentation commit. The alternative
+`fix/gp107-pregsp-review-round-3-opencode` remains at `c95b18e` unchanged. No
+hardware, VM, driver load, registry, Secure Boot, BitLocker, HVCI or testsigning
+change was made; Option B remains paused and `Trial\PreGspPublish` is absent.

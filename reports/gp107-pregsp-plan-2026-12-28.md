@@ -762,8 +762,19 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
       fallback 0x290000 (no VGA extra) / 0x390000 (unreadable VGA). Tests
       updated: `display_plan` reserved/conservative ranges, miniport contracts
       (`0x2a0000`, `0x2e0000`, `0x390000`, `0x290000`, huge extra -> Display 6).
-      Superseded 2026-12-30: the unreadable-register fallback was removed; an
-      unreadable `0x619f04` or `0x2a78` fails publication with Display 6.
+      Superseded 2026-12-30 (round-3 consolidation): all unreadable-register
+      fallbacks (`0x290000`, `0x390000`, and earlier `0x250000`/`0x350000`) are
+      removed. An unreadable `0x619f04` or `0x2a78` fails publication with the
+      distinct diagnostic `StageFError::Display(9)` (`PreGspResv` tag 0
+      `[raw_2a78, vga_unreadable, 9]`); readable inputs whose derived reserved
+      region reaches 1 MiB fail with `Display(6)`, and checked arithmetic rejects
+      overflow/wrapped hidden-BAR2 counts. Current combined reservations on
+      2 GiB and 4 GiB: `0x2a0000` (no VGA extra), `0x2e0000` (`0x40000` VGA
+      extra; reserved `0xa0000`), `0x330000` (`0x90000` VGA extra; reserved
+      `0xf0000`, largest accepted); `0xa0000`/`0xf0000` VGA extra -> `Display(6)`;
+      0x40000 fault entries -> hidden `0x800000`, 20 tables, combined `0x2b0000`.
+      Tests cover 2/4 GiB, WPR/VPR, overlapping/adjacent exclusions and real
+      driver allocations never intersecting the display reservation.
     - Stage F hardware GPU UUID wiring (`[V]` host-tested behind `Trial\PreGspPublish`):
       `pre_gsp_publish` now calls `complete_pre_gsp_gpu_init` instead of passing `[0; 16]`.
       `dxgk::pre_gsp_gpu_uuid` reads the nine silicon fuse + PMC boot words through BAR0
@@ -1162,6 +1173,22 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
   pre-existing LNK4216 linker-info warning). `Trial\PreGspStageERun`,
   `Trial\PreGspStageE`, `Trial\PreGspPublish`, `Trial\PreGspIntr` and
   `Trial\PreGspGrOwn` remain host-tested only and are not enabled on the dock.
+- Validation after round-3 consolidation (`[V]`,
+  `target\validate-after-consolidation.log`): `tools\validate_all.ps1` with
+  LLVM on `PATH` **ALL 6/6 GATES PASSED** (fmt, clippy `-D warnings`, workspace
+  lib 6155 passed / 164 ignored incl. expanded display reservation tests,
+  release miniport 581 passed incl. root failure injection, ring wrap,
+  unpublish-retains-pending, reset sync failure/retry and POST validation
+  tests, Python stage-Pascal 31 tests (1 skipped) / install-driver 37 cases,
+  release `.sys` 915,968 bytes SHA-256
+  `032bea0d8d4b0bad3471cd153794b49ae7195ee30dc248261de353bdc251c9c8`, PE gate
+  `passed: true`, largest stack 904 B, 0 SIMD, 0 errors; kernel build has only
+  the pre-existing LNK4216 linker-info warning). Consolidated commits `8b45be3`
+  (kernel/core/tests) and `36ec8cb` (tools), documentation on top; the
+  alternative `fix/gp107-pregsp-review-round-3-opencode` remains at `c95b18e`
+  unchanged. `Trial\PreGspStageERun`, `Trial\PreGspStageE`,
+  `Trial\PreGspPublish`, `Trial\PreGspIntr` and `Trial\PreGspGrOwn` remain
+  host-tested only and are not enabled on the dock.
 
 ## Work plan
 
