@@ -17,9 +17,10 @@ the recommended path is an isolated test environment.
   per-PDB Pascal TLB invalidation for WDDM channels, host-mocked Pascal 2 MiB
   large-page PTE encoding with `LargePageSupported` advertised, host-mocked
   Stage F exclusion of the 256 KiB VGA/display aperture plus discovered WPR
-  protected ranges (active VPR refuses discovery), and host-mocked WDDM
+  protected ranges (active VPR refuses discovery), host-mocked WDDM
   POST-display console framebuffer discovery via
-  `DxgkCbAcquirePostDisplayOwnership` + display-fuse gating from the Windows
+  `DxgkCbAcquirePostDisplayOwnership` + display-fuse gating, and host-mocked
+  hardware fuse-derived GPU UUID completion (`PreGspUuid`) from the Windows
   local budget);
   `tools\validate_all.ps1` 6/6 gates pass with LLVM on `PATH`.
   StartDevice on Pascal is still fail-closed: read-only preflight, logs
@@ -327,7 +328,8 @@ invalidation is not derived); pushbuffer VAs must be below 1 TiB (higher VAs
 fail closed as faulted fences); all PRAMIN/CCSR/MMIO/runlist/root-page/BAR1
 writes, the BAR1 table owner, engine discovery, the Stage E GR path, persistent
 GR ownership, per-channel GR context mapping, per-PDB TLB invalidation, 2 MiB
-large-page PTE encoding, Stage F VGA/display + WPR segment exclusions, the
+large-page PTE encoding, Stage F VGA/display + WPR segment exclusions and
+POST-display console discovery, the fuse-derived GPU UUID wire-up, the
 interrupt path and the host-aperture DDIs are host-mocked only.
 Expected records: `PreGspIntr`, `PreGspIntrCfg` (with `Trial\PreGspIntr`:
 `[1, gr_bit, ce_mask | nonstall<<32, stall | rearm<<32 | vector_mask<<40]` or
@@ -353,7 +355,10 @@ fused off, 3 callback result `[status|width<<32, height|pitch<<32, physical]`),
 4 GiB board with the 256 MiB GP107 reserve, `local_bytes = 3840 MiB - 256 KiB`
 for the VGA/display aperture; real discovery also subtracts both WPR ranges and
 any BAR1-mapped POST-display console range; invalid display geometry fails with
-`PreGspPub` code 13), `PreGspBar1`
+`PreGspPub` code 13), `PreGspUuid` (`[1, uuid_lo, uuid_hi, 0]` for the 16-byte
+hardware fuse SHA-1 UUID as two little-endian `u64` halves, or `[0, 0, 0, 0]`
+when any fuse/PMC read is a PRI-error or bus-loss sentinel and the zero
+placeholder is kept so UUID/GID controls answer `NOT_READY`), `PreGspBar1`
 (`[1, userd_pool_fb, userd_va, table_fb]`, with `userd_va` = 224 MiB for a 256
 MiB host-aperture BAR1 or 0x200000 without a host aperture, or failure),
 `HostApMap`/`HostApUnmap` on the first host-aperture DDI calls (with

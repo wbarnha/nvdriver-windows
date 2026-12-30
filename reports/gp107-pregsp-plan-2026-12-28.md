@@ -260,7 +260,8 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
       `reservation_extra=0`/`native_preemption_for_model`, resets the interrupt vector map to
       zero, logs `PreGspIntr` + `PreGspPub` `[1, fb_bytes, local_bytes, aperture_bytes]` (or
       `[0, code, detail, 0]` with code 1 not POSTed / 2 FB owner / 3 plan), completes GPU init
-      with zero placeholder UUID; failures leave it unpublished and Code 43.
+      with zero placeholder UUID (replaced by the fuse-derived hardware UUID follow-up below);
+      failures leave it unpublished and Code 43.
     - `finish_start` skips the GSP completion poller when `pre_gsp.published` (no `hw_exec`/
       `gsp_session` exists), so publication reaches access bind/registration. `query_segments`
       routes types 2/5/11 through the plan, allocation placement and `page_table::apply` and
@@ -272,7 +273,8 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
       `controls.rs` GP107 specs test.
     - Live caveat: host-tested only. `Trial\PreGspPublish` publishes without engine/FIFO/MMU/
       interrupt programming, persistent VRAM reservations, a Pascal BAR1 host-aperture table
-      owner (host aperture stays `None`), or a real GPU UUID; must not be enabled on the dock
+      owner (host aperture stays `None`), or a real GPU UUID (BAR1 host-aperture owner and
+      fuse-derived UUID landed in later follow-ups below); must not be enabled on the dock
       until the hardware test plan prerequisites are reviewed.
   - Sixth follow-up (persistent VRAM owner + Pascal MMU/PTE backing, `[V]` host tests):
     - `stage_f::PreGspRuntime` now retains the discovered `FbOwner` (`prepare_owned`,
@@ -644,6 +646,22 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
       `contracts::pre_gsp_stage_f_excludes_post_display_console_range_and_fails_closed`.
       Internal display-instance/ISO/VGA-workspace reservations for Pascal EVO and live
       `AcquirePostDisplayOwnership` data on the dock remain open.
+    - Stage F hardware GPU UUID wiring (`[V]` host-tested behind `Trial\PreGspPublish`):
+      `pre_gsp_publish` now calls `complete_pre_gsp_gpu_init` instead of passing `[0; 16]`.
+      `dxgk::pre_gsp_gpu_uuid` reads the nine silicon fuse + PMC boot words through BAR0
+      (`0x2125c..0x21274`, `0x0`, `0xa00`) and calls
+      `rmapi::gpu::try_compute_gpu_uuid_from_fuses` (580.178.04 `_nv048788rm` SHA-1:
+      vendor/fab/lot0/lot1/wafer/x/y + `PMC_BOOT_0`/`PMC_BOOT_42`). Unreadable/sentinel
+      reads (`0xffff_ffff`, PRI `0xbadfXXXX` via `state_probe::is_unreadable`) return `None`
+      rather than hashing failed words; `complete_pre_gsp_gpu_init` logs `PreGspUuid` tag 1
+      `[uuid_lo, uuid_hi, 0]` (two little-endian `u64` halves) and completes GPU init with
+      the UUID, or logs tag 0 and keeps the zero placeholder so UUID/GID controls answer
+      `NOT_READY`. Both helpers are `#[inline(never)]` to keep the fuse scratch out of
+      `pre_gsp_publish`'s stack frame. Host test: miniport
+      `contracts::pre_gsp_uuid_uses_fuse_sha1_and_falls_back_on_unreadable_reads` (mock BAR0
+      -> GV100 silicon vector, GID `0x2080014a` returns the 16-byte UUID; PRI-error and
+      bus-loss reads fall back to zero and GID returns `NOT_READY`). Live fuse values/UUID
+      on the dock remain unverified; `Trial\PreGspPublish` stays host-tested only.
 - Gap: the six-client PMU ACR shadow, SEC2 runner/PMU start, VRAM owner, persistent GR
   ownership, host-mocked per-channel GR context creation, per-PDB channel TLB invalidation,
   host-tested 2 MiB large-page PTE encoding, host-tested Stage F VGA/display, WPR/VPR and
@@ -920,6 +938,17 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
   and `contracts::pre_gsp_stage_f_excludes_post_display_console_range_and_fails_closed`,
   Python gate tests, release `.sys` 872,448 bytes SHA-256
   `048f7604eea7a4935e630e63776109ebf23d4c8b8ebcf7b732531e1df1286994`, PE gate
+  `passed: true`, largest stack 1000 B, 0 SIMD, 0 errors; kernel build has only the
+  pre-existing LNK4216 linker-info warning). `Trial\PreGspStageERun`,
+  `Trial\PreGspStageE`, `Trial\PreGspPublish`, `Trial\PreGspIntr` and
+  `Trial\PreGspGrOwn` remain host-tested only and are not enabled on the dock.
+- Validation after Stage F hardware GPU UUID wiring (`[V]`,
+  `target\validate-after-pascal-uuid.log`): `tools\validate_all.ps1` with LLVM on `PATH`
+  **ALL 6/6 GATES PASSED** (fmt, clippy `-D warnings`, workspace lib 6146 passed / 164
+  ignored, miniport 528 tests incl.
+  `contracts::pre_gsp_uuid_uses_fuse_sha1_and_falls_back_on_unreadable_reads`, Python
+  gate tests, release `.sys` 873,984 bytes SHA-256
+  `16c970892b7f874c830f9053280d866414da6918e7fd0c1565814b929bfa3c4c`, PE gate
   `passed: true`, largest stack 1000 B, 0 SIMD, 0 errors; kernel build has only the
   pre-existing LNK4216 linker-info warning). `Trial\PreGspStageERun`,
   `Trial\PreGspStageE`, `Trial\PreGspPublish`, `Trial\PreGspIntr` and

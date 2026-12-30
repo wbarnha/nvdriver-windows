@@ -822,9 +822,32 @@ read-only VBIOS probes, sets `ctx.adapter.identity`, `rm_server.set_vram_total(f
 `native_preemption_for_model`, resets the interrupt vector map to zero (no GSP/DPC/engine
 interrupt is programmed), activates `ctx.pre_gsp`, logs `PreGspPub` `[1, fb_bytes, local_bytes,
 aperture_bytes]` or `[0, code, detail, 0]` (code 1 not POSTed, 2 FB owner, 3 plan; detail 1-3
-nested), and completes GPU init with a zero placeholder UUID. Any failed precondition leaves
-the adapter unpublished and StartDevice still returns `STATUS_NOT_SUPPORTED`; absent the gate
-nothing changes.
+nested), and completes GPU init with the fuse-derived hardware GPU UUID (see the next
+paragraph; zero placeholder fallback when any fuse/PMC read is unreadable). Any failed
+precondition leaves the adapter unpublished and StartDevice still returns
+`STATUS_NOT_SUPPORTED`; absent the gate nothing changes.
+
+**Hardware fuse GPU UUID wired into Stage F publication landed (`dxgk.rs`, `[V]` host-tested
+behind `Trial\PreGspPublish`):** `pre_gsp_publish` now calls `complete_pre_gsp_gpu_init`
+instead of passing `[0; 16]`. `pre_gsp_gpu_uuid` reads the nine silicon fuse + PMC boot words
+through BAR0 (`0x2125c..0x21274`, `0x0`, `0xa00`) and calls
+`nv_win_core::rmapi::gpu::try_compute_gpu_uuid_from_fuses` (the 580.178.04 `_nv048788rm`
+SHA-1 over vendor/fab/lot0/lot1/wafer/x/y + `PMC_BOOT_0`/`PMC_BOOT_42`). Any unreadable or
+sentinel read (`0xffff_ffff` or `0xbadfXXXX`, via `state_probe::is_unreadable`) returns
+`None` instead of hashing failed words. `complete_pre_gsp_gpu_init` logs `PreGspUuid` tag 1
+`[uuid_lo, uuid_hi, 0]` (the 16 UUID bytes as two little-endian `u64` halves) and completes
+GPU init with that UUID; on `None` it logs tag 0 and keeps the zero placeholder so UUID/GID
+controls answer `NOT_READY` rather than a colliding hash, while publication still succeeds.
+Both helpers are `#[inline(never)]` so the fuse scratch stays out of `pre_gsp_publish`'s
+stack frame. Host test:
+`contracts::pre_gsp_uuid_uses_fuse_sha1_and_falls_back_on_unreadable_reads` (mock BAR0 ->
+GV100 silicon vector, GID `0x2080014a` returns the 16-byte UUID; PRI-error and bus-loss
+reads fall back to zero and GID returns `NOT_READY`). Live fuse values/UUID on the dock
+remain unverified; `Trial\PreGspPublish` is still host-tested only. Validation:
+`target\validate-after-pascal-uuid.log` ALL 6/6 gates passed; workspace lib 6146
+passed / 164 ignored, miniport 528 passed, `.sys` 873,984 bytes SHA-256
+`16c970892b7f874c830f9053280d866414da6918e7fd0c1565814b929bfa3c4c`, largest stack
+1000 B, 0 SIMD.
 
 `finish_start` skips starting the GSP completion poller when `pre_gsp.published` is set (no
 `hw_exec`/`gsp_session` exists), so a successful gated publication reaches access bind and
@@ -997,7 +1020,8 @@ VGA-workspace reservations beyond the WDDM POST-display console framebuffer (the
 aperture, discovered WPR protected ranges, and BAR1-mapped POST console range are now excluded
 from the local budget and active VPR fails closed), live verification of the Pascal
 BAR1 host-aperture table owner / host-aperture DDIs
-(host-tested), and a non-zero GPU UUID; `Trial\PreGspPublish`, `Trial\PreGspGrOwn`,
+(host-tested), and live verification of the host-tested fuse-derived GPU UUID wire-up;
+`Trial\PreGspPublish`, `Trial\PreGspGrOwn`,
 `Trial\PreGspIntr`, `Trial\PreGspStageE` and `Trial\PreGspStageERun` are host-tested only and
 must not be enabled on the dock until the hardware test plan's prerequisite stages are
 reviewed.

@@ -251,7 +251,11 @@ returns `STATUS_NOT_SUPPORTED` (Code 43). Everything below M0 is planned work.
   `Pitch * Height` rounded to 64 KiB and logs `PreGspDisp`/`PreGspCons`, gated by the
   Pascal display fuse (`0x21c04`), with malformed geometry/VRAM crossings failing closed
   (`PreGspPub` code 13). Internal display-instance/ISO/VGA-workspace reservations remain
-  underived. The hardware
+  underived. Stage F publication now also reads the nine silicon fuse/PMC words through
+  BAR0 and completes GPU init with the 580.178.04 `_nv048788rm` SHA-1 hardware GPU UUID
+  (`PreGspUuid` tag 1 `[uuid_lo, uuid_hi, 0]`), falling back to the zero placeholder
+  (`PreGspUuid` tag 0, UUID/GID controls `NOT_READY`) when any read is a PRI-error or
+  bus-loss sentinel; live fuse values on the dock remain unverified. The hardware
   interrupt path is now host-mocked behind `Trial\PreGspIntr` (PTOP routes, MSI/MSI-X selection,
   GR/CE/PGRAPH/FECS/PMU decode, parked rearm, synchronized enable/mask, DPC wake event for
   the completion worker); it is not silicon-verified yet.
@@ -276,8 +280,9 @@ returns `STATUS_NOT_SUPPORTED` (Code 43). Everything below M0 is planned work.
   display-instance/ISO/Pascal-EVO VGA-workspace reservations beyond the WDDM POST-display
   console framebuffer (the VGA/display aperture, discovered WPR protected ranges and
   BAR1-mapped POST console range are now excluded from the local budget and active VPR fails
-  closed), non-zero GPU UUID, and live validation of the BAR1 host-aperture table owner /
-  host-aperture DDIs and all other Stage F paths
+  closed), live validation of the host-tested fuse-derived GPU UUID wire-up, and live
+  validation of the BAR1 host-aperture table owner / host-aperture DDIs and all other Stage
+  F paths
   (host-mocked only so far) under the hardware test plan. `Trial\PreGspStageERun`, `Trial\PreGspStageE`,
   `Trial\PreGspPublish`, `Trial\PreGspGrOwn` and `Trial\PreGspIntr` must not be enabled on the
   dock yet.

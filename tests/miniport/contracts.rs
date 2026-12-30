@@ -5058,6 +5058,76 @@ fn post_display_interface_tail_needs_version_and_extent_and_fuse_gates_discovery
 }
 
 #[test]
+fn pre_gsp_uuid_uses_fuse_sha1_and_falls_back_on_unreadable_reads() {
+    with_adapter(|ctx| {
+        let bar = nv_win_abi::wddm::PciResourceBar {
+            bar_index: 0,
+            flags: 0,
+            physical_address: 0x2000_0000,
+            size: 0x0080_0000,
+        };
+        let mut mapped = unsafe { MappedBar0::map(bar) }.expect("mock BAR0");
+        let expected = [
+            0xe0, 0x25, 0x06, 0xf1, 0x56, 0x52, 0x85, 0xf5, 0x99, 0x9e, 0x65, 0xc8, 0xe8, 0xde,
+            0xe0, 0x30,
+        ];
+        // Exact GV100 fuse + PMC boot vector from `rmapi::gpu_tests`.
+        for (offset, value) in [
+            (0x0002_125c, 0x1),
+            (0x0002_1260, 0x19),
+            (0x0002_1264, 0x1172_1089),
+            (0x0002_1268, 0x0),
+            (0x0002_126c, 0x12),
+            (0x0002_1270, 0x1fd),
+            (0x0002_1274, 0x3),
+            (0x0, 0x1400_00a1),
+            (0xa00, 0x140a_1000),
+        ] {
+            nv_win_core::gpu::MmioAccess::write32(&mut mapped, offset, value);
+        }
+        assert_eq!(pre_gsp_gpu_uuid(&mapped), Some(expected));
+
+        // A successful completion publishes the 16-byte hardware UUID through
+        // the registered identity (GID control 0x2080014a, binary format).
+        ctx.rm_server.register_gpu(0x600, 0x9000_0000).unwrap();
+        ctx.rm_server.attach_gpu();
+        complete_pre_gsp_gpu_init(&mut ctx.rm_server, &mapped);
+        let mut gid = [0u8; 268];
+        gid[4..8].copy_from_slice(&2u32.to_le_bytes());
+        assert_eq!(
+            ctx.rm_server
+                .dispatch_control_params(None, 0, 0, 0x2080_014a, &mut gid),
+            nv_win_abi::NvStatus::OK
+        );
+        assert_eq!(u32::from_le_bytes(gid[8..12].try_into().unwrap()), 16);
+        assert_eq!(&gid[12..28], &expected);
+        ctx.rm_server.unregister_gpu();
+
+        // Any PRI-error fuse read is not hashed: fallback keeps the zero
+        // placeholder, so binary GID lookup reports NOT_READY.
+        nv_win_core::gpu::MmioAccess::write32(&mut mapped, 0x0002_126c, 0xbadf_5040);
+        assert_eq!(pre_gsp_gpu_uuid(&mapped), None);
+        ctx.rm_server.register_gpu(0x600, 0x9000_0000).unwrap();
+        ctx.rm_server.attach_gpu();
+        complete_pre_gsp_gpu_init(&mut ctx.rm_server, &mapped);
+        let mut gid = [0u8; 268];
+        gid[4..8].copy_from_slice(&2u32.to_le_bytes());
+        assert_ne!(
+            ctx.rm_server
+                .dispatch_control_params(None, 0, 0, 0x2080_014a, &mut gid),
+            nv_win_abi::NvStatus::OK
+        );
+        ctx.rm_server.unregister_gpu();
+
+        // Bus-loss (all-ones) PMC read is also rejected.
+        nv_win_core::gpu::MmioAccess::write32(&mut mapped, 0x0002_126c, 0x12);
+        nv_win_core::gpu::MmioAccess::write32(&mut mapped, 0x0, u32::MAX);
+        assert_eq!(pre_gsp_gpu_uuid(&mapped), None);
+        unsafe { mapped.unmap() };
+    });
+}
+
+#[test]
 fn pre_gsp_stage_f_excludes_post_display_console_range_and_fails_closed() {
     use nv_win_core::gpu::pre_gsp::display_plan::PostDisplayInfo;
     use nv_win_core::gpu::pre_gsp::wddm_plan;

@@ -36,7 +36,14 @@ driver, certificate, or GPU state was changed.**
   `target\wddm\nvdriver_wddm.sys` is the current unsigned build. Latest build also
   adds `PreGspDisp`/`PreGspCons` logging for WDDM POST-display console discovery;
   if the dock GPU is not the POST device, `DxgkCbAcquirePostDisplayOwnership` may
-  return an empty framebuffer and no console range is subtracted.
+  return an empty framebuffer and no console range is subtracted. It also logs
+  `PreGspUuid` tag 1 `[uuid_lo, uuid_hi, 0]` after completing GPU init with the
+  hardware fuse SHA-1 UUID (tag 0 means a fuse/PMC read was unreadable and the
+  zero placeholder was kept; publication still succeeds). Validated build:
+  `.sys` 873,984 bytes SHA-256
+  `16c970892b7f874c830f9053280d866414da6918e7fd0c1565814b929bfa3c4c` (see
+  `target\validate-after-pascal-uuid.log`); re-run `tools\validate_all.ps1` at start
+  and record the current hash in `HANDOFF.md`.
 - No `NvdriverBootGuard` scheduled task or state directory exists.
 - Free space on C: ~59 GiB (enough for the ~80 MiB host-UMD package).
 

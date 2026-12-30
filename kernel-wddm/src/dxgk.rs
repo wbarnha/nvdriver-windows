@@ -4233,6 +4233,45 @@ unsafe extern "system" fn dxgk_ddi_unload() {
     unsafe { boot_registry::unpublish() };
 }
 
+/// Reads the nine silicon fuse and PMC boot words through BAR0
+/// (`0x2125c..0x21274`, `0x0`, `0xa00`) and computes the 580.178.04
+/// `_nv048788rm` hardware GPU UUID. `None` means at least one read returned a
+/// PRI error or bus-loss sentinel, or the offset did not fit BAR0; a failed
+/// read must not be hashed into a bogus UUID.
+#[inline(never)]
+pub(crate) fn pre_gsp_gpu_uuid(bar0: &impl MmioAccess) -> Option<[u8; 16]> {
+    nv_win_core::rmapi::gpu::try_compute_gpu_uuid_from_fuses(|offset| {
+        let offset = u32::try_from(offset).ok()?;
+        let value = MmioAccess::read32(bar0, offset);
+        (!nv_win_core::gpu::pre_gsp::state_probe::is_unreadable(value)).then_some(value)
+    })
+}
+
+/// Completes pre-GSP GPU init with the hardware fuse UUID, logging
+/// `PreGspUuid` tag 1 `[lo, hi, 0]` as two little-endian `u64` halves. If any
+/// fuse/PMC read is unreadable, tag 0 is logged and init keeps the prior zero
+/// placeholder so UUID controls answer `NOT_READY` instead of a hash of
+/// failed reads; publication still succeeds.
+#[inline(never)]
+pub(crate) fn complete_pre_gsp_gpu_init(rm_server: &mut RmServer, bar0: &impl MmioAccess) {
+    match pre_gsp_gpu_uuid(bar0) {
+        Some(uuid) => {
+            let lo = u64::from_le_bytes([
+                uuid[0], uuid[1], uuid[2], uuid[3], uuid[4], uuid[5], uuid[6], uuid[7],
+            ]);
+            let hi = u64::from_le_bytes([
+                uuid[8], uuid[9], uuid[10], uuid[11], uuid[12], uuid[13], uuid[14], uuid[15],
+            ]);
+            klog::record(b"PreGspUuid", 1, lo, hi, 0);
+            rm_server.complete_gpu_init(nv_win_abi::NvStatus::OK, uuid);
+        }
+        None => {
+            klog::record(b"PreGspUuid", 0, 0, 0, 0);
+            rm_server.complete_gpu_init(nv_win_abi::NvStatus::OK, [0; 16]);
+        }
+    }
+}
+
 /// Read-only display/POST framebuffer discovery for Stage F. The Pascal
 /// display fuse gates display absence; when display is fused on and the WDDM
 /// interface exposes `DxgkCbAcquirePostDisplayOwnership` (+0xd8), the callback
@@ -4489,8 +4528,7 @@ unsafe fn pre_gsp_publish(
         plan.segments.local_bytes,
         plan.segments.aperture_bytes,
     );
-    ctx.rm_server
-        .complete_gpu_init(nv_win_abi::NvStatus::OK, [0; 16]);
+    complete_pre_gsp_gpu_init(&mut ctx.rm_server, &ctx.bar0_map);
     NtStatus::SUCCESS.raw()
 }
 

@@ -6506,6 +6506,9 @@ pub fn compute_gpu_uuid_from_fuses(
 /// Returning `None` leaves `GpuFacts::uuid` zeroed so `gpu_gid_info` and
 /// `gpu_uuid_from_gpu_id` fall back to their per-`gpu_id` deterministic UUID instead
 /// of publishing a colliding hash shared across GPUs with failed fuse reads.
+/// The kernel pre-GSP Stage F publication path uses the same helper for its
+/// BAR0 reads; `None` there logs `PreGspUuid` state 0 and keeps the zero
+/// placeholder UUID (UUID controls report `NOT_READY`).
 pub fn try_compute_gpu_uuid_from_fuses<F>(mut read_word: F) -> Option<[u8; 16]>
 where
     F: FnMut(u64) -> Option<u32>,
