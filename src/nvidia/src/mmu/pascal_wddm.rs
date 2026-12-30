@@ -20,9 +20,9 @@ use crate::mmu::host_aperture;
 use crate::segments::HostAperture;
 
 /// `DXGK_GPUMMUCAPS` flags for the pre-GSP Pascal CPU path: read-only, zero
-/// PTE, explicit invalidation, cache-coherent, 64 KiB dual PTE. Large (2 MiB)
-/// pages stay disabled until the Pascal big-page encoding is derived.
-pub const CAPS_FLAGS: u32 = 0x9d;
+/// PTE, explicit invalidation, cache-coherent, 64 KiB dual PTE, and 2 MiB
+/// large pages (`LargePageSupported`).
+pub const CAPS_FLAGS: u32 = 0xdd;
 /// Pascal v2 64 KiB leaf tables hold 32 PTEs (5 index bits): 256 bytes.
 pub const LEAF_PAGE_TABLE_SIZE_64K: u32 = 0x100;
 /// 47-bit VA uses only PDE3 indices 0 (`bits 47:48` are zero).
@@ -111,8 +111,8 @@ pub enum Error {
     Bounds,
     /// A large-page update needs a placement, as on the v3 writer.
     MissingAllocation,
-    /// Encoding not derived for the pre-GSP Pascal path (2 MiB pages or
-    /// expanded dual-PDE banks).
+    /// Encoding not derived for the pre-GSP Pascal path (expanded dual-PDE
+    /// banks).
     Unsupported,
 }
 
@@ -691,6 +691,41 @@ pub fn write(
     Ok(result)
 }
 
+/// Encodes one WDDM 2 MiB large-page entry as a Pascal v2 PTE in the low half
+/// of a dual PDE0 slot (`_nv040766rm` PTE format: valid bit 0, aperture bits
+/// 2:1, address in frame<<8, read-only bit 6). The high half is cleared by
+/// the middle-level writer. A placement is required for every large mapping.
+fn large_pte(
+    entry: Entry,
+    io: &impl Tables,
+    policy: Policy,
+    allocation: Placement,
+) -> Result<u64, Error> {
+    let segment = io.segment(entry.segment());
+    let frame = segment.frame(entry).wrapping_add(policy.large_bias);
+    let phys = frame_address(frame)?;
+    let mut aperture = if segment.leaf_local {
+        LeafAperture::Video
+    } else if entry.flags & 4 != 0 {
+        LeafAperture::SystemCoherent
+    } else {
+        LeafAperture::SystemNonCoherent
+    };
+    let mut cache = segment.leaf_local;
+    if !segment.leaf_local {
+        cache = !policy.system && allocation.cache & 12 == 4;
+        if matches!(aperture, LeafAperture::SystemCoherent)
+            && !policy.system
+            && allocation.masks & 0x40 == 0
+            && allocation.flags2 & (1 << 36) == 0
+        {
+            aperture = LeafAperture::SystemNonCoherent;
+        }
+    }
+    let read_only = entry.read_only() && (!policy.relax_read_only || !allocation.has_records);
+    encode_leaf(phys, 0x20_0000, aperture, read_only, cache)
+}
+
 fn leaves(
     update: Update,
     io: &mut impl Tables,
@@ -778,7 +813,8 @@ fn middle(
     policy: Policy,
     allocation: Option<Placement>,
 ) -> Result<(), Error> {
-    // Reject large entries and invalid child addresses before touching memory.
+    // Reject invalid large entries (missing placement or bad geometry) and
+    // invalid child addresses before touching memory.
     for i in update.progress..update.count {
         let index = source_index(update, i);
         for secondary in [true, false] {
@@ -787,11 +823,9 @@ fn middle(
                 continue;
             }
             if entry.large() {
-                return Err(if allocation.is_none() {
-                    Error::MissingAllocation
-                } else {
-                    Error::Unsupported
-                });
+                let placement = allocation.ok_or(Error::MissingAllocation)?;
+                large_pte(entry, io, policy, placement)?;
+                continue;
             }
             let segment = io.segment(entry.segment());
             let frame = segment.frame(entry).wrapping_add(policy.directory_bias);
@@ -819,6 +853,15 @@ fn middle(
                     io.store(base, SPARSE_PTE);
                 } else {
                     io.store(base, SPARSE_PTE);
+                    io.store(base + 1, 0);
+                }
+                continue;
+            }
+            if entry.large() {
+                let placement = allocation.ok_or(Error::MissingAllocation)?;
+                let pte = large_pte(entry, io, policy, placement)?;
+                io.store(base, pte);
+                if !secondary {
                     io.store(base + 1, 0);
                 }
                 continue;

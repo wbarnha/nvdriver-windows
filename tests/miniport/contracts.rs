@@ -1013,6 +1013,80 @@ fn pre_gsp_cpu_page_table_updates_encode_pascal_v2_entries() {
 }
 
 #[test]
+fn pre_gsp_pascal_large_page_update_encodes_a_2m_pte_in_the_low_half() {
+    with_adapter(|ctx| {
+        publish_pre_gsp_for_test(ctx, None, 16 << 30);
+        ctx.access.bind();
+        let mut private = private_allocation([2, 2, 2]);
+        private[0x112..0x116].copy_from_slice(&0x20_0000u32.to_le_bytes());
+        let mut info = from_private(&mut private);
+        unsafe { create_allocation_record(ctx, &mut info) }.unwrap();
+        let entries = [DxgkPte {
+            flags: 0x401 | (2 << 5),
+            page_address: 0x400,
+        }];
+        let mut out = [0xaaaa_aaaa_aaaa_aaaau64; 4];
+        let mut arg: DxgkArgBuildPagingBuffer = unsafe { core::mem::zeroed() };
+        arg.operation = 11;
+        let mut system = context(ctx);
+        system.node_ordinal = nv_win_core::wddm_state::PAGING_NODE;
+        arg.h_system_context = from_mut(&mut system).cast();
+        let u = unsafe {
+            &mut *arg
+                .payload
+                .as_mut_ptr()
+                .cast::<DxgkBuildPagingUpdatePageTable>()
+        };
+        u.page_table_level = 1;
+        u.h_allocation = info.h_allocation;
+        u.page_table_address_lo = out.as_mut_ptr() as u64;
+        u.p_page_table_entries = entries.as_ptr();
+        u.num_page_table_entries = 1;
+        assert_eq!(
+            unsafe {
+                dxgk_ddi_build_paging_buffer(from_mut(ctx).cast(), from_mut(&mut arg).cast())
+            },
+            0
+        );
+        assert_eq!(arg.multipass_offset, 1);
+        // 2 MiB PTE in the low half (valid + atomic-disable + 4 MiB frame),
+        // high half invalid/zero.
+        assert_eq!(out[..2], [0x40081, 0]);
+        assert_eq!(out[2..], [0xaaaa_aaaa_aaaa_aaaa; 2]);
+
+        // Without a placement the update is refused before either bank changes.
+        u.h_allocation = null_mut();
+        out.fill(0xaaaa_aaaa_aaaa_aaaa);
+        arg.multipass_offset = 0;
+        assert_eq!(
+            unsafe {
+                dxgk_ddi_build_paging_buffer(from_mut(ctx).cast(), from_mut(&mut arg).cast())
+            },
+            NtStatus::NOT_SUPPORTED.raw()
+        );
+        assert_eq!(arg.multipass_offset, 0);
+        assert_eq!(out, [0xaaaa_aaaa_aaaa_aaaa; 4]);
+
+        // Misaligned large physical address fails closed before writing.
+        u.h_allocation = info.h_allocation;
+        let misaligned = [DxgkPte {
+            flags: entries[0].flags,
+            page_address: 0x401,
+        }];
+        u.p_page_table_entries = misaligned.as_ptr();
+        assert_eq!(
+            unsafe {
+                dxgk_ddi_build_paging_buffer(from_mut(ctx).cast(), from_mut(&mut arg).cast())
+            },
+            NtStatus::INVALID_PARAMETER.raw()
+        );
+        assert_eq!(arg.multipass_offset, 0);
+        assert_eq!(out, [0xaaaa_aaaa_aaaa_aaaa; 4]);
+        unsafe { release_allocation_record(ctx, info.h_allocation) };
+    });
+}
+
+#[test]
 fn pre_gsp_set_root_page_table_binds_channel_instances_and_destroy_releases_them() {
     use nv_win_core::gpu::MmioAccess;
     with_adapter(|ctx| {

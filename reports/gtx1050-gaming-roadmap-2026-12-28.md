@@ -164,7 +164,10 @@ returns `STATUS_NOT_SUPPORTED` (Code 43). Everything below M0 is planned work.
   `PreGspRuntime` retains the discovered `FbOwner` and reserves a 4 KiB Pascal PDE3 root-shim
   page from the driver VRAM window (plus per-context shims on `SetRootPageTable`); new
   `mmu::pascal_wddm` encodes Pascal GMMU v2 leaf/dual-PDE0/upper-PDE/root-shim entries;
-  GpuMmuCaps reports Pascal 4-level 47-bit CPU-virtual flags `0x9d`/64K leaf `0x100`;
+  GpuMmuCaps reports Pascal 4-level 47-bit CPU-virtual flags `0xdd` (including
+  2 MiB `LargePageSupported`)/64K leaf `0x100`; `UpdatePageTable` level 1 encodes large
+  entries as a v2 PTE in the low half of the dual PDE0 slot (high half zero, placement
+  required, 2 MiB alignment/range validated before writes);
   `UpdatePageTable` routes through the Pascal encoder, `SetRootPageTable` uploads the shim via
   PRAMIN, and `FlushTlb` issues the Pascal all-PDB/all-VA MMIO invalidation.
 - Pascal channel PDB binding + root-slot release landed host-tested: each context slot owns a
@@ -233,10 +236,14 @@ returns `STATUS_NOT_SUPPORTED` (Code 43). Everything below M0 is planned work.
   `CLONED_HEADER_WORDS` patch, WFI/RAMFC bind and per-PDB TLB invalidate of the channel root
   shim before enable, logging `PreGspGrCtx`, with full release on context/root teardown. WDDM
   FlushTlb targets every channel root-shim PDB attached to the requested root (all-VA
-  `0x8000_00c1`) and falls back to global `flush_all` only when no slot matches. The hardware
-  interrupt path is now host-mocked behind `Trial\PreGspIntr` (PTOP routes, MSI/MSI-X
-  selection, GR/CE/PGRAPH/FECS/PMU decode, parked rearm, synchronized enable/mask, DPC wake
-  event for the completion worker); it is not silicon-verified yet.
+  `0x8000_00c1`) and falls back to global `flush_all` only when no slot matches. Pascal
+  2 MiB large-page support is host-tested too: `CAPS_FLAGS` becomes `0xdd`
+  (`LargePageSupported`) and middle-level WDDM large entries encode a Pascal v2 PTE in the
+  low half of the dual PDE0 slot with the high half zeroed (placement required, alignment
+  and range checked before writes, secondary bank supported). The hardware interrupt path is
+  now host-mocked behind `Trial\PreGspIntr` (PTOP routes, MSI/MSI-X selection,
+  GR/CE/PGRAPH/FECS/PMU decode, parked rearm, synchronized enable/mask, DPC wake event for
+  the completion worker); it is not silicon-verified yet.
 - Pre-GSP `DxgkDdiSubmitCommand` + fence/runlist plumbing landed host-tested: published
   channels are added to runlist 0 as single-channel Pascal TSGs (`0x2270`/`0x2274`,
   `0x2284` pending poll); `SubmitCommand` writes the GPFIFO entry, rings the BAR1 USERD
@@ -253,10 +260,11 @@ returns `STATUS_NOT_SUPPORTED` (Code 43). Everything below M0 is planned work.
   ownership + per-channel cloned MAIN contexts, and the host-mocked `Trial\PreGspIntr` path
   exist; channels sit on runlist 0, complete from `GP_GET` polling or a decoded hardware
   interrupt wake, and submitted work is not expected to execute on silicon yet), per-VA
-  range TLB invalidation beyond the host-mocked per-PDB all-VA sequence, 2 MiB pages,
-  excluding WPR/display ranges from the Windows segment, non-zero GPU UUID, and live
-  validation of the BAR1 host-aperture table owner / host-aperture DDIs and all other
-  Stage F paths (host-mocked only so far) under the hardware test plan. `Trial\PreGspStageERun`, `Trial\PreGspStageE`,
+  range TLB invalidation beyond the host-mocked per-PDB all-VA sequence, WDDM large-page
+  allocation behaviour on silicon beyond the host-tested 2 MiB PTE encoding, excluding
+  WPR/display ranges from the Windows segment, non-zero GPU UUID, and live validation of the
+  BAR1 host-aperture table owner / host-aperture DDIs and all other Stage F paths
+  (host-mocked only so far) under the hardware test plan. `Trial\PreGspStageERun`, `Trial\PreGspStageE`,
   `Trial\PreGspPublish`, `Trial\PreGspGrOwn` and `Trial\PreGspIntr` must not be enabled on the
   dock yet.
 

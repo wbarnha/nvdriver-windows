@@ -282,8 +282,9 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
       `root_shim`), and drops all reservations on `unpublish`.
     - `src/nvidia/src/mmu/pascal_wddm.rs`: Pascal GMMU v2 encoder for the 47-bit 4-level
       CPU-virtual WDDM tree (leaf 4K/64K PTEs, dual PDE0 big/small halves, single upper PDEs,
-      PDE3 root shim); validates every entry before writing; flags `0x9d` (no 2 MiB big
-      pages), 64K leaf table 0x100 bytes. `fill_gpu_mmu_caps` branches on Pascal identity.
+      PDE3 root shim); validates every entry before writing; initially flags `0x9d` (no 2 MiB
+      big pages; later `0xdd` with large-page support below), 64K leaf table 0x100 bytes.
+      `fill_gpu_mmu_caps` branches on Pascal identity.
     - `kernel-wddm/src/pascal_mmu.rs`: PRAMIN 32-byte root-shim upload (`Window::write` with
       recovery) and global Pascal TLB invalidation (`0x100cb8`, `0x100cec`, `0x100cbc`, poll
       `0x100c80` space/empty). `page_table::apply` routes pre-GSP CPU updates to the Pascal
@@ -293,8 +294,9 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
     - Host tests: core `pascal_wddm` 8 tests; miniport `pascal_mmu` 2; `stage_f` owner/window
       test; `contracts` Pascal UpdatePageTable, SetRootPageTable shim, FlushTlb tests (467
       miniport tests total).
-    - Live caveat: no 2 MiB pages, no WPR/display exclusion from the Windows segment, and
-      PRAMIN/MMIO root/TLB writes are host-mocked only (channel binding/release follow below).
+    - Live caveat: 2 MiB large-page support landed later in this plan (see above), no
+      WPR/display exclusion from the Windows segment, and PRAMIN/MMIO root/TLB writes are
+      host-mocked only (channel binding/release follow below).
       Keep `Trial\PreGspPublish` disabled on the dock.
   - Seventh follow-up (Pascal channel PDB binding + root-slot release, `[V]` host tests):
     - `RootSlot` now owns a shim page plus a 4 KiB Pascal instance-block page from the
@@ -310,9 +312,9 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
       `PreGspChan` `[0, channel, instance_fb, h_context]`.
     - Host tests: core `pascal_wddm` channel instance vector (9 total), miniport `pascal_mmu`
       instance/bind tests (3), `stage_f` owner/slot reuse/release, contracts SetRoot bind +
-      DestroyContext release. Still open at that point: per-PDB targeted invalidation (landed
-      in a later follow-up below), 2 MiB pages, WPR/display exclusion, engine/FIFO/GR,
-      interrupts, BAR1 host aperture, UUID; host-mocked only.
+      DestroyContext release. Still open at that point: per-PDB targeted invalidation and
+      2 MiB large pages (both landed in later follow-ups below), WPR/display exclusion,
+      engine/FIFO/GR, interrupts, BAR1 host aperture, UUID; host-mocked only.
   - Eighth follow-up (RAMFC/GPFIFO/USERD setup + CCSR enable/disable, `[V]` host tests):
     - `src/nvidia/src/fifo/pascal_channel.rs`: Pascal RAMFC encoder/validator (USERD pointer
       `0x08`/`0x0c`, signature `0x10`, acquire `0x30`, GPFIFO base/entries `0x48`/`0x4c`,
@@ -577,12 +579,30 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
       `stage_f::flush_tlb_root_prefers_attached_channel_pdbs_and_falls_back_globally`,
       `contracts::pre_gsp_flush_tlb_targets_attached_channel_root_shim_pdb`, and updated
       GR-binding test. Per-VA range invalidation and silicon validation remain open.
+    - Pascal 2 MiB large-page encoding for WDDM CPU page tables (`[V]` host-tested):
+      `pascal_wddm::CAPS_FLAGS` becomes `0xdd` (`LargePageSupported` bit 6) and
+      `fill_gpu_mmu_caps` advertises it for Pascal while keeping
+      `leaf_page_table_size_64k = 0x100`. `pascal_wddm::write` at level Middle accepts
+      `DXGK_PTE` large entries (`0x400`) from either source bank, requires a placement
+      (`Error::MissingAllocation` when absent, as in the v3 writer), validates 2 MiB
+      alignment plus 37-bit video / 58-bit system limits before any store, and encodes one
+      Pascal v2 PTE in the low 8 bytes of the 16-byte dual PDE0 slot (valid bit0, aperture
+      bits 2:1, volatile bit3, read-only bit6, atomic-disable bit7, frame address in
+      bits 32:8/53:8) with the high 8 bytes zeroed. Secondary-bank large entries write the
+      same low-half PTE; primary zero still clears both halves; v3 `kind` tags are not used
+      (kind 0 per existing Pascal rules) and expanded dual-PDE banks remain refused. Host
+      tests: core `pascal_wddm` 14 incl.
+      `middle_large_entries_encode_pascal_2m_ptes_in_the_low_half` and `rmapi` caps 0xdd;
+      miniport 502 incl.
+      `contracts::pre_gsp_pascal_large_page_update_encodes_a_2m_pte_in_the_low_half`.
+      Silicon large-page behaviour and WDDM large-page allocation policy remain open.
 - Gap: the six-client PMU ACR shadow, SEC2 runner/PMU start, VRAM owner, persistent GR
-  ownership, host-mocked per-channel GR context creation, per-PDB channel TLB invalidation
-  and interrupt path are staged/wired offline, but live hardware readiness still needs
-  exclusive framebuffer ownership/display reservation policy, kernel DMA/IOMMU +
-  BAR2/PRAMIN ownership, and hardware verification of the GP107
-  PTOP/SEC2/PMU/GR/interrupt sequences and per-channel GR context binding.
+  ownership, host-mocked per-channel GR context creation, per-PDB channel TLB invalidation,
+  host-tested 2 MiB large-page PTE encoding and interrupt path are staged/wired offline, but
+  live hardware readiness still needs exclusive framebuffer ownership/display reservation
+  policy, kernel DMA/IOMMU + BAR2/PRAMIN ownership, and hardware verification of the GP107
+  PTOP/SEC2/PMU/GR/interrupt sequences, per-channel GR context binding and large-page
+  allocation behaviour.
 - Validation after Stage B (`[V]`, `target\validate-after-stageb-final.log`):
   `tools\validate_all.ps1` with LLVM on `PATH` **ALL 6/6 GATES PASSED** (fmt, clippy
   `-D warnings`, workspace + miniport 443 tests + Python gate tests, release `.sys`
@@ -812,6 +832,18 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
   updated GR-binding flush assertions, Python gate tests, release `.sys`
   857,600 bytes SHA-256
   `42477062b3e5768417ccafe509e58ad0f009111939fcadbeeb5f18949c236638`, PE gate
+  `passed: true`, largest stack 888 B, 0 SIMD, 0 errors; kernel build has only
+  the pre-existing LNK4216 linker-info warning). `Trial\PreGspStageERun`,
+  `Trial\PreGspStageE`, `Trial\PreGspPublish`, `Trial\PreGspIntr` and
+  `Trial\PreGspGrOwn` remain host-tested only and are not enabled on the dock.
+- Validation after Pascal 2 MiB large-page WDDM encoding (`[V]`,
+  `target\validate-after-pascal-2m-pages.log`): `tools\validate_all.ps1` with
+  LLVM on `PATH` **ALL 6/6 GATES PASSED** (fmt, clippy `-D warnings`, workspace
+  lib 6142 passed / 164 ignored incl. `pascal_wddm` 14 and `rmapi` caps 0xdd,
+  miniport 502 tests incl.
+  `contracts::pre_gsp_pascal_large_page_update_encodes_a_2m_pte_in_the_low_half`,
+  Python gate tests, release `.sys` 858,112 bytes SHA-256
+  `74065fcd7538ec631a9bcf0561983b1bf8708379cc3a21ce6866689c81696018`, PE gate
   `passed: true`, largest stack 888 B, 0 SIMD, 0 errors; kernel build has only
   the pre-existing LNK4216 linker-info warning). `Trial\PreGspStageERun`,
   `Trial\PreGspStageE`, `Trial\PreGspPublish`, `Trial\PreGspIntr` and
