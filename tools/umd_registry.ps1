@@ -396,12 +396,29 @@ function Get-NvDisplayClassKeyName {
     return $null
 }
 
-# The only path from install_driver.ps1 to the registry. Writes the UMD contract to the class key
-# of each bound adapter that is verified to run the package just installed: the device reports
-# that published INF and driver version and names its class key itself, and the key records the
-# same INF and version. Every other key is left alone, including keys of absent GPUs, other
-# packages and other vendors. Returns one row per bound adapter (Name, InstanceId, Key, Wired,
-# Reason, Names), or nothing when Test-NvUmdWiringAllowed refuses.
+# The display class subkey ('NNNN') a device instance names in its Enum\<InstanceId>\Driver value
+# when DEVPKEY_Device_Driver was not available (for example the CIM probe path); $null for
+# anything else. Reads only that device's own key.
+function Get-NvEnumClassKeyName {
+    [CmdletBinding()]
+    param([AllowNull()][AllowEmptyString()][string]$InstanceId)
+
+    if ([string]::IsNullOrWhiteSpace($InstanceId)) { return $null }
+    $path = "HKLM:\SYSTEM\CurrentControlSet\Enum\$($InstanceId.Trim())"
+    $props = Get-ItemProperty -LiteralPath $path -Name Driver -ErrorAction SilentlyContinue
+    if ($null -eq $props) { return $null }
+    return Get-NvDisplayClassKeyName -DriverKey "$($props.Driver)"
+}
+
+# The only path from install_driver.ps1 to the registry. Writes the UMD contract to the exact
+# display class key of each bound adapter verified to run the package just installed: the
+# device reports that published INF and driver version, its class key comes from its own
+# DEVPKEY_Device_Driver (or its Enum\<InstanceId>\Driver mapping when that property is absent),
+# and every intended destination is validated before any key is written. If any intended
+# adapter's destination is missing, ambiguous or not the installed nvdriver package, no intended
+# key is modified. Every other key is left alone, including keys of absent GPUs, other packages
+# and other vendors. Returns one row per bound adapter (Name, InstanceId, Key, Wired, Reason,
+# Names), or nothing when Test-NvUmdWiringAllowed refuses.
 function Set-NvAdapterUmdPaths {
     [CmdletBinding()]
     param(
@@ -413,39 +430,87 @@ function Set-NvAdapterUmdPaths {
 
     if (-not (Test-NvUmdWiringAllowed -InstallState $InstallState)) { return }
     $classRoot = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}'
-    $devices = @($InstallState.BoundDevices)
-    $keys = @($devices | ForEach-Object { "$(Get-NvDisplayClassKeyName -DriverKey $_.DriverKey)" })
-    for ($i = 0; $i -lt $devices.Count; $i++) {
-        $dev = $devices[$i]
-        $key = $keys[$i]
-        $reason = $null
-        if (-not $PublishedInf -or -not $PackageVersion) {
-            $reason = 'the installed package has no known published name and driver version'
-        } elseif ("$($dev.InfName)" -ine $PublishedInf -or "$($dev.DriverVersion)" -ne $PackageVersion) {
-            $reason = "not verified on $PublishedInf version $PackageVersion (reports INF '$($dev.InfName)', version '$($dev.DriverVersion)')"
-        } elseif (-not $key) {
-            $reason = "the device names no display class key ('$($dev.DriverKey)')"
-        } elseif (@($keys | Where-Object { $_ -eq $key }).Count -gt 1) {
-            $reason = "class key $key is named by more than one adapter"
-        } else {
-            $props = Get-ItemProperty -Path "$classRoot\$key" -ErrorAction SilentlyContinue
-            if ("$($props.InfPath)" -ine $PublishedInf -or "$($props.DriverVersion)" -ne $PackageVersion) {
-                $reason = "class key $key records INF '$($props.InfPath)', version '$($props.DriverVersion)'"
-            }
-        }
-        $names = @()
-        if (-not $reason) {
-            # Direct3D, Vulkan, OpenGL and OpenCL for 64- and 32-bit clients, all from the same
-            # package; stale paths left on the key by an earlier package are removed.
-            $names = @(Set-NvUmdRegistryValues -KeyPath "$classRoot\$key" -UmdDir $UmdDir | ForEach-Object Name)
-        }
-        [pscustomobject]@{
+    $devices = @($InstallState.BoundDevices | Where-Object { $null -ne $_ })
+    $rows = @()
+    foreach ($dev in $devices) {
+        $rows += [pscustomobject]@{
             Name       = $dev.Name
             InstanceId = $dev.InstanceId
-            Key        = $key
-            Wired      = -not $reason
-            Reason     = $reason
-            Names      = $names
+            Key        = $null
+            Wired      = $false
+            Reason     = $null
+            Names      = @()
         }
     }
+    if ($rows.Count -eq 0) { return }
+
+    $packageKnown = (-not [string]::IsNullOrWhiteSpace("$PublishedInf")) -and
+        (-not [string]::IsNullOrWhiteSpace("$PackageVersion"))
+    $candidates = @()
+    for ($i = 0; $i -lt $devices.Count; $i++) {
+        $dev = $devices[$i]
+        $row = $rows[$i]
+        $driverKey = "$($dev.DriverKey)"
+        if ([string]::IsNullOrWhiteSpace($driverKey)) {
+            $key = Get-NvEnumClassKeyName -InstanceId "$($dev.InstanceId)"
+        } else {
+            $key = Get-NvDisplayClassKeyName -DriverKey $driverKey
+        }
+        $row.Key = $key
+        if (-not $packageKnown) {
+            $row.Reason = 'the installed package has no known published name and driver version'
+            continue
+        }
+        if ("$($dev.InfName)" -ine "$PublishedInf" -or "$($dev.DriverVersion)" -ne "$PackageVersion") {
+            $row.Reason = "not verified on $PublishedInf version $PackageVersion (reports INF '$($dev.InfName)', version '$($dev.DriverVersion)')"
+            continue
+        }
+        $candidates += [pscustomobject]@{ Index = $i; Device = $dev; Row = $row; Key = $key }
+    }
+
+    $keyCounts = @{}
+    foreach ($row in $rows) {
+        if ($row.Key) { $keyCounts[$row.Key] = 1 + [int]$keyCounts[$row.Key] }
+    }
+    $blockedReason = $null
+    foreach ($candidate in $candidates) {
+        $row = $candidate.Row
+        $key = $candidate.Key
+        $reason = $null
+        if (-not $key) {
+            $reason = "the device names no display class key ('$($candidate.Device.DriverKey)') and its Enum mapping is missing"
+        } elseif ($keyCounts[$key] -gt 1) {
+            $reason = "class key $key is named by more than one adapter"
+        } else {
+            $props = Get-ItemProperty -LiteralPath "$classRoot\$key" -ErrorAction SilentlyContinue
+            if ($null -eq $props) {
+                $reason = "class key $key is missing"
+            } elseif ("$($props.InfPath)" -ine "$PublishedInf" -or "$($props.DriverVersion)" -ne "$PackageVersion") {
+                $reason = "class key $key records INF '$($props.InfPath)', version '$($props.DriverVersion)'"
+            } elseif ("$($props.ProviderName) $($props.DriverDesc)" -notmatch '(?i)nvdriver') {
+                $reason = "class key $key is not an nvdriver adapter"
+            }
+        }
+        if ($reason) {
+            $row.Reason = $reason
+            if (-not $blockedReason) { $blockedReason = $reason }
+        }
+    }
+    if ($blockedReason) {
+        # Validate every intended destination before writing any of them.
+        foreach ($candidate in $candidates) {
+            if (-not $candidate.Row.Reason) { $candidate.Row.Reason = $blockedReason }
+        }
+        return $rows
+    }
+    foreach ($candidate in $candidates) {
+        $row = $candidate.Row
+        # Direct3D, Vulkan, OpenGL and OpenCL for 64- and 32-bit clients, all from the same
+        # package; stale paths left on the key by an earlier package are removed.
+        $names = @(Set-NvUmdRegistryValues -KeyPath "$classRoot\$($candidate.Key)" -UmdDir $UmdDir | ForEach-Object Name)
+        $row.Wired = $true
+        $row.Reason = $null
+        $row.Names = $names
+    }
+    return $rows
 }

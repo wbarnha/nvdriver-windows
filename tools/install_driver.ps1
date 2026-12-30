@@ -272,7 +272,8 @@ $probeBoundDevices = {
                     ProblemCode   = [int]$dev.ConfigManagerErrorCode
                     InfName       = "$($signed.InfName)"
                     DriverVersion = "$($signed.DriverVersion)"
-                    # CIM does not report it, so this path wires no class key.
+                    # CIM does not report DEVPKEY_Device_Driver; Set-NvAdapterUmdPaths
+                    # resolves it through Enum\<InstanceId>\Driver when available.
                     DriverKey     = ''
                 }
             }
@@ -335,8 +336,9 @@ if ($installState.Outcome -eq 'ExpectedCode43') {
 
 # Wire the local DriverStore UMD paths (Direct3D / Vulkan / OpenGL / OpenCL, 64- and 32-bit)
 # when stock NVIDIA user-mode libraries exist. Set-NvAdapterUmdPaths writes only after every
-# bound GPU started cleanly or waits for a restart, and only the class keys of adapters verified
-# to be on this package, so a failed, Code 43 or unidentified install leaves them untouched.
+# bound GPU started cleanly or waits for a restart, resolves each verified adapter's exact
+# class key from the device instance (DEVPKEY_Device_Driver or Enum mapping), validates every
+# intended destination before writing, and leaves unrelated or stale keys untouched.
 # A machine-local package already names its matching UMD branch in the INF: reuse that
 # directory rather than another version from the DriverStore, so every path comes from one
 # package and stale paths left on the reused class key by an earlier package are cleared.

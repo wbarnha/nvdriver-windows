@@ -285,23 +285,34 @@ Assert-Eq $script:sleeps 0 'wait-expected-code43-sleeps'
 # be written are recorded, nothing is written.
 & {
     $root = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}'
+    $enumRoot = 'HKLM:\SYSTEM\CurrentControlSet\Enum'
     $guid = '{4d36e968-e325-11ce-bfc1-08002be10318}'
     $classKeys = @{
-        '0000' = @{ InfPath = 'oem12.inf'; DriverVersion = '2.0.0.2'; ProviderName = 'nvdriver-windows' }  # installed package
-        '0001' = @{ InfPath = 'oem12.inf'; DriverVersion = '2.0.0.2'; ProviderName = 'nvdriver-windows' }  # installed package
-        '0002' = @{ InfPath = 'oem11.inf'; DriverVersion = '2.0.0.1'; ProviderName = 'nvdriver-windows' }  # older package
-        '0003' = @{ InfPath = 'oem9.inf';  DriverVersion = '1.0.0.0'; ProviderName = 'nvdriver-windows' }  # stale, GPU gone
-        '0004' = @{ InfPath = 'oem3.inf';  DriverVersion = '30.0.0.1'; ProviderName = 'Other vendor' }
-        '0005' = @{ InfPath = 'oem12.inf'; DriverVersion = '2.0.0.2'; ProviderName = 'nvdriver-windows' }  # same package, GPU gone
+        '0000' = @{ InfPath = 'oem12.inf'; DriverVersion = '2.0.0.2'; ProviderName = 'nvdriver-windows'; DriverDesc = 'NVIDIA GPU' }  # installed package
+        '0001' = @{ InfPath = 'oem12.inf'; DriverVersion = '2.0.0.2'; ProviderName = 'nvdriver-windows'; DriverDesc = 'NVIDIA GPU' }  # installed package
+        '0002' = @{ InfPath = 'oem11.inf'; DriverVersion = '2.0.0.1'; ProviderName = 'nvdriver-windows'; DriverDesc = 'NVIDIA GPU' }  # older package
+        '0003' = @{ InfPath = 'oem9.inf';  DriverVersion = '1.0.0.0'; ProviderName = 'nvdriver-windows'; DriverDesc = 'NVIDIA GPU' }  # stale, GPU gone
+        '0004' = @{ InfPath = 'oem3.inf';  DriverVersion = '30.0.0.1'; ProviderName = 'Other vendor'; DriverDesc = 'Other GPU' }
+        '0005' = @{ InfPath = 'oem12.inf'; DriverVersion = '2.0.0.2'; ProviderName = 'nvdriver-windows'; DriverDesc = 'NVIDIA GPU' }  # same package, GPU gone
     }
-    function Get-ChildItem {
-        [CmdletBinding()] param([Parameter(Position = 0)]$Path)
-        foreach ($name in $classKeys.Keys) { [pscustomobject]@{ PSChildName = $name; PSPath = "$root\$name" } }
-    }
+    $enumKeys = @{}
     function Get-ItemProperty {
-        [CmdletBinding()] param([Parameter(Position = 0)]$Path)
-        $name = "$Path".Substring("$Path".Length - 4)
-        if ("$Path" -eq "$root\$name" -and $classKeys.ContainsKey($name)) { [pscustomobject]$classKeys[$name] }
+        [CmdletBinding()] param(
+            [Parameter(Position = 0)][string]$Path,
+            [string]$LiteralPath,
+            [string]$Name
+        )
+        $p = if ($LiteralPath) { $LiteralPath } else { $Path }
+        if ($p.StartsWith("$enumRoot\")) {
+            $id = $p.Substring($enumRoot.Length + 1)
+            if ($enumKeys.ContainsKey($id)) { return [pscustomobject]@{ Driver = $enumKeys[$id] } }
+            return $null
+        }
+        if ($p.StartsWith("$root\")) {
+            $name = $p.Substring($root.Length + 1)
+            if ($classKeys.ContainsKey($name)) { return [pscustomobject]$classKeys[$name] }
+        }
+        return $null
     }
     $writes = [System.Collections.ArrayList]::new()
     function Set-NvUmdRegistryValues {
@@ -314,10 +325,12 @@ Assert-Eq $script:sleeps 0 'wait-expected-code43-sleeps'
 
     function New-WiringGpu {
         param([int]$Code = 0, [string]$Inf = 'oem12.inf', [string]$Version = '2.0.0.2', [string]$Key = '0000',
-              [string]$Status = '', [string]$Name = 'NVIDIA GeForce GTX 1050', [string]$DriverKey)
+              [string]$Status = '', [string]$Name = 'NVIDIA GeForce GTX 1050', [string]$DriverKey,
+              [string]$InstanceId = '')
         if (-not $Status) { $Status = if ($Code) { 'Error' } else { 'OK' } }
         if (-not $PSBoundParameters.ContainsKey('DriverKey')) { $DriverKey = "$guid\$Key" }
-        [pscustomobject]@{ Name = $Name; InstanceId = "PCI\VEN_10DE&DEV_1C8D\$Key$Code$Inf"; Status = $Status
+        if (-not $InstanceId) { $InstanceId = "PCI\VEN_10DE&DEV_1C8D\$Key$Code$Inf" }
+        [pscustomobject]@{ Name = $Name; InstanceId = $InstanceId; Status = $Status
                            ProblemCode = $Code; InfName = $Inf; DriverVersion = $Version; DriverKey = $DriverKey }
     }
     function Assert-Wiring {
@@ -366,9 +379,10 @@ Assert-Eq $script:sleeps 0 'wait-expected-code43-sleeps'
     Assert-Wiring 'version-unknown' @($ok) @() -Version ''
     # Duplicate descriptions change nothing: the device instance names its own key.
     Assert-Wiring 'duplicate-names' @((New-WiringGpu -Key '0002' -Inf 'oem11.inf' -Version '2.0.0.1'), (New-WiringGpu -Key '0001')) @('0001')
-    # Missing, foreign and ambiguous mappings write nothing for that adapter.
-    Assert-Wiring 'no-driver-key' @($ok, (New-WiringGpu -DriverKey '')) @('0000')
-    Assert-Wiring 'other-class-key' @($ok, (New-WiringGpu -DriverKey '{4d36e96c-e325-11ce-bfc1-08002be10318}\0001')) @('0000')
+    # Missing, foreign, stale and ambiguous mappings block every intended write
+    # because all intended destinations are validated before any key changes.
+    Assert-Wiring 'no-driver-key' @($ok, (New-WiringGpu -DriverKey '')) @()
+    Assert-Wiring 'other-class-key' @($ok, (New-WiringGpu -DriverKey '{4d36e96c-e325-11ce-bfc1-08002be10318}\0001')) @()
     Assert-Wiring 'missing-class-key' @(New-WiringGpu -Key '0009') @()
     Assert-Wiring 'key-records-other-package' @(New-WiringGpu -Key '0002') @()
     Assert-Wiring 'ambiguous-key' @($ok, (New-WiringGpu)) @()
@@ -376,8 +390,59 @@ Assert-Eq $script:sleeps 0 'wait-expected-code43-sleeps'
     $writes.Clear()
     $rows = @(Set-NvAdapterUmdPaths -InstallState (Test-NvDriverInstallState -BoundDevices @($ok, (New-WiringGpu -DriverKey '')) -PnpExit 0) `
         -PublishedInf 'oem12.inf' -PackageVersion '2.0.0.2' -UmdDir 'mock:\umd')
-    Assert-Eq $rows[1].Reason "the device names no display class key ('')" 'wiring-skip-reason'
+    Assert-Eq ($writes -join ',') '' 'wiring-blocked-all-writes'
+    Assert-Eq $rows[1].Wired $false 'wiring-blocked-row'
     Assert-Eq $rows[1].InstanceId (New-WiringGpu -DriverKey '').InstanceId 'wiring-skip-id'
+    Assert-Eq ([string]::IsNullOrEmpty($rows[1].Reason)) $false 'wiring-blocked-reason'
+
+    # Enum\<InstanceId>\Driver fallback (the CIM probe shape) resolves the exact key.
+    $enumOk = New-WiringGpu -DriverKey '' -InstanceId 'PCI\E'
+    $enumKeys['PCI\E'] = "$guid\0001"
+    $writes.Clear()
+    $rows = @(Set-NvAdapterUmdPaths -InstallState (Test-NvDriverInstallState -BoundDevices @($enumOk) -PnpExit 0) `
+        -PublishedInf 'oem12.inf' -PackageVersion '2.0.0.2' -UmdDir 'mock:\umd')
+    Assert-Eq ($writes -join ',') "$root\0001" 'wiring-enum-fallback'
+    Assert-Eq $rows[0].Wired $true 'wiring-enum-fallback-row'
+    Assert-Eq $rows[0].Key '0001' 'wiring-enum-fallback-key'
+
+    # The Enum mapping is exact: another class GUID, a stale class key or a
+    # foreign provider blocks every intended write.
+    $enumKeys['PCI\E'] = '{4d36e96c-e325-11ce-bfc1-08002be10318}\0001'
+    $writes.Clear()
+    $null = Set-NvAdapterUmdPaths -InstallState (Test-NvDriverInstallState -BoundDevices @($enumOk) -PnpExit 0) `
+        -PublishedInf 'oem12.inf' -PackageVersion '2.0.0.2' -UmdDir 'mock:\umd'
+    Assert-Eq ($writes -join ',') '' 'wiring-enum-wrong-class'
+    $enumKeys['PCI\E'] = "$guid\0003"
+    $writes.Clear()
+    $null = Set-NvAdapterUmdPaths -InstallState (Test-NvDriverInstallState -BoundDevices @($enumOk) -PnpExit 0) `
+        -PublishedInf 'oem12.inf' -PackageVersion '2.0.0.2' -UmdDir 'mock:\umd'
+    Assert-Eq ($writes -join ',') '' 'wiring-enum-stale-key'
+    $enumKeys.Clear()
+    $enumKeys['PCI\E'] = "$guid\0004"
+    $writes.Clear()
+    $null = Set-NvAdapterUmdPaths -InstallState (Test-NvDriverInstallState -BoundDevices @($enumOk) -PnpExit 0) `
+        -PublishedInf 'oem12.inf' -PackageVersion '2.0.0.2' -UmdDir 'mock:\umd'
+    Assert-Eq ($writes -join ',') '' 'wiring-enum-foreign-provider'
+    $enumKeys.Clear()
+
+    # Two intended GPUs where one destination is stale or missing write nothing,
+    # while one not on the installed package is skipped without blocking.
+    $enumKeys['PCI\B'] = "$guid\0003"
+    $enumKeys['PCI\A'] = "$guid\0000"
+    $a = New-WiringGpu -DriverKey '' -InstanceId 'PCI\A'
+    $b = New-WiringGpu -DriverKey '' -InstanceId 'PCI\B'
+    $writes.Clear()
+    $null = Set-NvAdapterUmdPaths -InstallState (Test-NvDriverInstallState -BoundDevices @($a, $b) -PnpExit 0) `
+        -PublishedInf 'oem12.inf' -PackageVersion '2.0.0.2' -UmdDir 'mock:\umd'
+    Assert-Eq ($writes -join ',') '' 'wiring-stale-blocks-all'
+    $enumKeys.Clear()
+    $enumKeys['PCI\A'] = "$guid\0000"
+    $other = New-WiringGpu -InstanceId 'PCI\B' -Inf 'oem11.inf' -Version '2.0.0.1' -DriverKey ''
+    $writes.Clear()
+    $null = Set-NvAdapterUmdPaths -InstallState (Test-NvDriverInstallState -BoundDevices @($a, $other) -PnpExit 0) `
+        -PublishedInf 'oem12.inf' -PackageVersion '2.0.0.2' -UmdDir 'mock:\umd'
+    Assert-Eq ($writes -join ',') "$root\0000" 'wiring-other-package-does-not-block'
+    $enumKeys.Clear()
 
     # 28. Only '{display class guid}\NNNN' is a display class key name.
     Assert-Eq (Get-NvDisplayClassKeyName -DriverKey "$guid\0007") '0007' 'class-key'
@@ -427,4 +492,4 @@ foreach ($name in 'Set-NvUmdRegistryValues', 'Set-ItemProperty', 'New-ItemProper
     Assert-Eq ($commands -contains $name) $false "installer-no-direct-$name"
 }
 
-Write-Host 'PASS install_driver bind/start, retry, package-binding, expected-Code43, UMD-wiring and absent-GPU tests (30 cases)'
+Write-Host 'PASS install_driver bind/start, retry, package-binding, expected-Code43, UMD-wiring and absent-GPU tests (37 cases)'
