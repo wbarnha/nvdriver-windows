@@ -4971,8 +4971,8 @@ unsafe extern "system" fn acquire_post_probe(
             pitch: 7680,
             color_format: 22,
             physical_address: 0x5000_0000 + 0x0100_0000,
-            target_id: 0,
-            acpi_id: 0,
+            target_id: 0x1100,
+            acpi_id: 0x8001_0400,
         };
     }
     0
@@ -5023,6 +5023,7 @@ fn post_display_interface_tail_needs_version_and_extent_and_fuse_gates_discovery
             (1920, 1080, 7680, 22)
         );
         assert_eq!(info.physical_address, 0x5000_0000 + 0x0100_0000);
+        assert_eq!((info.target_id, info.acpi_id), (0x1100, 0x8001_0400));
 
         // Display fused off: callback is not called and no console range exists.
         nv_win_core::gpu::MmioAccess::write32(
@@ -5032,7 +5033,7 @@ fn post_display_interface_tail_needs_version_and_extent_and_fuse_gates_discovery
         );
         ctx.acquire_post_display = Some(acquire_post_fail_probe);
         assert_eq!(unsafe { pre_gsp_post_display(ctx) }, Ok(false));
-        assert!(ctx.post_display.absent());
+        assert_eq!(ctx.post_display, DxgkDisplayInformation::default());
 
         // Unreadable fuse fails closed.
         nv_win_core::gpu::MmioAccess::write32(
@@ -5052,7 +5053,161 @@ fn post_display_interface_tail_needs_version_and_extent_and_fuse_gates_discovery
             0,
         );
         assert_eq!(unsafe { pre_gsp_post_display(ctx) }, Ok(true));
-        assert!(ctx.post_display.absent());
+        assert_eq!(ctx.post_display, DxgkDisplayInformation::default());
+        unsafe { ctx.bar0_map.unmap() };
+    });
+}
+
+/// The release output between guard bytes, as Dxgkrnl's stack allocation would
+/// have neighbours. The old handler cleared `0x28` bytes of a `0x20` structure.
+#[repr(C)]
+struct GuardedDisplay {
+    before: [u8; 0x20],
+    info: DxgkDisplayInformation,
+    after: [u8; 0x20],
+}
+
+const DISPLAY_SENTINEL: DxgkDisplayInformation = DxgkDisplayInformation {
+    width: 0xa5a5_a5a5,
+    height: 0xa5a5_a5a5,
+    pitch: 0xa5a5_a5a5,
+    color_format: 0xa5a5_a5a5,
+    physical_address: 0xa5a5_a5a5_a5a5_a5a5,
+    target_id: 0xa5a5_a5a5,
+    acpi_id: 0xa5a5_a5a5,
+};
+
+fn release_post_display(
+    ctx: &mut WddmAdapterContext,
+    target_id: u32,
+) -> (NtStatusRaw, DxgkDisplayInformation) {
+    let mut out = GuardedDisplay {
+        before: [0xa5; 0x20],
+        info: DISPLAY_SENTINEL,
+        after: [0xa5; 0x20],
+    };
+    let status = unsafe {
+        dxgk_ddi_stop_device_and_release_post_display_ownership(
+            from_mut(ctx).cast(),
+            target_id,
+            &raw mut out.info,
+        )
+    };
+    assert_eq!((out.before, out.after), ([0xa5; 0x20], [0xa5; 0x20]));
+    (status, out.info)
+}
+
+const POST_MODE: DxgkDisplayInformation = DxgkDisplayInformation {
+    width: 1920,
+    height: 1080,
+    pitch: 7680,
+    color_format: 22,
+    physical_address: 0x5100_0000,
+    target_id: 0x1100,
+    acpi_id: 0x8001_0400,
+};
+
+#[test]
+fn post_display_release_returns_exactly_the_acquired_display() {
+    with_adapter(|ctx| {
+        ctx.post_display = POST_MODE;
+        assert_eq!(release_post_display(ctx, 0x2200), (0, POST_MODE));
+        // Ownership is handed back once: a second call has nothing to return.
+        assert_eq!(
+            release_post_display(ctx, 0x2200),
+            (NtStatus::NOT_SUPPORTED.raw(), DISPLAY_SENTINEL)
+        );
+    });
+    // After a boot the system has no target or ACPI identifier yet. The
+    // target comes from the release call; an absent ACPI identifier stays 0.
+    with_adapter(|ctx| {
+        ctx.post_display = DxgkDisplayInformation {
+            target_id: u32::MAX,
+            acpi_id: 0,
+            ..POST_MODE
+        };
+        let expected = DxgkDisplayInformation {
+            target_id: 0x2200,
+            acpi_id: 0,
+            ..POST_MODE
+        };
+        assert_eq!(release_post_display(ctx, 0x2200), (0, expected));
+    });
+}
+
+#[test]
+fn post_display_release_without_valid_display_refuses_before_stopping() {
+    let refused = [
+        DxgkDisplayInformation::default(),
+        // Width 0: the system reported no POST display.
+        DxgkDisplayInformation {
+            target_id: u32::MAX,
+            ..DxgkDisplayInformation::default()
+        },
+        DxgkDisplayInformation {
+            width: 0,
+            ..POST_MODE
+        },
+        DxgkDisplayInformation {
+            pitch: 0,
+            ..POST_MODE
+        },
+        DxgkDisplayInformation {
+            physical_address: 0,
+            ..POST_MODE
+        },
+        // D3DDDIFMT_R8G8B8 may not be handed back.
+        DxgkDisplayInformation {
+            color_format: 20,
+            ..POST_MODE
+        },
+    ];
+    for info in refused {
+        with_adapter(|ctx| {
+            ctx.post_display = info;
+            ctx.fb_bytes = 0x1234_0000;
+            assert_eq!(
+                release_post_display(ctx, 0x1100),
+                (NtStatus::NOT_SUPPORTED.raw(), DISPLAY_SENTINEL)
+            );
+            // Dxgkrnl calls StopDevice after a failure: nothing is torn down.
+            assert_eq!(ctx.fb_bytes, 0x1234_0000);
+        });
+    }
+    with_adapter(|ctx| {
+        ctx.post_display = POST_MODE;
+        ctx.surprise_removed.store(true, Ordering::Release);
+        assert_eq!(
+            release_post_display(ctx, 0x1100),
+            (NtStatus::NOT_SUPPORTED.raw(), DISPLAY_SENTINEL)
+        );
+        ctx.surprise_removed.store(false, Ordering::Release);
+        let null = unsafe {
+            dxgk_ddi_stop_device_and_release_post_display_ownership(
+                from_mut(ctx).cast(),
+                0x1100,
+                null_mut(),
+            )
+        };
+        assert_eq!(null, NtStatus::INVALID_PARAMETER.raw());
+        assert_eq!(ctx.post_display, POST_MODE);
+    });
+}
+
+#[test]
+fn post_display_release_fails_when_the_device_cannot_stop() {
+    use nv_win_core::gpu::MmioAccess;
+    with_adapter(|ctx| {
+        pre_gsp_running_context(ctx);
+        ctx.post_display = POST_MODE;
+        // The runlist update never leaves the pending state.
+        MmioAccess::write32(&mut ctx.bar0_map, 0x2284, 0x0010_0000);
+        assert_eq!(
+            release_post_display(ctx, 0x1100),
+            (NtStatus::UNSUCCESSFUL.raw(), DISPLAY_SENTINEL)
+        );
+        // Kept for the retry.
+        assert_eq!(ctx.post_display, POST_MODE);
         unsafe { ctx.bar0_map.unmap() };
     });
 }

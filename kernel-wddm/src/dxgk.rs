@@ -316,7 +316,7 @@ const _: () = {
 /// WDDM `DXGK_DISPLAY_INFORMATION` x64 layout (`0x20` bytes). Used by
 /// `DxgkCbAcquirePostDisplayOwnership` to describe the POST framebuffer.
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DxgkDisplayInformation {
     pub width: u32,
     pub height: u32,
@@ -328,10 +328,52 @@ pub struct DxgkDisplayInformation {
 }
 const _: () = {
     assert!(size_of::<DxgkDisplayInformation>() == 0x20);
+    assert!(offset_of!(DxgkDisplayInformation, width) == 0x00);
+    assert!(offset_of!(DxgkDisplayInformation, height) == 0x04);
+    assert!(offset_of!(DxgkDisplayInformation, pitch) == 0x08);
+    assert!(offset_of!(DxgkDisplayInformation, color_format) == 0x0c);
     assert!(offset_of!(DxgkDisplayInformation, physical_address) == 0x10);
     assert!(offset_of!(DxgkDisplayInformation, target_id) == 0x18);
     assert!(offset_of!(DxgkDisplayInformation, acpi_id) == 0x1c);
 };
+
+impl DxgkDisplayInformation {
+    /// `D3DDDI_ID_UNINITIALIZED`: the usual `TargetId` after a system boot.
+    const TARGET_UNINITIALIZED: u32 = u32::MAX;
+    /// `D3DDDIFMT_A8R8G8B8` and `D3DDDIFMT_X8R8G8B8`, the only two formats a
+    /// driver may hand back when it releases the POST display.
+    const RELEASE_FORMATS: [u32; 2] = [21, 22];
+
+    fn geometry(&self) -> nv_win_core::gpu::pre_gsp::display_plan::PostDisplayInfo {
+        nv_win_core::gpu::pre_gsp::display_plan::PostDisplayInfo {
+            width: self.width,
+            height: self.height,
+            pitch: self.pitch,
+            color_format: self.color_format,
+            physical_address: self.physical_address,
+        }
+    }
+
+    /// What the driver returns when it releases the display it acquired, or
+    /// `None` when it holds no display information it could truthfully return.
+    /// The driver never changes the POST mode, so the acquired mode is still
+    /// the current one. A `TargetId` the system never initialized is replaced
+    /// by the target the system names in the release call.
+    fn released(&self, target_id: u32) -> Option<Self> {
+        let scanned_out = matches!(self.geometry().reservation_bytes(), Ok(bytes) if bytes != 0);
+        if !scanned_out || !Self::RELEASE_FORMATS.contains(&self.color_format) {
+            return None;
+        }
+        Some(Self {
+            target_id: if self.target_id == Self::TARGET_UNINITIALIZED {
+                target_id
+            } else {
+                self.target_id
+            },
+            ..*self
+        })
+    }
+}
 
 type AcquirePostDisplayFn =
     unsafe extern "system" fn(Handle, *mut DxgkDisplayInformation) -> NtStatusRaw;
@@ -645,7 +687,7 @@ pub struct WddmAdapterContext {
     surprise_removed: AtomicBool,
     /// Last read-only WDDM POST-display information for Stage F (all-zero
     /// means no POST framebuffer/range).
-    post_display: nv_win_core::gpu::pre_gsp::display_plan::PostDisplayInfo,
+    post_display: DxgkDisplayInformation,
     /// Notification event signaled whenever fallback retry work is queued for this adapter.
     cuda_limit_retry_wake: core::cell::UnsafeCell<KEvent>,
     /// Lifecycle-managed system thread (`PsCreateSystemThread` + `KeWaitForSingleObject` join +
@@ -1479,7 +1521,7 @@ pub struct DriverInitializationData {
     pub dxgk_ddi_reset_engine: Option<unsafe extern "system" fn(Pvoid, Pvoid) -> NtStatusRaw>,
     /// `+0x258` (slot 75): `DxgkDdiStopDeviceAndReleasePostDisplayOwnership`
     pub dxgk_ddi_stop_device_and_release_post_display_ownership:
-        Option<unsafe extern "system" fn(Pvoid, u32, Pvoid) -> NtStatusRaw>,
+        Option<unsafe extern "system" fn(Pvoid, u32, *mut DxgkDisplayInformation) -> NtStatusRaw>,
     /// `+0x260` (slot 76): `DxgkDdiSystemDisplayEnable`
     pub dxgk_ddi_system_display_enable: Option<
         unsafe extern "system" fn(Pvoid, u32, Pvoid, *mut u32, *mut u32, *mut u32) -> NtStatusRaw,
@@ -2409,6 +2451,7 @@ unsafe fn release_device_info(
     ctx.bar1_pa = 0;
     ctx.bar1_size = 0;
     ctx.fb_bytes = 0;
+    ctx.post_display = DxgkDisplayInformation::default();
     Ok(())
 }
 
@@ -2577,7 +2620,7 @@ unsafe fn admit_start(
     ctx.d3d_q_head.store(0, Ordering::Release);
     ctx.d3d_q_tail.store(0, Ordering::Release);
     ctx.gsp_lock.word.store(0, Ordering::Release);
-    ctx.post_display = nv_win_core::gpu::pre_gsp::display_plan::PostDisplayInfo::default();
+    ctx.post_display = DxgkDisplayInformation::default();
     ctx.surprise_removed.store(false, Ordering::Release);
     // No completion thread of this adapter exists here (checked above).
     unsafe { ctx.gsp_lock.intr.open() };
@@ -4286,7 +4329,7 @@ pub(crate) fn complete_pre_gsp_gpu_init(rm_server: &mut RmServer, bar0: &impl Mm
 unsafe fn pre_gsp_post_display(
     ctx: &mut WddmAdapterContext,
 ) -> Result<bool, crate::stage_f::StageFError> {
-    ctx.post_display = nv_win_core::gpu::pre_gsp::display_plan::PostDisplayInfo::default();
+    ctx.post_display = DxgkDisplayInformation::default();
     let fuse = MmioAccess::read32(
         &ctx.bar0_map,
         nv_win_core::gpu::display::profile::REG_FUSE_STATUS_OPT_DISPLAY,
@@ -4315,13 +4358,7 @@ unsafe fn pre_gsp_post_display(
     if status < 0 {
         return Ok(true);
     }
-    ctx.post_display = nv_win_core::gpu::pre_gsp::display_plan::PostDisplayInfo {
-        width: raw.width,
-        height: raw.height,
-        pitch: raw.pitch,
-        color_format: raw.color_format,
-        physical_address: raw.physical_address,
-    };
+    ctx.post_display = raw;
     Ok(true)
 }
 
@@ -4404,7 +4441,7 @@ unsafe fn pre_gsp_publish(
         host,
         reserved,
         ctx.bar1_pa,
-        Some(&ctx.post_display),
+        Some(&ctx.post_display.geometry()),
         display_present,
     ) {
         Ok(value) => value,
@@ -11674,18 +11711,33 @@ unsafe extern "system" fn dxgk_ddi_set_power_p_state(
     NtStatus::SUCCESS.raw()
 }
 
+/// PASSIVE_LEVEL. `STATUS_SUCCESS` means the device is stopped and
+/// `display_info` describes the display that stays visible: Dxgkrnl does not
+/// call StopDevice afterwards. Any failure leaves `display_info` untouched and
+/// makes Dxgkrnl call StopDevice itself, so a driver without POST display
+/// information refuses before it stops anything.
 unsafe extern "system" fn dxgk_ddi_stop_device_and_release_post_display_ownership(
     miniport_device_context: Pvoid,
-    _target_id: u32,
-    display_info: Pvoid,
+    target_id: u32,
+    display_info: *mut DxgkDisplayInformation,
 ) -> NtStatusRaw {
-    if !display_info.is_null() {
-        let out = unsafe { core::slice::from_raw_parts_mut(display_info.cast::<u8>(), 0x28) };
-        for b in out.iter_mut() {
-            *b = core::hint::black_box(0);
-        }
+    if miniport_device_context.is_null() || display_info.is_null() {
+        return NtStatus::INVALID_PARAMETER.raw();
     }
-    unsafe { dxgk_ddi_stop_device(miniport_device_context) }
+    let ctx = miniport_device_context.cast::<WddmAdapterContext>();
+    // A removed adapter scans nothing out.
+    if unsafe { (*ctx).surprise_removed.load(Ordering::Acquire) } {
+        return NtStatus::NOT_SUPPORTED.raw();
+    }
+    let Some(released) = (unsafe { (*ctx).post_display }).released(target_id) else {
+        klog::record(b"PostRelNo", u64::from(target_id), 0, 0, 0);
+        return NtStatus::NOT_SUPPORTED.raw();
+    };
+    let status = unsafe { dxgk_ddi_stop_device(miniport_device_context) };
+    if status == NtStatus::SUCCESS.raw() {
+        unsafe { display_info.write(released) };
+    }
+    status
 }
 
 unsafe extern "system" fn dxgk_ddi_system_display_enable(
