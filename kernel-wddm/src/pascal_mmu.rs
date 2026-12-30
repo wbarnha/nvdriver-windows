@@ -1077,13 +1077,19 @@ impl Bar1Window {
         true
     }
 
-    /// Reads back one USERD word from the mapped BAR1 window (diagnostics/tests).
+    /// Reads back one USERD word from the mapped BAR1 window of a device that
+    /// is present (diagnostics/tests).
     #[allow(dead_code)]
     pub(crate) fn read32(&self, offset: u32) -> Option<u32> {
         let off = offset as usize;
-        if self.base.is_null() || off.checked_add(4).is_none_or(|end| end > self.size) {
+        if self.base.is_null()
+            || self.presence.gone()
+            || off.checked_add(4).is_none_or(|end| end > self.size)
+        {
             return None;
         }
+        #[cfg(test)]
+        crate::host::device_access();
         Some(unsafe { self.base.add(off).cast::<u32>().read_volatile() })
     }
 

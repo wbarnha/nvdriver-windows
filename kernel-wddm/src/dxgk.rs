@@ -4280,6 +4280,32 @@ unsafe fn commit_pre_gsp_reset(
     payload.done.then_some(payload.aborted)
 }
 
+/// Ends the lanes of a removed adapter: no register is touched and nothing is
+/// notified. Dxgkrnl refuses to synchronize once the interrupt is not
+/// connected, and then no interrupt routine or synchronized notification can
+/// be running against this adapter, so the routine runs directly, as the
+/// interrupt switches do.
+unsafe fn settle_removed_pre_gsp(
+    interface: &DxgkInterface,
+    epoch: &AtomicU32,
+    lanes: &[SchedulerLane; GP_LANES],
+    newest: &crate::stage_f::NewestFences,
+) {
+    if unsafe { commit_pre_gsp_reset(interface, epoch, lanes, newest, None) }.is_some() {
+        return;
+    }
+    klog::record(b"PreRmvNoS", 0, 0, 0, 0);
+    let mut payload = PreGspResetSync {
+        epoch,
+        lanes,
+        newest,
+        node: None,
+        aborted: 0,
+        done: false,
+    };
+    unsafe { sync_pre_gsp_reset(core::ptr::from_mut(&mut payload).cast()) };
+}
+
 /// PASSIVE_LEVEL. 140e55ed0. DXGKARG_RESETENGINE words 0 and 1
 /// select the lane. Word 2 is an output only after a true callback.
 unsafe extern "system" fn dxgk_ddi_reset_engine(
@@ -11682,7 +11708,10 @@ unsafe fn reset_from_timeout(miniport_device_context: Pvoid) -> NtStatusRaw {
         if !settled && ctx.surprise_removed.load(Ordering::Acquire) {
             // An absent device reads and writes no memory, which is what a
             // successful reset has to guarantee.
-            ctx.pre_gsp.end_removed(commit);
+            ctx.pre_gsp.end_removed(|newest| {
+                let epoch = unsafe { AtomicU32::from_ptr(epoch) };
+                unsafe { settle_removed_pre_gsp(iface, epoch, lanes, newest) }
+            });
         } else if !settled {
             klog::record(b"RstTmoWhy", 5, 0, 0, 0);
             return NtStatus::UNSUCCESSFUL.raw();
@@ -11748,14 +11777,13 @@ unsafe fn reset_from_timeout(miniport_device_context: Pvoid) -> NtStatusRaw {
         records.discard();
         lane.queued.store(0, Ordering::Release);
         lane.tracked.store(false, Ordering::Release);
-        // Pre-GSP fences are not in `tracking`; `commit_pre_gsp_reset` has
-        // already ended them at the last submitted one.
-        let issued = if ctx.pre_gsp.published {
-            lane.completed.load(Ordering::Acquire)
-        } else {
-            records.cursors().issued_fence
-        };
-        lane.submitted.store(issued, Ordering::Release);
+        // Pre-GSP fences are not in `tracking`: the settlement above has
+        // ended each node's lane at its newest submitted fence, and a write
+        // here could only move that fence back.
+        if !ctx.pre_gsp.published {
+            lane.submitted
+                .store(records.cursors().issued_fence, Ordering::Release);
+        }
         lane.preemption.reset_engine();
     }
     NtStatus::from_nv_status(ctx.wddm_state.reset_from_timeout()).raw()

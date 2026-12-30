@@ -3040,6 +3040,8 @@ struct InterruptTrace {
     tails: std::vec::Vec<[u64; 6]>,
     dpcs: usize,
     fail_sync: bool,
+    /// Synchronization reports success without running the routine.
+    skip_routine: bool,
 }
 
 unsafe extern "system" fn run_at_interrupt(
@@ -3049,10 +3051,13 @@ unsafe extern "system" fn run_at_interrupt(
     _message: u32,
     returned: *mut u8,
 ) -> NtStatusRaw {
-    if unsafe { (*handle.cast::<InterruptTrace>()).fail_sync } {
+    let trace = handle.cast::<InterruptTrace>();
+    if unsafe { (*trace).fail_sync } {
         return NtStatus::UNSUCCESSFUL.raw();
     }
-    unsafe { *returned = callback(data) };
+    if unsafe { !(*trace).skip_routine } {
+        unsafe { *returned = callback(data) };
+    }
     NtStatus::SUCCESS.raw()
 }
 
@@ -14058,6 +14063,124 @@ fn pre_gsp_removal_at_any_access_stops_the_operation_there() {
                 assert_eq!(unsafe { dxgk_ddi_stop_device(from_mut(ctx).cast()) }, 0);
                 assert!(ctx.pre_gsp.is_empty());
                 assert_eq!(trace.packets, packets, "{name} {at}");
+                assert_eq!(device_accesses() - before, at, "{name} {at}");
+            });
+        }
+    }
+}
+
+/// How `DxgkCbSynchronizeExecution` behaves after the removal.
+#[derive(Clone, Copy, Debug)]
+enum Synchronization {
+    Works,
+    Refused,
+    RoutineNotRun,
+    NoCallback,
+}
+
+fn set_synchronization(
+    ctx: &mut WddmAdapterContext,
+    trace: &mut InterruptTrace,
+    sync: Synchronization,
+) {
+    match sync {
+        Synchronization::Works => {}
+        Synchronization::Refused => trace.fail_sync = true,
+        Synchronization::RoutineNotRun => trace.skip_routine = true,
+        Synchronization::NoCallback => ctx.dxgk_interface.dxgk_cb_synchronize_execution = None,
+    }
+}
+
+#[test]
+fn pre_gsp_removed_adapter_reset_ends_every_fence_however_synchronization_behaves() {
+    for sync in [
+        Synchronization::Works,
+        Synchronization::Refused,
+        Synchronization::RoutineNotRun,
+        Synchronization::NoCallback,
+    ] {
+        with_adapter(|ctx| {
+            let mut trace = InterruptTrace::default();
+            let [raw, other] = pre_gsp_two_nodes(ctx, &mut trace);
+            // Unfinished work on two nodes, across the fence wrap on node 4,
+            // and a preemption waiting on node 3.
+            pre_gsp_submit(ctx, raw, 11, 16);
+            pre_gsp_submit_on(ctx, other, 4, u32::MAX - 1, 16);
+            pre_gsp_preempt(ctx, 77);
+            assert_eq!(ctx.lanes[3 * 8].preemption.pending(), Some(77));
+            assert!(ctx.pre_gsp.bar1_window_word(0).is_some());
+            pre_gsp_surprise(ctx);
+            // Submissions after the removal have no record.
+            pre_gsp_submit(ctx, raw, 12, 16);
+            pre_gsp_submit_on(ctx, other, 4, 1, 16);
+            set_synchronization(ctx, &mut trace, sync);
+            let epoch = ctx.pre_gsp.reset_epoch().load(Ordering::Acquire);
+            let before = device_accesses();
+            assert_eq!(ctx.pre_gsp.bar1_window_word(0), None);
+            for _ in 0..2 {
+                assert_eq!(unsafe { reset_from_timeout(from_mut(ctx).cast()) }, 0);
+                assert_eq!(pre_gsp_lane(ctx, 3), (12, 12), "{sync:?}");
+                assert_eq!(pre_gsp_lane(ctx, 4), (1, 1), "{sync:?}");
+                assert_eq!(ctx.pre_gsp.pending_count(), 0);
+                assert_eq!(ctx.lanes[3 * 8].preemption.pending(), None);
+                assert_eq!(ctx.lanes[3 * 8].preemption.acknowledged(), 77);
+            }
+            assert_ne!(ctx.pre_gsp.reset_epoch().load(Ordering::Acquire), epoch);
+            assert!(!unsafe { service_pre_gsp_completions(ctx) });
+            assert!(trace.packets.is_empty(), "{sync:?}");
+            for raw in [raw, other] {
+                assert_eq!(unsafe { dxgk_ddi_destroy_context(raw.cast()) }, 0);
+            }
+            for _ in 0..2 {
+                pre_gsp_surprise(ctx);
+                assert_eq!(unsafe { dxgk_ddi_stop_device(from_mut(ctx).cast()) }, 0);
+            }
+            assert_eq!(device_accesses(), before, "{sync:?}");
+        });
+    }
+}
+
+#[test]
+fn pre_gsp_removal_inside_reset_or_delivery_ends_every_fence_without_synchronization() {
+    type Op = fn(&mut WddmAdapterContext);
+    let reset: Op = |ctx| {
+        // With synchronization refused only the removal lets the reset pass.
+        unsafe { reset_from_timeout(from_mut(ctx).cast()) };
+    };
+    let delivery: Op = |ctx| {
+        unsafe { service_pre_gsp_completions(ctx) };
+    };
+    for (name, op) in [("reset", reset), ("delivery", delivery)] {
+        let busy = |ctx: &mut WddmAdapterContext, trace: &mut InterruptTrace| {
+            let [raw, other] = pre_gsp_two_nodes(ctx, trace);
+            pre_gsp_submit(ctx, raw, 11, 16);
+            pre_gsp_submit_on(ctx, other, 4, 21, 16);
+            pre_gsp_finish_all(ctx);
+        };
+        let total = AtomicU64::new(0);
+        with_adapter(|ctx| {
+            let mut trace = InterruptTrace::default();
+            busy(ctx, &mut trace);
+            let before = device_accesses();
+            op(ctx);
+            total.store(device_accesses() - before, Ordering::Relaxed);
+        });
+        let total = total.into_inner();
+        assert_ne!(total, 0, "{name}");
+        for at in (1..=total).step_by((total / 16).max(1) as usize) {
+            with_adapter(|ctx| {
+                let mut trace = InterruptTrace::default();
+                busy(ctx, &mut trace);
+                let before = device_accesses();
+                crate::host::remove_after(at, &raw const ctx.surprise_removed);
+                trace.fail_sync = true;
+                op(ctx);
+                assert!(ctx.surprise_removed.load(Ordering::Acquire), "{name} {at}");
+                assert_eq!(unsafe { reset_from_timeout(from_mut(ctx).cast()) }, 0);
+                assert_eq!(pre_gsp_lane(ctx, 3), (11, 11), "{name} {at}");
+                assert_eq!(pre_gsp_lane(ctx, 4), (21, 21), "{name} {at}");
+                assert_eq!(ctx.pre_gsp.pending_count(), 0);
+                assert!(trace.packets.is_empty(), "{name} {at}");
                 assert_eq!(device_accesses() - before, at, "{name} {at}");
             });
         }

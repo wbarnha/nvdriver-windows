@@ -1228,9 +1228,10 @@ impl PreGspRuntime {
 
     /// Adapter-wide recovery of a removed device: nothing is left that could
     /// read or write memory, so only the software records are ended.
-    pub(crate) fn end_removed(&mut self, commit: impl FnOnce(&NewestFences) -> bool) {
+    /// `settle` must end every fence they hold; they are dropped after it.
+    pub(crate) fn end_removed(&mut self, settle: impl FnOnce(&NewestFences)) {
         let _guard = unsafe { (&*(&raw const self.lock)).lock_raise_to_dpc() };
-        commit(&self.newest_fences_locked());
+        settle(&self.newest_fences_locked());
         self.pending_len = 0;
     }
 
