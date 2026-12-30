@@ -1241,3 +1241,154 @@ fn gr_owned_channel_clones_maps_and_releases_its_main_context() {
     assert!(runtime.is_empty());
     unsafe { mapped.unmap() };
 }
+
+#[test]
+fn flush_tlb_root_prefers_attached_channel_pdbs_and_falls_back_globally() {
+    use nv_win_abi::wddm::PciResourceBar;
+    use nv_win_abi::NvStatus;
+
+    struct TlbTrace {
+        ctrl: u32,
+        pdb: u32,
+        upper: u32,
+        pdbs: [u32; 8],
+        triggers: [u32; 8],
+        count: usize,
+    }
+    impl TlbTrace {
+        fn ready() -> Self {
+            Self {
+                ctrl: 0x0020_8001,
+                pdb: 0,
+                upper: 0,
+                pdbs: [0; 8],
+                triggers: [0; 8],
+                count: 0,
+            }
+        }
+        fn reset(&mut self) {
+            self.ctrl = 0x0020_8001;
+            self.pdb = 0;
+            self.upper = 0;
+            self.count = 0;
+        }
+    }
+    impl nv_win_core::gpu::MmioAccess for TlbTrace {
+        fn read32(&self, offset: u32) -> u32 {
+            match offset {
+                0x0010_0c80 => self.ctrl,
+                // Bus-flush poll completes immediately on the host mock.
+                0x0007_0000 => 0,
+                _ => 0,
+            }
+        }
+        fn write32(&mut self, offset: u32, value: u32) {
+            match offset {
+                0x0010_0cb8 => self.pdb = value,
+                0x0010_0cec => self.upper = value,
+                0x0010_0cbc => {
+                    if self.count < self.pdbs.len() {
+                        self.pdbs[self.count] = self.pdb;
+                        self.triggers[self.count] = value;
+                        self.count += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let bar = PciResourceBar {
+        bar_index: 0,
+        flags: 0,
+        physical_address: 0x2000_0000,
+        size: 0x0080_0000,
+    };
+    let mut mapped = unsafe { MappedBar0::map(bar) }.expect("mock BAR");
+    nv_win_core::gpu::MmioAccess::write32(&mut mapped, 0x0002_240c, 2);
+    nv_win_core::gpu::MmioAccess::write32(&mut mapped, 0x0010_0ce0, 0x2b);
+    nv_win_core::gpu::MmioAccess::write32(&mut mapped, 0x0012_006c, 2);
+    nv_win_core::gpu::MmioAccess::write32(&mut mapped, 0x0010_0cd0, 7);
+    nv_win_core::gpu::MmioAccess::write32(&mut mapped, 0x0010_0cd4, 5);
+    let (plan, owner) = PreGspRuntime::prepare_owned(
+        &mut mapped,
+        256 << 20,
+        16 << 30,
+        None,
+        wddm_plan::GP107_RESERVED_BYTES,
+    )
+    .unwrap();
+    let mut runtime = PreGspRuntime::default();
+    runtime.activate(plan, owner).unwrap();
+
+    let a = runtime.ensure_channel(false, 0x42).unwrap();
+    let b = runtime.ensure_channel(false, 0x43).unwrap();
+    let c = runtime.ensure_channel(false, 0x44).unwrap();
+    assert_eq!((a.channel, b.channel, c.channel), (1, 2, 3));
+    runtime
+        .attach_root(&mut mapped, 0x42, 0x1234_5000, 512)
+        .unwrap();
+    runtime
+        .attach_root(&mut mapped, 0x43, 0x1234_5000, 512)
+        .unwrap();
+    runtime
+        .attach_root(&mut mapped, 0x44, 0x2222_2000, 512)
+        .unwrap();
+    let shim_a = runtime.root_for_handle(0x42).unwrap().shim_fb;
+    let shim_b = runtime.root_for_handle(0x43).unwrap().shim_fb;
+    let shim_c = runtime.root_for_handle(0x44).unwrap().shim_fb;
+
+    // Two channels sharing a WDDM root have distinct PDE3 shims and both are
+    // selected; another root selects only its own channel shim.
+    let (pdbs, count) = runtime.root_flush_pdbs(0x1234_5000);
+    assert_eq!(count, 2);
+    assert_eq!(pdbs[..2], [shim_a, shim_b]);
+    let (pdbs, count) = runtime.root_flush_pdbs(0x2222_2000);
+    assert_eq!(count, 1);
+    assert_eq!(pdbs[0], shim_c);
+    assert_eq!(runtime.root_flush_pdbs(0).1, 0);
+    assert_eq!(runtime.root_flush_pdbs(0x1234_5001).1, 0);
+    assert_eq!(runtime.root_flush_pdbs(0x9999_0000).1, 0);
+
+    let mut trace = TlbTrace::ready();
+    runtime.flush_tlb_root(&mut trace, 0x1234_5000).unwrap();
+    assert_eq!(trace.count, 2);
+    assert_eq!(trace.triggers[..2], [0x8000_00c1, 0x8000_00c1]);
+    assert_eq!(
+        trace.pdbs[..2],
+        [((shim_a >> 12) as u32) << 4, ((shim_b >> 12) as u32) << 4]
+    );
+    assert_eq!(trace.upper, 0);
+
+    trace.reset();
+    runtime.flush_tlb_root(&mut trace, 0x2222_2000).unwrap();
+    assert_eq!(trace.count, 1);
+    assert_eq!(trace.pdbs[0], ((shim_c >> 12) as u32) << 4);
+    assert_eq!(trace.triggers[0], 0x8000_00c1);
+
+    // A root with no attached channel falls back to the global invalidate.
+    trace.reset();
+    runtime.flush_tlb_root(&mut trace, 0x9999_0000).unwrap();
+    assert_eq!(trace.count, 1);
+    assert_eq!(trace.pdbs[0], 0);
+    assert_eq!(trace.upper, 0);
+    assert_eq!(trace.triggers[0], 0x8000_0003);
+
+    // No PRI FIFO space propagates NV_ERR_INVALID_STATE before any trigger.
+    trace.reset();
+    trace.ctrl = 0;
+    assert_eq!(
+        runtime.flush_tlb_root(&mut trace, 0x1234_5000),
+        Err(NvStatus(0x40))
+    );
+    assert_eq!(trace.count, 0);
+
+    runtime.unpublish(&mut mapped);
+    trace.reset();
+    assert_eq!(
+        runtime.flush_tlb_root(&mut trace, 0x1234_5000),
+        Err(NvStatus(0x40))
+    );
+    assert_eq!(trace.count, 0);
+    unsafe { mapped.unmap() };
+}

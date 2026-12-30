@@ -6854,8 +6854,9 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
                 klog::record(b"PreGspRoot", 0, 6, 8, 0);
                 return;
             }
-            let mut bar0 = unsafe { crate::pci::RawBar0::of(&raw const ctx.bar0_map) };
-            if let Err(status) = crate::pascal_mmu::flush_all(&mut bar0) {
+            if let Err(status) =
+                crate::pascal_mmu::invalidate_channel_pdb(&mut ctx.bar0_map, slot.shim_fb)
+            {
                 klog::record(
                     b"PreGspRoot",
                     0,

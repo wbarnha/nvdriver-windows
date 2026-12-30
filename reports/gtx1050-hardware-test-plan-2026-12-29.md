@@ -12,8 +12,9 @@ the recommended path is an isolated test environment.
 - Build at the time of writing: current `feat/gp107-pregsp` (Pascal engine/FIFO
   discovery, Stage E GR plan, host-mocked FECS/GPCCS start + golden-context
   path, host-mocked `Trial\PreGspIntr` hardware interrupt path, host-mocked
-  `Trial\PreGspGrOwn` persistent GR/golden-context ownership, and host-mocked
-  per-channel GR MAIN context creation over that golden context);
+  `Trial\PreGspGrOwn` persistent GR/golden-context ownership, host-mocked
+  per-channel GR MAIN context creation over that golden context, and host-mocked
+  per-PDB Pascal TLB invalidation for WDDM channels);
   `tools\validate_all.ps1` 6/6 gates pass with LLVM on `PATH`.
   StartDevice on Pascal is still fail-closed: read-only preflight, logs
   `PreGspProbe`, `PreGspCfg`, `PreGspFw` (43-role container), `PreGspStop` code
@@ -302,11 +303,15 @@ enable/mask and DPC wake-event delivery to the completion worker. Live silicon
 interrupt delivery, persistent golden-context ownership and per-channel GR
 MAIN context binding/execution over it remain unverified on silicon (creation,
 cloning, mapping and release are host-mocked), so submitted work is not expected
-to execute on silicon yet; pushbuffer VAs must be below 1 TiB (higher VAs fail
-closed as faulted fences); all PRAMIN/CCSR/MMIO/runlist/root-page/BAR1 writes,
-the BAR1 table owner, engine discovery, the Stage E GR path, persistent GR
-ownership, per-channel GR context mapping, the interrupt path and the
-host-aperture DDIs are host-mocked only.
+to execute on silicon yet; WDDM FlushTlb is host-mocked to issue a per-PDB
+all-VA invalidate (`0x8000_00c1`) for each channel root shim attached to the
+requested root, falling back to global `flush_all` when no slot matches, and
+SetRootPageTable's GR binding flush targets only its channel shim (per-VA range
+invalidation is not derived); pushbuffer VAs must be below 1 TiB (higher VAs
+fail closed as faulted fences); all PRAMIN/CCSR/MMIO/runlist/root-page/BAR1
+writes, the BAR1 table owner, engine discovery, the Stage E GR path, persistent
+GR ownership, per-channel GR context mapping, per-PDB TLB invalidation, the
+interrupt path and the host-aperture DDIs are host-mocked only.
 Expected records: `PreGspIntr`, `PreGspIntrCfg` (with `Trial\PreGspIntr`:
 `[1, gr_bit, ce_mask | nonstall<<32, stall | rearm<<32 | vector_mask<<40]` or
 `[0, detail, 0, 0]` and `PreGspPub` code 11 fail-closed), `PreGspIntrEn`
@@ -339,9 +344,9 @@ logs code 6 detail `0x1000 | low12(NvStatus)`), `PreGspGrCtx` (with
 `Trial\PreGspGrOwn`: tag 1 `[channel, gr_ctx_fb, gr_ctx_va]`), `PreGspRunlist` (tag 1
 `[entries, runlist_fb, 0, 0]` or failure), `PreGspSub` (tag 1
 `[fence<<32|channel, put, va]`, tag 2 zero-length, tag 0 failure), and
-`PreGspChan` on SetRootPageTable/DestroyContext, `PreGspTlb` on an invalidate
-failure, and `PreGspUnpub` on stop; a failed precondition logs `PreGspPub`
-tag 0 and still returns Code 43.
+`PreGspChan` on SetRootPageTable/DestroyContext, `PreGspTlb` on a per-PDB or
+global-fallback invalidate failure, and `PreGspUnpub` on stop; a failed
+precondition logs `PreGspPub` tag 0 and still returns Code 43.
 
 ## 4. Data to record per run
 

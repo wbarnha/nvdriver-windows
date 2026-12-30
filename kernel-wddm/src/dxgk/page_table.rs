@@ -313,9 +313,11 @@ pub(super) unsafe fn flush(
         return Err(NtStatus::INVALID_PARAMETER.raw());
     }
     if pre_gsp {
-        let mut bar0 = unsafe { crate::pci::RawBar0::of(&raw const ctx.bar0_map) };
         let _guard = super::GspLockGuard::acquire(&ctx.gsp_lock);
-        if let Err(status) = crate::pascal_mmu::flush_all(&mut bar0) {
+        if let Err(status) = ctx
+            .pre_gsp
+            .flush_tlb_root(&mut ctx.bar0_map, request.root_segment_offset)
+        {
             klog::record(
                 b"PreGspTlb",
                 u64::from(status.0 as u32),

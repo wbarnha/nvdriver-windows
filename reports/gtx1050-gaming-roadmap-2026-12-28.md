@@ -94,9 +94,14 @@ returns `STATUS_NOT_SUPPORTED` (Code 43). Everything below M0 is planned work.
   windows, per-root `0xA000` aux GR tables and per-channel MAIN leases;
   `SetRootPageTable` clones the golden image, patches `CLONED_HEADER_WORDS`, binds WFI
   `0x210/0x214` and RAMFC `0xac |= 0x1_0000`, flushes/invalidates TLB before CCSR enable and
-  logs `PreGspGrCtx`; release clears the channel mapping and returns leases. All host-mocked
-  only; `Trial\PreGspStageERun`/`StageE`/`Publish`/`PreGspIntr`/`PreGspGrOwn` are not approved
-  on the dock.
+  logs `PreGspGrCtx`; release clears the channel mapping and returns leases. Per-PDB Pascal
+  TLB invalidation is host-mocked too: `pascal_mmu::invalidate_channel_pdb` runs the stock
+  all-VA per-PDB sequence (`0x8000_00c1`) for a channel's root-shim PDB; `flush_tlb_root`
+  targets every attached channel shim for the requested WDDM root and falls back to global
+  `flush_all` only when no slot matches, and the GR binding flush targets just its channel
+  shim (`PreGspTlb` still logs failures). All host-mocked only;
+  `Trial\PreGspStageERun`/`StageE`/`Publish`/`PreGspIntr`/`PreGspGrOwn` are not approved on
+  the dock.
 - Ported but not wired to StartDevice: `gp106_acr`, `gp106_wpr`, `wpr_blob`,
   `gp106_sec2_boot/control/run`, `gp106_upload`, `acr_load`, `gp104_pmu_init`,
   `gp104_sec2`, `gp106_gr_init`, `gr_fecs_start`, `gr_golden`, etc. (offline/unit-tested).
@@ -225,11 +230,13 @@ returns `STATUS_NOT_SUPPORTED` (Code 43). Everything below M0 is planned work.
   (`0x46c000` mapped staging+golden/MAIN + `0x7000` tables) until unpublish, with saved MMU
   restore on teardown/failure. Per-channel GR MAIN context creation over that golden context is
   now host-mocked as well: per-channel leases, per-root `0xA000` aux GR tables, golden clone +
-  `CLONED_HEADER_WORDS` patch, WFI/RAMFC bind and TLB flush before enable, logging
-  `PreGspGrCtx`, with full release on context/root teardown. The hardware interrupt path is now
-  host-mocked behind `Trial\PreGspIntr` (PTOP routes, MSI/MSI-X selection,
-  GR/CE/PGRAPH/FECS/PMU decode, parked rearm, synchronized enable/mask, DPC wake event for
-  the completion worker); it is not silicon-verified yet.
+  `CLONED_HEADER_WORDS` patch, WFI/RAMFC bind and per-PDB TLB invalidate of the channel root
+  shim before enable, logging `PreGspGrCtx`, with full release on context/root teardown. WDDM
+  FlushTlb targets every channel root-shim PDB attached to the requested root (all-VA
+  `0x8000_00c1`) and falls back to global `flush_all` only when no slot matches. The hardware
+  interrupt path is now host-mocked behind `Trial\PreGspIntr` (PTOP routes, MSI/MSI-X
+  selection, GR/CE/PGRAPH/FECS/PMU decode, parked rearm, synchronized enable/mask, DPC wake
+  event for the completion worker); it is not silicon-verified yet.
 - Pre-GSP `DxgkDdiSubmitCommand` + fence/runlist plumbing landed host-tested: published
   channels are added to runlist 0 as single-channel Pascal TSGs (`0x2270`/`0x2274`,
   `0x2284` pending poll); `SubmitCommand` writes the GPFIFO entry, rings the BAR1 USERD
@@ -245,11 +252,11 @@ returns `STATUS_NOT_SUPPORTED` (Code 43). Everything below M0 is planned work.
   host-mocked FECS/GPCCS start + golden-context sequence, `Trial\PreGspGrOwn` persistent
   ownership + per-channel cloned MAIN contexts, and the host-mocked `Trial\PreGspIntr` path
   exist; channels sit on runlist 0, complete from `GP_GET` polling or a decoded hardware
-  interrupt wake, and submitted work is not expected to execute on silicon yet), per-PDB
-  targeted TLB invalidation for the WDDM channels, 2 MiB pages, excluding WPR/display ranges
-  from the Windows segment, non-zero GPU UUID, and live validation of the BAR1 host-aperture
-  table owner / host-aperture DDIs and all other Stage F paths (host-mocked only so far) under
-  the hardware test plan. `Trial\PreGspStageERun`, `Trial\PreGspStageE`,
+  interrupt wake, and submitted work is not expected to execute on silicon yet), per-VA
+  range TLB invalidation beyond the host-mocked per-PDB all-VA sequence, 2 MiB pages,
+  excluding WPR/display ranges from the Windows segment, non-zero GPU UUID, and live
+  validation of the BAR1 host-aperture table owner / host-aperture DDIs and all other
+  Stage F paths (host-mocked only so far) under the hardware test plan. `Trial\PreGspStageERun`, `Trial\PreGspStageE`,
   `Trial\PreGspPublish`, `Trial\PreGspGrOwn` and `Trial\PreGspIntr` must not be enabled on the
   dock yet.
 

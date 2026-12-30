@@ -1648,6 +1648,99 @@ fn pre_gsp_flush_tlb_uses_pascal_mmio_invalidate() {
 }
 
 #[test]
+fn pre_gsp_flush_tlb_targets_attached_channel_root_shim_pdb() {
+    use nv_win_core::gpu::legacy_hal::mmu_v2_pascal;
+    use nv_win_core::gpu::MmioAccess;
+    with_adapter(|ctx| {
+        publish_pre_gsp_for_test(ctx, None, 16 << 30);
+        ctx.access.bind();
+        let bar = nv_win_abi::wddm::PciResourceBar {
+            bar_index: 0,
+            flags: 0,
+            physical_address: 0x4000_0000,
+            size: 0x0100_0000,
+        };
+        ctx.bar0_map = unsafe { MappedBar0::map(bar) }.expect("mock BAR0");
+        MmioAccess::write32(&mut ctx.bar0_map, 0x0010_0c80, 0x0020_8001);
+        MmioAccess::write32(&mut ctx.bar0_map, 0x0080_0004, 0x1100_0001);
+        let mut root: DxgkArgSetRootPageTable = unsafe { core::mem::zeroed() };
+        root.segment_offset = 0x1234_5000;
+        root.num_entries = 512;
+        unsafe { dxgk_ddi_set_root_page_table(from_mut(ctx).cast(), &root) };
+        let slot = ctx.pre_gsp.roots()[0];
+        assert_eq!(slot.root_pa, 0x1234_5000);
+        assert!(slot.bound && slot.enabled);
+
+        let mut page = PagingBytes([0; 1024]);
+        let mut data = [0u8; paging::PRIVATE_SIZE];
+        let mut system = context(ctx);
+        system.policy.class = 0;
+        system.node_ordinal = nv_win_core::wddm_state::PAGING_NODE;
+        let mut q = build_args(&mut page, &mut data, &mut system, 12);
+        let flush = unsafe { &mut *q.payload.as_mut_ptr().cast::<DxgkBuildPagingFlushTlb>() };
+        flush.root_segment_id = 0;
+        flush.root_segment_offset = 0x1234_5000;
+        flush.start_virtual_address = 0x10000;
+        flush.end_virtual_address = 0x1ffff;
+        assert_eq!(build_paging_callback(ctx, &mut q), 0);
+        // Per-PDB all-VA invalidate of the channel's PDE3 root shim, not the
+        // global all-PDB trigger (bit 1 clear; 0x8000_00c1).
+        assert_eq!(
+            MmioAccess::read32(&ctx.bar0_map, mmu_v2_pascal::NV_PFB_PRI_MMU_INVALIDATE_PDB),
+            ((slot.shim_fb >> 12) as u32) << 4
+        );
+        assert_eq!(
+            MmioAccess::read32(
+                &ctx.bar0_map,
+                mmu_v2_pascal::NV_PFB_PRI_MMU_INVALIDATE_UPPER_PDB
+            ),
+            ((slot.shim_fb >> 40) & 0xf_ffff) as u32
+        );
+        assert_eq!(
+            MmioAccess::read32(&ctx.bar0_map, mmu_v2_pascal::NV_PFB_PRI_MMU_INVALIDATE),
+            0x8000_00c1
+        );
+
+        // A request for an unbound root still falls back to the global
+        // all-PDB/all-VA invalidate.
+        MmioAccess::write32(&mut ctx.bar0_map, 0x0010_0c80, 0x0020_8001);
+        flush.root_segment_offset = 0x9999_0000;
+        assert_eq!(build_paging_callback(ctx, &mut q), 0);
+        assert_eq!(
+            MmioAccess::read32(&ctx.bar0_map, mmu_v2_pascal::NV_PFB_PRI_MMU_INVALIDATE_PDB),
+            0
+        );
+        assert_eq!(
+            MmioAccess::read32(
+                &ctx.bar0_map,
+                mmu_v2_pascal::NV_PFB_PRI_MMU_INVALIDATE_UPPER_PDB
+            ),
+            0
+        );
+        assert_eq!(
+            MmioAccess::read32(&ctx.bar0_map, mmu_v2_pascal::NV_PFB_PRI_MMU_INVALIDATE),
+            0x8000_0003
+        );
+
+        // Without PRI FIFO space the DDI fails closed (dxgmms2 would see
+        // UNSUCCESSFUL) and leaves the trigger untouched.
+        MmioAccess::write32(&mut ctx.bar0_map, 0x0010_0c80, 0x0000_8001);
+        MmioAccess::write32(
+            &mut ctx.bar0_map,
+            mmu_v2_pascal::NV_PFB_PRI_MMU_INVALIDATE,
+            0x55,
+        );
+        flush.root_segment_offset = 0x1234_5000;
+        assert_ne!(build_paging_callback(ctx, &mut q), 0);
+        assert_eq!(
+            MmioAccess::read32(&ctx.bar0_map, mmu_v2_pascal::NV_PFB_PRI_MMU_INVALIDATE),
+            0x55
+        );
+        unsafe { ctx.bar0_map.unmap() };
+    });
+}
+
+#[test]
 fn descriptor_writes_preserve_caller_flags_and_unused_fields() {
     let mut desc = [0x55; 0x68];
     fill_segment_descriptor4(0, None, 0, Some(0x4_0000_0000), &mut desc).unwrap();
@@ -11135,6 +11228,21 @@ fn pre_gsp_set_root_binds_gr_context_when_persistent_gr_ownership_is_held() {
         assert_eq!(
             MmioAccess::read32(&ctx.bar0_map, pr(slot.instance_fb + 0xac)),
             gr_ctx::RAMFC_GR_VALID
+        );
+        // GR context binding invalidates only this channel's root shim PDB.
+        assert_eq!(
+            MmioAccess::read32(
+                &ctx.bar0_map,
+                nv_win_core::gpu::legacy_hal::mmu_v2_pascal::NV_PFB_PRI_MMU_INVALIDATE_PDB
+            ),
+            ((slot.shim_fb >> 12) as u32) << 4
+        );
+        assert_eq!(
+            MmioAccess::read32(
+                &ctx.bar0_map,
+                nv_win_core::gpu::legacy_hal::mmu_v2_pascal::NV_PFB_PRI_MMU_INVALIDATE
+            ),
+            0x8000_00c1
         );
         ctx.pre_gsp.unpublish(&mut ctx.bar0_map);
         assert!(ctx.pre_gsp.is_empty());

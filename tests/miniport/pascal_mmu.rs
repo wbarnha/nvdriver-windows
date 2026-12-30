@@ -66,6 +66,91 @@ fn flush_all_writes_both_pdb_registers_triggers_and_polls_empty() {
 }
 
 #[test]
+fn channel_pdb_invalidation_targets_one_shim_without_all_pdb() {
+    let mut mapped = unsafe { MappedBar0::map(test_bar()) }.expect("mock MmMapIoSpace allocates");
+    const SHIM: u64 = 0xE000_5000;
+    MmioAccess::write32(&mut mapped, mmu_v2_pascal::NV_PFB_PRI_MMU_CTRL, 0x0020_8001);
+    assert_eq!(
+        crate::pascal_mmu::invalidate_channel_pdb(&mut mapped, SHIM),
+        Ok(())
+    );
+    assert_eq!(
+        MmioAccess::read32(&mapped, mmu_v2_pascal::NV_PFB_PRI_MMU_INVALIDATE_PDB),
+        ((SHIM >> 12) as u32) << 4
+    );
+    assert_eq!(
+        MmioAccess::read32(&mapped, mmu_v2_pascal::NV_PFB_PRI_MMU_INVALIDATE_UPPER_PDB),
+        0
+    );
+    assert_eq!(
+        MmioAccess::read32(&mapped, mmu_v2_pascal::NV_PFB_PRI_MMU_INVALIDATE),
+        0x8000_00c1
+    );
+
+    // Invalid shim addresses fail closed before touching any MMIO register.
+    for bad in [0, SHIM + 1, 1u64 << 37] {
+        MmioAccess::write32(
+            &mut mapped,
+            mmu_v2_pascal::NV_PFB_PRI_MMU_INVALIDATE_PDB,
+            0x66,
+        );
+        MmioAccess::write32(&mut mapped, mmu_v2_pascal::NV_PFB_PRI_MMU_INVALIDATE, 0x55);
+        assert_eq!(
+            crate::pascal_mmu::invalidate_channel_pdb(&mut mapped, bad),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        assert_eq!(
+            MmioAccess::read32(&mapped, mmu_v2_pascal::NV_PFB_PRI_MMU_INVALIDATE_PDB),
+            0x66
+        );
+        assert_eq!(
+            MmioAccess::read32(&mapped, mmu_v2_pascal::NV_PFB_PRI_MMU_INVALIDATE),
+            0x55
+        );
+    }
+
+    // No PRI FIFO space: fail before writing the PDB or trigger.
+    MmioAccess::write32(&mut mapped, mmu_v2_pascal::NV_PFB_PRI_MMU_CTRL, 0x0000_8001);
+    MmioAccess::write32(
+        &mut mapped,
+        mmu_v2_pascal::NV_PFB_PRI_MMU_INVALIDATE_PDB,
+        0x66,
+    );
+    MmioAccess::write32(&mut mapped, mmu_v2_pascal::NV_PFB_PRI_MMU_INVALIDATE, 0x55);
+    assert_eq!(
+        crate::pascal_mmu::invalidate_channel_pdb(&mut mapped, SHIM),
+        Err(NvStatus(0x40))
+    );
+    assert_eq!(
+        MmioAccess::read32(&mapped, mmu_v2_pascal::NV_PFB_PRI_MMU_INVALIDATE_PDB),
+        0x66
+    );
+    assert_eq!(
+        MmioAccess::read32(&mapped, mmu_v2_pascal::NV_PFB_PRI_MMU_INVALIDATE),
+        0x55
+    );
+
+    // Space present but FIFO never reports empty: bounded poll times out.
+    MmioAccess::write32(&mut mapped, mmu_v2_pascal::NV_PFB_PRI_MMU_CTRL, 0x0001_0000);
+    assert_eq!(
+        crate::pascal_mmu::invalidate_channel_pdb(&mut mapped, SHIM),
+        Err(NvStatus::TIMEOUT)
+    );
+    assert_eq!(
+        MmioAccess::read32(&mapped, mmu_v2_pascal::NV_PFB_PRI_MMU_INVALIDATE),
+        0x8000_00c1
+    );
+
+    // Unmapped BAR0 reads all-ones: space check fails closed.
+    let mut unmapped = MappedBar0::unmapped();
+    assert_eq!(
+        crate::pascal_mmu::invalidate_channel_pdb(&mut unmapped, SHIM),
+        Err(NvStatus(0x40))
+    );
+    unsafe { mapped.unmap() };
+}
+
+#[test]
 fn write_root_shim_writes_pascal_pde3_entry_zero_through_pramin() {
     let mut mapped = unsafe { MappedBar0::map(test_bar()) }.expect("mock MmMapIoSpace allocates");
     crate::pascal_mmu::write_root_shim(&mut mapped, 0xF000_0000, 0x1234_5000).unwrap();

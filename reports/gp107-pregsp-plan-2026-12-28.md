@@ -310,9 +310,9 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
       `PreGspChan` `[0, channel, instance_fb, h_context]`.
     - Host tests: core `pascal_wddm` channel instance vector (9 total), miniport `pascal_mmu`
       instance/bind tests (3), `stage_f` owner/slot reuse/release, contracts SetRoot bind +
-      DestroyContext release. Still open: per-PDB targeted invalidation, 2 MiB pages,
-      WPR/display exclusion, engine/FIFO/GR, interrupts, BAR1 host aperture, UUID;
-      host-mocked only.
+      DestroyContext release. Still open at that point: per-PDB targeted invalidation (landed
+      in a later follow-up below), 2 MiB pages, WPR/display exclusion, engine/FIFO/GR,
+      interrupts, BAR1 host aperture, UUID; host-mocked only.
   - Eighth follow-up (RAMFC/GPFIFO/USERD setup + CCSR enable/disable, `[V]` host tests):
     - `src/nvidia/src/fifo/pascal_channel.rs`: Pascal RAMFC encoder/validator (USERD pointer
       `0x08`/`0x0c`, signature `0x10`, acquire `0x30`, GPFIFO base/entries `0x48`/`0x4c`,
@@ -550,8 +550,8 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
       its private VA through PDE0 slot `32 + channel`; contexts on the same WDDM root share
       the root/aux block. `DxgkDdiSetRootPageTable` commits `write_gr_channel_binding` (WFI
       `0x210/0x214`, RAMFC `0xac |= 0x1_0000` via read-modify-write), flushes posted writes
-      and runs `pascal_mmu::flush_all` before CCSR bind/enable, logging `PreGspGrCtx` tag 1
-      `[channel, gr_ctx_fb, gr_ctx_va]`. `detach_root_of_slot` clears the channel GR mapping;
+      and runs `pascal_mmu::invalidate_channel_pdb` for the channel shim before CCSR
+      bind/enable, logging `PreGspGrCtx` tag 1 `[channel, gr_ctx_fb, gr_ctx_va]`. `detach_root_of_slot` clears the channel GR mapping;
       the last root user releases the 12 KiB base table set and `0xA000` aux block;
       `release_root` clears/returns the per-channel MAIN lease. Failure of GR bind/flush
       fails closed via `PreGspRoot` code 6 detail 7/8 or `0x1000 | NvStatus`. Host tests:
@@ -560,12 +560,29 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
       `stage_f::gr_owned_channel_clones_maps_and_releases_its_main_context` and
       `contracts::pre_gsp_set_root_binds_gr_context_when_persistent_gr_ownership_is_held`.
       Still host-mocked only; not approved for the dock.
+    - Per-PDB Pascal TLB invalidation for WDDM channels (`[V]` host-mocked):
+      `pascal_mmu::invalidate_channel_pdb` runs the stock per-PDB all-VA sequence
+      (`0x100cb8`/`0x100cec` = channel VRAM root shim, trigger `0x100cbc = 0x8000_00c1`
+      TRIGGER | ALL_VA | SYS_MEMBAR | ACK_GLOBALLY with ALL_PDB/HUB_ONLY clear, bounded
+      FIFO space/empty polls, posted-write flush; invalid PDB -> `0x1f`, FIFO/flush
+      failures -> `0x40`/`0x65`). `invalidate_bar1_pdb` shares the PDB programming helper
+      with HUB_ONLY (`0x8000_00c5`) and keeps its `Bar1(2/5)` mapping.
+      `PreGspRuntime::root_flush_pdbs` snapshots unique PDE3 shim PDBs of channel slots
+      attached to WDDM root `root_pa`; `flush_tlb_root` (called by
+      `DxgkDdiBuildPagingBuffer` FlushTlb under `gsp_lock`) invalidates each attached shim
+      in order and falls back to global `flush_all` only when the request names no attached
+      root (zero/unbound/invalid). `SetRootPageTable`'s GR binding flush now targets only
+      the channel shim; `PreGspTlb` failure logging is unchanged. Host tests: miniport 501
+      incl. `pascal_mmu::channel_pdb_invalidation_targets_one_shim_without_all_pdb`,
+      `stage_f::flush_tlb_root_prefers_attached_channel_pdbs_and_falls_back_globally`,
+      `contracts::pre_gsp_flush_tlb_targets_attached_channel_root_shim_pdb`, and updated
+      GR-binding test. Per-VA range invalidation and silicon validation remain open.
 - Gap: the six-client PMU ACR shadow, SEC2 runner/PMU start, VRAM owner, persistent GR
-  ownership, host-mocked per-channel GR context creation and interrupt path are
-  staged/wired offline, but live hardware readiness still needs exclusive framebuffer
-  ownership/display reservation policy, kernel DMA/IOMMU + BAR2/PRAMIN ownership, and
-  hardware verification of the GP107 PTOP/SEC2/PMU/GR/interrupt sequences and per-channel
-  GR context binding.
+  ownership, host-mocked per-channel GR context creation, per-PDB channel TLB invalidation
+  and interrupt path are staged/wired offline, but live hardware readiness still needs
+  exclusive framebuffer ownership/display reservation policy, kernel DMA/IOMMU +
+  BAR2/PRAMIN ownership, and hardware verification of the GP107
+  PTOP/SEC2/PMU/GR/interrupt sequences and per-channel GR context binding.
 - Validation after Stage B (`[V]`, `target\validate-after-stageb-final.log`):
   `tools\validate_all.ps1` with LLVM on `PATH` **ALL 6/6 GATES PASSED** (fmt, clippy
   `-D warnings`, workspace + miniport 443 tests + Python gate tests, release `.sys`
@@ -781,6 +798,20 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
   and env-gated real-container `gr_own_prepare`, Python gate tests, release
   `.sys` 856,576 bytes SHA-256
   `0eb0b334f5bb44f774c901033258a781aa4533380ca83abf0e3f0b1948e59df1`, PE gate
+  `passed: true`, largest stack 888 B, 0 SIMD, 0 errors; kernel build has only
+  the pre-existing LNK4216 linker-info warning). `Trial\PreGspStageERun`,
+  `Trial\PreGspStageE`, `Trial\PreGspPublish`, `Trial\PreGspIntr` and
+  `Trial\PreGspGrOwn` remain host-tested only and are not enabled on the dock.
+- Validation after per-PDB Pascal TLB invalidation for WDDM channels (`[V]`,
+  `target\validate-after-pascal-channel-tlb.log`): `tools\validate_all.ps1` with
+  LLVM on `PATH` **ALL 6/6 GATES PASSED** (fmt, clippy `-D warnings`, workspace
+  lib 6142 passed / 164 ignored, miniport 501 tests incl.
+  `pascal_mmu::channel_pdb_invalidation_targets_one_shim_without_all_pdb`,
+  `stage_f::flush_tlb_root_prefers_attached_channel_pdbs_and_falls_back_globally`,
+  `contracts::pre_gsp_flush_tlb_targets_attached_channel_root_shim_pdb` and the
+  updated GR-binding flush assertions, Python gate tests, release `.sys`
+  857,600 bytes SHA-256
+  `42477062b3e5768417ccafe509e58ad0f009111939fcadbeeb5f18949c236638`, PE gate
   `passed: true`, largest stack 888 B, 0 SIMD, 0 errors; kernel build has only
   the pre-existing LNK4216 linker-info warning). `Trial\PreGspStageERun`,
   `Trial\PreGspStageE`, `Trial\PreGspPublish`, `Trial\PreGspIntr` and
