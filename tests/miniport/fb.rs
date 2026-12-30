@@ -14,6 +14,7 @@ const WPR_PROTECTED: (u64, u64) = (0x10_0000, 0x14_0000);
 struct SimBus {
     wpr: u32,
     vpr: u32,
+    vpr_scrub: bool,
     calls: usize,
     fail_at: usize,
     sticky_fail: bool,
@@ -24,6 +25,7 @@ impl SimBus {
         Self {
             wpr: 5,
             vpr: 7,
+            vpr_scrub: false,
             calls: 0,
             fail_at: 0,
             sticky_fail: false,
@@ -47,7 +49,7 @@ impl RegisterIo for SimBus {
         Ok(match offset {
             0x100ce0 => 0x2b, // 4 GiB usable
             0x12006c => 2,
-            0x100cd0 => self.vpr,
+            0x100cd0 => self.vpr | u32::from(self.vpr_scrub && self.vpr == 2) << 4,
             0x100cd4 => {
                 self.wpr
                     | match self.wpr {
@@ -84,6 +86,20 @@ fn fb_owner_discovers_vram_and_allocates_aligned_non_overlapping_ranges() {
     // The selectors were restored to their original values.
     assert_eq!((bus.wpr, bus.vpr), (5, 7));
     assert_eq!(owner.bytes(), FOUR_GIB);
+    assert_eq!(
+        owner.protected(),
+        [
+            Some(vram::Range {
+                start: 0x10_0000,
+                end: 0x14_0000,
+            }),
+            Some(vram::Range {
+                start: 0x30_0000,
+                end: 0x34_0000,
+            }),
+        ]
+    );
+    assert_eq!(FbOwner::empty().protected(), [None, None]);
     let snapshot: Vec<(u64, u64)> = owner.free_ranges().to_vec();
     for &(start, end) in &snapshot {
         assert!(start >= 0x40000, "VGA range excluded");
@@ -185,4 +201,12 @@ fn fb_owner_failure_restores_selectors_and_reports_probe_or_recovery_errors() {
         error,
         FbError::Recovery(vram::Error::Register(NvStatus::INVALID_ARGUMENT))
     );
+
+    // An active VPR scrub requirement refuses discovery and restores the
+    // original selectors, so no Stage F plan can be built over a locked VPR.
+    let mut bus = SimBus::new();
+    bus.vpr_scrub = true;
+    let error = FbOwner::discover(&mut bus).err().unwrap();
+    assert_eq!(error, FbError::Probe(vram::Error::VprScrubRequired));
+    assert_eq!((bus.wpr, bus.vpr), (5, 7));
 }

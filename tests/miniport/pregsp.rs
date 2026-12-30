@@ -444,7 +444,14 @@ fn stage_f_plan_uses_probe_vram_and_bar1() {
     mapped.write32(0x0010_0ce0, 0x2b).unwrap(); // 4 GiB usable VRAM
     let plan = stage_f_plan(&mapped, 256 << 20, 64 << 20).expect("4 GiB plan");
     assert_eq!(plan.fb_bytes, 4 << 30);
-    assert_eq!(plan.windows_local_upper_bound, (4 << 30) - (64 << 20));
+    assert_eq!(
+        plan.excluded_bytes,
+        nv_win_core::gpu::pre_gsp::wddm_plan::VGA_DISPLAY_BYTES
+    );
+    assert_eq!(
+        plan.windows_local_upper_bound,
+        (4 << 30) - (64 << 20) - nv_win_core::gpu::pre_gsp::wddm_plan::VGA_DISPLAY_BYTES
+    );
     assert_eq!(plan.bar1_bytes, 256 << 20);
     assert_eq!(
         plan.reference_local_span,
@@ -460,7 +467,10 @@ fn stage_f_plan_uses_probe_vram_and_bar1() {
         pages: 0x400,
     };
     let seg = stage_f_segments(&mapped, 256 << 20, Some(host)).expect("segment preview");
-    assert_eq!(seg.local_bytes, 4 << 30);
+    assert_eq!(
+        seg.local_bytes,
+        (4 << 30) - nv_win_core::gpu::pre_gsp::wddm_plan::VGA_DISPLAY_BYTES
+    );
     assert_eq!(seg.aperture_bytes, 8 << 30);
     assert_eq!(seg.host_aperture, Some(host));
     assert_eq!(
@@ -476,7 +486,7 @@ fn stage_f_plan_uses_probe_vram_and_bar1() {
     .unwrap();
     assert_eq!(
         u64::from_le_bytes(descriptor[0x10..0x18].try_into().unwrap()),
-        4 << 30
+        (4 << 30) - nv_win_core::gpu::pre_gsp::wddm_plan::VGA_DISPLAY_BYTES
     );
     assert_eq!(
         u64::from_le_bytes(descriptor[0x28..0x30].try_into().unwrap()),
@@ -535,6 +545,78 @@ fn stage_f_plan_uses_probe_vram_and_bar1() {
     let error = stage_f_plan(&mapped, 0, 0).unwrap_err();
     assert_eq!((error.code, error.detail), (11, 2));
     unsafe { mapped.unmap() };
+}
+
+/// Stage F publication subtracts discovered WPR protected ranges and the
+/// reserved VGA/display aperture from the Windows local segment budget.
+#[test]
+fn stage_f_plan_excludes_discovered_wpr_and_vga_display_ranges() {
+    use nv_win_core::gpu::pre_gsp::state_probe::PreGspStateProbe;
+    use nv_win_core::gpu::pre_gsp::wddm_plan;
+    use nv_win_core::mmu::vram::Range;
+
+    let mut io = MockVramIo {
+        wpr: 5,
+        vpr: 7,
+        vram_word: 0x2b, // 4 GiB usable VRAM
+    };
+    let owner = FbOwner::discover(&mut io).expect("mock VRAM discovery");
+    assert_eq!(
+        owner.protected(),
+        [
+            Some(Range {
+                start: 0x10_0000,
+                end: 0x14_0000,
+            }),
+            Some(Range {
+                start: 0x30_0000,
+                end: 0x34_0000,
+            }),
+        ]
+    );
+    let protected = owner.protected();
+    let mut excluded = [Range { start: 0, end: 0 }; 3];
+    let mut count = 0;
+    for range in protected.into_iter().flatten() {
+        excluded[count] = range;
+        count += 1;
+    }
+    // A caller-supplied display/firmware reservation is merged in as well.
+    excluded[count] = Range {
+        start: 0x40_0000,
+        end: 0x50_0000,
+    };
+    count += 1;
+    let probe = PreGspStateProbe {
+        boot0: 0x1370_00a1,
+        devinit_status: 2,
+        pmc_enable: 0,
+        local_memory_range: 0x2b,
+        wpr_info: 0,
+        vpr_info: 0,
+        strap: 0,
+        fb_10ebb0: 0,
+        pmu_cpuctl: 0,
+        sec2_cpuctl: 0,
+    };
+    let plan = crate::stage_f::PreGspRuntime::plan_from_probe(
+        &probe,
+        256 << 20,
+        16 << 30,
+        None,
+        wddm_plan::GP107_RESERVED_BYTES,
+        &excluded[..count],
+    )
+    .expect("4 GiB plan with exclusions");
+    assert_eq!(
+        plan.memory.excluded_bytes,
+        wddm_plan::VGA_DISPLAY_BYTES + 0x4_0000 + 0x4_0000 + 0x10_0000
+    );
+    assert_eq!(
+        plan.segments.local_bytes,
+        (3840 << 20) - wddm_plan::VGA_DISPLAY_BYTES - 0x4_0000 - 0x4_0000 - 0x10_0000
+    );
+    assert!(plan.segments.local_bytes < (3840 << 20));
 }
 
 /// Exercises the gated PRAMIN upload against the flat synthetic BAR0 mapping:

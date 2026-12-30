@@ -869,7 +869,7 @@ fn pre_gsp_published_segments_use_segment_plan_without_gsp_identity() {
         );
         assert_eq!(
             u64::from_le_bytes(local[0x10..0x18].try_into().unwrap()),
-            3840 << 20
+            (3840 << 20) - wddm_plan::VGA_DISPLAY_BYTES
         );
         assert_eq!(
             u64::from_le_bytes(local[0x28..0x30].try_into().unwrap()),
@@ -900,7 +900,7 @@ fn pre_gsp_published_segments_use_segment_plan_without_gsp_identity() {
             );
             assert_eq!(
                 u64::from_le_bytes(local[base + 16..base + 24].try_into().unwrap()),
-                3840 << 20
+                (3840 << 20) - wddm_plan::VGA_DISPLAY_BYTES
             );
         }
     });
@@ -1559,7 +1559,10 @@ fn pre_gsp_map_and_unmap_cpu_host_aperture_program_pascal_bar1_ptes() {
         assert_eq!(host.pages, 0xE00);
         publish_pre_gsp_for_test(ctx, Some(host), 16 << 30);
         assert_eq!(ctx.pre_gsp.plan.segments.host_aperture, Some(host));
-        assert_eq!(ctx.pre_gsp.plan.segments.local_bytes, 3840 << 20);
+        assert_eq!(
+            ctx.pre_gsp.plan.segments.local_bytes,
+            (3840 << 20) - nv_win_core::gpu::pre_gsp::wddm_plan::VGA_DISPLAY_BYTES
+        );
         ctx.access.bind();
         let bar = nv_win_abi::wddm::PciResourceBar {
             bar_index: 0,
