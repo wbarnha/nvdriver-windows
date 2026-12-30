@@ -719,6 +719,24 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
       `0x250000`, and `0xf0000` extra -> Display 6. Live `0x2a78`/reserved values on
       the dock remain unverified; the `GPU+0x98e` display-console top-extra path and
       full internal-heap/attribute sizing remain open.
+    - Stage F comptag/internal-heap lower-bound preview (`[V]` host-tested behind
+      `Trial\PreGspPublish`): `gp106::internal_heap_lower_bound` runs the stock
+      comptag and internal-heap producers on the live LTC count (`0x12006c` low 5
+      bits), LTC geometry (`0x17e3f4`) and the derived reserved region size:
+      `_nv045238rm` geometry, `_nv044284rm`/`_nv044460rm` comptag sizing on the
+      pre-reserved usable size with GP106 `0x800`/`0x10000` alignments, then
+      `_nv043815rm` on the post-reserved usable size with the known runlist
+      `0x70000`, USERD `0x200000` and smaller context `0x700000` terms. Attribute
+      buffer, fault/fault-method buffers, access map and PMA/context upper bound
+      are not yet derived and contribute zero or the smaller value, so the result
+      is explicitly a lower bound (synthetic 6 GiB / 6 LTC / `0x401c0002` /
+      `0x30000` reserved -> comptag `0x480000`, heap `0x1cb0000`; 4 GiB ->
+      comptag `0x300000`, heap `0x16f0000`). Stage F calls it after a derived
+      reserved region and logs `PreGspHeap` tag 1 `[ltc_count, comptag_bytes,
+      heap_lower_bound]` or tag 0 `[raw_ltc, raw_geometry, 0/1]`; diagnostic only,
+      never fails publication. Host test: core `gp106`
+      `internal_heap_lower_bound_matches_stock_comptag_and_heap_chain`. Live LTC
+      values and the remaining heap terms remain open.
     - Stage F hardware GPU UUID wiring (`[V]` host-tested behind `Trial\PreGspPublish`):
       `pre_gsp_publish` now calls `complete_pre_gsp_gpu_init` instead of passing `[0; 16]`.
       `dxgk::pre_gsp_gpu_uuid` reads the nine silicon fuse + PMC boot words through BAR0
@@ -1076,6 +1094,19 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
   `contracts::pre_gsp_stage_f_excludes_post_display_console_range_and_fails_closed`,
   Python stage-Pascal 31 / install-driver 25 cases, release `.sys` 877,056 bytes
   SHA-256 `f9431f2545ea95cc9b48bb5c0aa184bb9d5786b26d0fe898dae983289ae536d2`, PE gate
+  `passed: true`, largest stack 1016 B, 0 SIMD, 0 errors; kernel build has only the
+  pre-existing LNK4216 linker-info warning). `Trial\PreGspStageERun`,
+  `Trial\PreGspStageE`, `Trial\PreGspPublish`, `Trial\PreGspIntr` and
+  `Trial\PreGspGrOwn` remain host-tested only and are not enabled on the dock.
+- Validation after Stage F comptag/internal-heap lower-bound preview (`[V]`,
+  `target\validate-after-pascal-heap-lower-bound.log`): `tools\validate_all.ps1`
+  with LLVM on `PATH` **ALL 6/6 GATES PASSED** (fmt, clippy `-D warnings`,
+  workspace lib 6151 passed / 164 ignored incl. `gp106`
+  `internal_heap_lower_bound_matches_stock_comptag_and_heap_chain`, miniport 530
+  tests incl. updated
+  `contracts::pre_gsp_stage_f_excludes_post_display_console_range_and_fails_closed`,
+  Python stage-Pascal 31 / install-driver 25 cases, release `.sys` 878,080 bytes
+  SHA-256 `a5ff3456924bf678a3a95fab47ae2c16932c119d6c27c30cb5fe613ecb31917f`, PE gate
   `passed: true`, largest stack 1016 B, 0 SIMD, 0 errors; kernel build has only the
   pre-existing LNK4216 linker-info warning). `Trial\PreGspStageERun`,
   `Trial\PreGspStageE`, `Trial\PreGspPublish`, `Trial\PreGspIntr` and

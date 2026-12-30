@@ -897,6 +897,32 @@ gates passed; workspace lib 6150 passed / 164 ignored, miniport 530 passed,
 `f9431f2545ea95cc9b48bb5c0aa184bb9d5786b26d0fe898dae983289ae536d2`, largest
 stack 1016 B, 0 SIMD.
 
+**Stage F comptag/internal-heap lower-bound preview landed (`gp106.rs`,
+`stage_f.rs`, `[V]` host-tested behind `Trial\PreGspPublish`):**
+`gp106::internal_heap_lower_bound` runs the stock GP106 comptag and internal-heap
+producers on the live LTC count (`0x12006c` low five bits), LTC geometry
+(`0x17e3f4`) and the derived reserved region size: `_nv045238rm` geometry
+(unit/multiplier/per-line), `_nv044284rm`/`_nv044460rm` comptag sizing on the
+pre-reserved usable size with GP106's `0x800`/`0x10000` alignments, then
+`_nv043815rm` on the post-reserved usable size with the known runlist
+(`0x70000`), USERD (`0x200000`) and smaller context (`0x700000`) terms. The
+attribute buffer, framebuffer fault/fault-method buffers, access map and
+PMA/context upper-bound terms are not yet derived and contribute zero or the
+smaller value, so the result is explicitly a lower bound (e.g., synthetic GP106
+6 GiB / 6 LTC / `0x401c0002` / `0x30000` reserved -> comptag `0x480000`,
+internal heap `0x1cb0000`; 4 GiB -> comptag `0x300000`, heap `0x16f0000`).
+Stage F calls it from the derived-reserved-region path, logs `PreGspHeap` tag 1
+`[ltc_count, comptag_bytes, heap_lower_bound]` or tag 0 `[raw_ltc, raw_geometry,
+0/1]` for unreadable/invalid inputs, and never fails publication on this
+diagnostic record. Host test:
+`gp106::tests::internal_heap_lower_bound_matches_stock_comptag_and_heap_chain`.
+Still open: attribute-buffer/fault/PMA terms and live LTC values on the dock.
+Validation: `target\validate-after-pascal-heap-lower-bound.log` ALL 6/6 gates
+passed; workspace lib 6151 passed / 164 ignored, miniport 530 passed, `.sys`
+878,080 bytes SHA-256
+`a5ff3456924bf678a3a95fab47ae2c16932c119d6c27c30cb5fe613ecb31917f`, largest
+stack 1016 B, 0 SIMD.
+
 ### Stage F - WDDM adapter publication
 Only after the pre-GSP receipt proves MC/ACR/PMU/FECS and memory are owned can StartDevice
 attempt the existing WDDM publication path (VidMm VRAM/MMU segments, BARs, interrupts,
@@ -1209,7 +1235,9 @@ display fused off, 3 `[status|width<<32, height|pitch<<32, physical]`), `PreGspC
 extra_bytes, 0]` or tag 0 `[raw, 0x100000, 0]`), `PreGspResv` (tag 1
 `[reserved_base, reserved_size, hidden_bytes]` for the derived GP106/Pascal
 reserved region, or tag 0 `[raw_2a78, vga_unreadable|detail, 0]` on unreadable
-fallback/derivation failure), `PreGspDispRes` (`[1, start, end, bytes]` for the
+fallback/derivation failure), `PreGspHeap` (tag 1 `[ltc_count, comptag_bytes,
+heap_lower_bound]` from `0x12006c`/`0x17e3f4`, or tag 0 `[raw_ltc,
+raw_geometry, 0/1]`; diagnostic only), `PreGspDispRes` (`[1, start, end, bytes]` for the
 Pascal EVO top-of-VRAM reservation: derived reserved region + ISO heap
 `0x240000`, or fallback `0x250000` + VGA extra; tag 0 `[0, detail, 0, 0]`
 including detail 6), `PreGspUuid` (`[1, uuid_lo, uuid_hi, 0]` or

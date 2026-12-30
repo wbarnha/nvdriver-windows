@@ -39,20 +39,21 @@ driver, certificate, or GPU state was changed.**
   `_nv060396rm`; NvDisplay `0x625f04` is not used), `PreGspResv` for the derived
   GP106/Pascal reserved region (`0x2a78` fault-buffer entries -> hidden BAR2
   bytes + BAR2 page levels + BAR1/BAR2 instance blocks + display prefix +
-  VGA extra), and `PreGspDispRes` for the combined reserved region + 4-head
-  ISO heap top-of-VRAM reservation when display is fused on (baseline
-  `0x270000`; `0x2b0000` with a 256 KiB VGA workspace; fallback `0x350000` for
-  an unreadable VGA register; unreadable `0x2a78` falls back to `0x250000`;
-  readable inputs that reach the 1 MiB reserved-region limit fail closed with
-  Display 6); if the dock GPU is not the POST device,
-  `DxgkCbAcquirePostDisplayOwnership` may return an empty framebuffer and no
-  console range is subtracted. It also logs `PreGspUuid` tag 1 `[uuid_lo,
-  uuid_hi, 0]` after completing GPU init with the hardware fuse SHA-1 UUID (tag
-  0 means a fuse/PMC read was unreadable and the zero placeholder was kept;
-  publication still succeeds). Validated build:
-  `.sys` 877,056 bytes SHA-256
-  `f9431f2545ea95cc9b48bb5c0aa184bb9d5786b26d0fe898dae983289ae536d2` (see
-  `target\validate-after-pascal-reserved-region.log`); re-run
+  VGA extra), `PreGspHeap` for the diagnostic comptag/internal-heap lower bound
+  from LTC count `0x12006c` and geometry `0x17e3f4`, and `PreGspDispRes` for the
+  combined reserved region + 4-head ISO heap top-of-VRAM reservation when
+  display is fused on (baseline `0x270000`; `0x2b0000` with a 256 KiB VGA
+  workspace; fallback `0x350000` for an unreadable VGA register; unreadable
+  `0x2a78` falls back to `0x250000`; readable inputs that reach the 1 MiB
+  reserved-region limit fail closed with Display 6); if the dock GPU is not the
+  POST device, `DxgkCbAcquirePostDisplayOwnership` may return an empty
+  framebuffer and no console range is subtracted. It also logs `PreGspUuid` tag
+  1 `[uuid_lo, uuid_hi, 0]` after completing GPU init with the hardware fuse
+  SHA-1 UUID (tag 0 means a fuse/PMC read was unreadable and the zero
+  placeholder was kept; publication still succeeds). Validated build:
+  `.sys` 878,080 bytes SHA-256
+  `a5ff3456924bf678a3a95fab47ae2c16932c119d6c27c30cb5fe613ecb31917f` (see
+  `target\validate-after-pascal-heap-lower-bound.log`); re-run
   `tools\validate_all.ps1` at start and record the current hash in `HANDOFF.md`.
 - No `NvdriverBootGuard` scheduled task or state directory exists.
 - Free space on C: ~59 GiB (enough for the ~80 MiB host-UMD package).

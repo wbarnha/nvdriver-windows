@@ -259,7 +259,9 @@ returns `STATUS_NOT_SUPPORTED` (Code 43). Everything below M0 is planned work.
   register `0x619f04` (`_nv060396rm`; NvDisplay `0x625f04` remains unused for
   Pascal EVO), then combined with the 4-head ISO heap (`0x24_0000`) as a
   top-of-VRAM exclusion (`PreGspVga`/`PreGspResv`/`PreGspDispRes`), removed
-  from the driver heap; unreadable register words fall back to the
+  from the driver heap; a diagnostic `PreGspHeap` record derives the comptag
+  store and internal-heap lower bound from `0x12006c`/`0x17e3f4` when the
+  reserved region derives. Unreadable register words fall back to the
   conservative `0x250000` + VGA-extra range and a derived reserved region
   reaching 1 MiB fails closed. Stage F publication now also reads the nine silicon fuse/PMC words through
   BAR0 and completes GPU init with the 580.178.04 `_nv048788rm` SHA-1 hardware GPU UUID

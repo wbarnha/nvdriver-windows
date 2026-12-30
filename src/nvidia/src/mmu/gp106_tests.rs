@@ -561,3 +561,40 @@ fn reserved_region_matches_stock_chain_for_display_and_vga_extra() {
         Err(p::Error::Status(0x1a))
     );
 }
+
+#[test]
+fn internal_heap_lower_bound_matches_stock_comptag_and_heap_chain() {
+    // Synthetic GP106 values: 6 LTCs, geometry 0x401c0002 (unit 0x200,
+    // multiplier 4, per-line 2), 6 GiB usable, 0x30000 display reserved.
+    let six = internal_heap_lower_bound(6 << 30, 0x30000, 6, 0x401c0002).unwrap();
+    assert_eq!(six.ltc_count, 6);
+    assert_eq!(six.geometry.unit, 0x200);
+    assert_eq!(six.geometry.multiplier, 4);
+    assert_eq!(six.geometry.per_line, 2);
+    let store = six.comptag.unwrap();
+    assert_eq!(store.lines, 0x1_8000);
+    assert_eq!(store.request.size, 0x48_0000);
+    assert_eq!(store.request.alignment, 0x3_0000);
+    assert!(store.request.small_pages);
+    assert_eq!(six.usable_after_reserved, (6 << 30) - 0x30000);
+    assert_eq!(six.known_other_bytes, 0x97_0000);
+    assert_eq!(six.bytes, 0x1cb_0000);
+
+    // 4 GiB usable: 0x10000 lines, 0x300000 comptag store, heap lower bound
+    // 0x16f0000 with the same 0x30000 reserved region.
+    let four = internal_heap_lower_bound(4 << 30, 0x30000, 6, 0x401c0002).unwrap();
+    let store = four.comptag.unwrap();
+    assert_eq!(store.lines, 0x1_0000);
+    assert_eq!(store.request.size, 0x30_0000);
+    assert_eq!(four.bytes, 0x16f_0000);
+
+    // Zero LTC count hits the stock assertion; reserved > usable is rejected.
+    assert_eq!(
+        internal_heap_lower_bound(4 << 30, 0x30000, 0, 0x401c0002),
+        Err(p::Error::Asserted(0x3f1))
+    );
+    assert_eq!(
+        internal_heap_lower_bound(0x10000, 0x20000, 6, 0x401c0002),
+        Err(p::Error::Regions)
+    );
+}

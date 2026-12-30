@@ -22,9 +22,10 @@ the recommended path is an isolated test environment.
   `DxgkCbAcquirePostDisplayOwnership` + display-fuse gating, host-mocked Pascal
   EVO display-instance/ISO internal reservations plus the derived Pascal EVO
   VGA-workspace register (`0x619f04`; NvDisplay `0x625f04` remains unused for
-  EVO) and GP106/Pascal reserved-region chain (`0x2a78` fault entries + BAR2
-  page levels), and host-mocked hardware fuse-derived GPU UUID completion
-  (`PreGspUuid`) from the Windows local budget);
+  EVO), the GP106/Pascal reserved-region chain (`0x2a78` fault entries + BAR2
+  page levels) and the diagnostic comptag/internal-heap lower bound
+  (`0x12006c`/`0x17e3f4`), and host-mocked hardware fuse-derived GPU UUID
+  completion (`PreGspUuid`) from the Windows local budget);
   `tools\validate_all.ps1` 6/6 gates pass with LLVM on `PATH`.
   StartDevice on Pascal is still fail-closed: read-only preflight, logs
   `PreGspProbe`, `PreGspCfg`, `PreGspFw` (43-role container), `PreGspStop` code
@@ -337,8 +338,9 @@ writes, the BAR1 table owner, engine discovery, the Stage E GR path, persistent
 GR ownership, per-channel GR context mapping, per-PDB TLB invalidation, 2 MiB
 large-page PTE encoding, Stage F VGA/display + WPR segment exclusions,
 POST-display console discovery, Pascal EVO display-instance/ISO reservations,
-the EVO VGA-workspace register (`0x619f04`) and GP106/Pascal reserved-region
-derivation (`0x2a78` fault entries + BAR2 page levels), the fuse-derived GPU
+the EVO VGA-workspace register (`0x619f04`), GP106/Pascal reserved-region
+derivation (`0x2a78` fault entries + BAR2 page levels) and the LTC/comptag/
+internal-heap lower-bound preview (`0x12006c`/`0x17e3f4`), the fuse-derived GPU
 UUID wire-up, the interrupt path and the host-aperture DDIs are host-mocked
 only.
 Expected records: `PreGspIntr`, `PreGspIntrCfg` (with `Trial\PreGspIntr`:
@@ -370,7 +372,13 @@ reserved region: `_nv044065rm` display instance + `_nv044075rm` BAR1/BAR2
 instance blocks and BAR2 page levels from fault-buffer entries `0x2a78` +
 `_nv043997rm` VGA extra; tag 0 `[raw_2a78, vga_unreadable, 0]` when either
 register is unreadable and the conservative fallback range is used, or
-`[raw_2a78, detail, 0]` on derivation failure), `PreGspDispRes` (`[1, start,
+`[raw_2a78, detail, 0]` on derivation failure), `PreGspHeap` (diagnostic after
+a derived reserved region: tag 1 `[ltc_count, comptag_bytes, heap_lower_bound]`
+from `0x12006c`/`0x17e3f4` using `_nv045238rm`/`_nv044284rm` comptag sizing
+and `_nv043815rm` with the known runlist/USERD/context lower-bound terms; tag 0
+`[raw_ltc, raw_geometry, 0]` when either register is unreadable or
+`[raw_ltc, raw_geometry, 1]` on derivation failure; never fails publication),
+`PreGspDispRes` (`[1, start,
 end, bytes]` for the combined Pascal EVO top-of-VRAM reservation: derived
 reserved region + 4-head ISO heap `0x240000` when the registers are readable
 (baseline `0x30000 + 0x240000 = 0x270000` with no hidden window; `0x2b0000`
