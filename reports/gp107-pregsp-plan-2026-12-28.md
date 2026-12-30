@@ -492,10 +492,26 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
       silicon verification; diagnostic cleanup resets GR and discards the golden context.
       `Trial\PreGspStageERun`, `Trial\PreGspStageE` and `Trial\PreGspPublish` remain disabled
       on the dock.
-- Gap: the six-client PMU ACR shadow, SEC2 runner/PMU start and VRAM owner are staged/wired
-  offline, but live hardware readiness still needs exclusive framebuffer ownership/display
-  reservation policy, kernel DMA/IOMMU + BAR2/PRAMIN ownership, and hardware verification of
-  the GP107 PTOP/SEC2/PMU sequences.
+    - Hardware interrupt path (`Trial\PreGspIntr`, host-mocked):
+      `EnginePlan` carries `routing` decoded from PTOP (`Routing::from_words`, present-LCE
+      mask from the discovered rows). Core `pre_gsp::intr_plan` builds an 11-route table
+      (GR0, present LCEs, fixed PMU stall bit 24) all on message/vector 0; `enable` RMWs GR
+      `0x400124` + CE `0x10440c+0x80i` + FECS host `0x409c24` and PMC enables (`0x164`/`0x160`),
+      re-arms XVE single MSI `0x88704=0` only in PCI MSI mode (MSI-X capability selects no
+      XVE write), and rolls back on pre-enable failures. `service_top` handles GR/CE
+      non-stall, PGRAPH `0x400100`, FECS host `0x409c18` + FECS/GPCCS Falcon pending, and PMU
+      Falcon pending; owned stall bits re-enable only after source clear, else park for
+      `rearm_parked`. Kernel `pregsp_intr::State` + `RawBar0Io` wire `pre_gsp_publish`
+      (`PreGspIntrCfg`, fail-closed `PreGspPub` code 11), the completion worker
+      (`PreGspIntrEn`, synchronized enable/rearm, `PreGspIntrTop`/`PreGspIntrSrc`, wake-event
+      wait with 100 us/1 ms fallback), `dxgk_ddi_interrupt_routine`/`dpc_routine` message 0
+      routing, and stop mask/reset. Host tests: core `intr_plan` 10, miniport `pregsp_intr` 4,
+      contracts ISR/DPC, stage_f interrupt-wake tracked-fence completion. `Trial\PreGspIntr`
+      requires `Trial\PreGspPublish`; both remain host-tested only.
+- Gap: the six-client PMU ACR shadow, SEC2 runner/PMU start, VRAM owner and host-tested
+  interrupt path are staged/wired offline, but live hardware readiness still needs exclusive
+  framebuffer ownership/display reservation policy, kernel DMA/IOMMU + BAR2/PRAMIN ownership,
+  and hardware verification of the GP107 PTOP/SEC2/PMU/interrupt sequences.
 - Validation after Stage B (`[V]`, `target\validate-after-stageb-final.log`):
   `tools\validate_all.ps1` with LLVM on `PATH` **ALL 6/6 GATES PASSED** (fmt, clippy
   `-D warnings`, workspace + miniport 443 tests + Python gate tests, release `.sys`
@@ -676,6 +692,18 @@ Upstream context: issue `#86` (Pascal tier, GP102 / GTX 1080 Ti). `#88`-`#91` me
   largest stack 888 B, 0 SIMD, 0 errors; kernel build has only the pre-existing LNK4216
   linker-info warning). `Trial\PreGspStageERun`, `Trial\PreGspStageE` and
   `Trial\PreGspPublish` remain host-tested only and are not enabled on the dock.
+- Validation after GP10x pre-GSP hardware interrupt path (`[V]`,
+  `target\validate-after-pascal-intr.log`): `tools\validate_all.ps1` with LLVM on
+  `PATH` **ALL 6/6 GATES PASSED** (fmt, clippy `-D warnings`, workspace lib 6138
+  passed / 164 ignored incl. 10 `intr_plan` tests, miniport 491 tests incl.
+  `pregsp_intr` 4, contracts ISR/DPC integration and `stage_f` interrupt-wake
+  tracked-fence completion, Python gate tests, release `.sys` 839,168 bytes
+  SHA-256
+  `d50c4cd9884e4b8875337322da5d01919c90bb684847899af85a2a99b5ecd3bc`, PE gate
+  `passed: true`, largest stack 888 B, 0 SIMD, 0 errors; kernel build has only
+  the pre-existing LNK4216 linker-info warning). `Trial\PreGspStageERun`,
+  `Trial\PreGspStageE`, `Trial\PreGspPublish` and `Trial\PreGspIntr` remain
+  host-tested only and are not enabled on the dock.
 
 ## Work plan
 

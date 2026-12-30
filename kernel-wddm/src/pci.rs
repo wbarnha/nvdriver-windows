@@ -159,6 +159,10 @@ impl RawBar0 {
         }
     }
 
+    pub(crate) fn contains32(&self, offset: u32) -> bool {
+        self.at(offset).is_some()
+    }
+
     fn at(&self, offset: u32) -> Option<*mut u32> {
         let off = offset as usize;
         if self.base.is_null() || off.checked_add(4).is_none_or(|end| end > self.size) {
@@ -169,19 +173,48 @@ impl RawBar0 {
     }
 }
 
+/// A mapped register word. Aligned accesses use one volatile 32-bit load/store;
+/// an unaligned offset (only reachable through the generic host fixture) is
+/// performed bytewise so the volatile pointer precondition is never violated.
+#[inline]
+fn read_word(base: *mut u8, off: usize) -> u32 {
+    if off & 3 == 0 {
+        // SAFETY: caller checked `[off, off + 4)` inside the mapping.
+        unsafe { core::ptr::read_volatile(base.add(off).cast::<u32>()) }
+    } else {
+        let mut bytes = [0u8; 4];
+        for (index, byte) in bytes.iter_mut().enumerate() {
+            // SAFETY: caller checked the four-byte range inside the mapping.
+            *byte = unsafe { core::ptr::read_volatile(base.add(off + index)) };
+        }
+        u32::from_le_bytes(bytes)
+    }
+}
+
+#[inline]
+fn write_word(base: *mut u8, off: usize, value: u32) {
+    if off & 3 == 0 {
+        // SAFETY: caller checked `[off, off + 4)` inside the mapping.
+        unsafe { core::ptr::write_volatile(base.add(off).cast::<u32>(), value) }
+    } else {
+        for (index, byte) in value.to_le_bytes().into_iter().enumerate() {
+            // SAFETY: caller checked the four-byte range inside the mapping.
+            unsafe { core::ptr::write_volatile(base.add(off + index), byte) };
+        }
+    }
+}
+
 impl MmioAccess for RawBar0 {
     fn read32(&self, offset: u32) -> u32 {
-        match self.at(offset) {
-            // SAFETY: a mapped register word.
-            Some(p) => unsafe { core::ptr::read_volatile(p) },
-            None => u32::MAX,
+        if self.at(offset).is_none() {
+            return u32::MAX;
         }
+        read_word(self.base, offset as usize)
     }
 
     fn write32(&mut self, offset: u32, value: u32) {
-        if let Some(p) = self.at(offset) {
-            // SAFETY: a mapped register word.
-            unsafe { core::ptr::write_volatile(p, value) }
+        if self.at(offset).is_some() {
+            write_word(self.base, offset as usize, value);
         }
     }
 }
@@ -192,7 +225,7 @@ impl MmioAccess for MappedBar0 {
         if self.base.is_null() || off.checked_add(4).is_none_or(|end| end > self.size) {
             return u32::MAX;
         }
-        let value = unsafe { core::ptr::read_volatile(self.base.add(off).cast::<u32>()) };
+        let value = read_word(self.base, off);
         // Host mock: the GPU bus-flush register is self-clearing on hardware;
         // the read following the store completes the posted flush.
         #[cfg(test)]
@@ -207,7 +240,7 @@ impl MmioAccess for MappedBar0 {
         if self.base.is_null() || off.checked_add(4).is_none_or(|end| end > self.size) {
             return;
         }
-        unsafe { core::ptr::write_volatile(self.base.add(off).cast::<u32>(), value) }
+        write_word(self.base, off, value);
     }
 }
 

@@ -9,6 +9,7 @@
 
 #![forbid(unsafe_code)]
 
+use crate::gpu::gp102_nonstall::{PtopError, Routing};
 use crate::gpu::registers::RegisterIo;
 use crate::gpu::timeout::GpuId;
 use crate::gpu::RuntimeVariant;
@@ -73,6 +74,9 @@ pub struct EnginePlan {
     pub copy_engines: u8,
     pub mask: [u64; 2],
     pub gr: GrEngine,
+    /// PMC interrupt routing decoded from the same PTOP snapshot for the
+    /// discovered graphics and present LCE rows.
+    pub routing: Routing,
 }
 
 /// Reads the GP104-profile FIFO/PTOP topology from `io` into `scratch` (which
@@ -107,7 +111,14 @@ pub fn discover_pascal<const N: usize>(
     let inventory = EngineInventory::from_hardware_records(rows).map_err(Error::Inventory)?;
     let mut gr = GrEngine::EMPTY;
     let mut copy_engines = 0u8;
+    let mut ce_present = 0u32;
     for row in rows {
+        if row.device_type() == 0x13 && row.instance() < 32 {
+            let inst = row.instance();
+            if (inst as usize) < crate::gpu::gp102_nonstall::MAX_LCE {
+                ce_present |= 1 << inst;
+            }
+        }
         let rm_type = row.rm_type();
         if rm_type == RM_TYPE_GRAPHICS {
             if gr.present {
@@ -136,12 +147,22 @@ pub fn discover_pascal<const N: usize>(
     if !gr.present {
         return Err(Error::NoGraphics);
     }
+    let routing = match Routing::from_words(&scratch.device_words, ce_present) {
+        Ok(routing) => routing,
+        Err(PtopError::IncompleteChain) => {
+            return Err(Error::Discovery(engine_discovery::Error::IncompleteChain));
+        }
+        Err(PtopError::Bar0Failed) => {
+            return Err(Error::Discovery(engine_discovery::Error::MalformedChain));
+        }
+    };
     Ok(EnginePlan {
         inventory,
         hardware_count,
         copy_engines,
         mask: inventory.mask(),
         gr,
+        routing,
     })
 }
 
@@ -204,6 +225,9 @@ mod tests {
         assert_eq!(plan.gr.mc_index, 0x54);
         assert_eq!(plan.gr.pbdmas[0], 0);
         assert_eq!(plan.gr.pbdma_count, 1);
+        assert_eq!(plan.routing.gr_bit, 12);
+        assert_eq!(plan.routing.ce_bit[0], 14);
+        assert_eq!(plan.routing.ce_bit[1], u32::MAX);
         // Public bits: GR 1, CE0 9, NVDEC 19, SEC2 38.
         assert_eq!(plan.mask, [(1 << 1) | (1 << 9) | (1 << 19) | (1 << 38), 0]);
         assert_eq!(plan.inventory.mask(), plan.mask);

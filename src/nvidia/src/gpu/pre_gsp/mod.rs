@@ -12,6 +12,7 @@ pub mod falcon;
 pub mod gr;
 pub mod gr_boot;
 pub mod gr_plan;
+pub mod intr_plan;
 pub mod mc;
 pub mod pascal_images;
 pub mod pmu;

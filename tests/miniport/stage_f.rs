@@ -805,3 +805,123 @@ fn bar1_host_aperture_owner_maps_unmaps_and_invalidates_big_pages() {
     assert_eq!(mapped.read32(0x2254).unwrap(), 0);
     unsafe { mapped.unmap() };
 }
+
+#[test]
+fn pre_gsp_interrupt_wake_completes_tracked_fence_after_gp_get_advances() {
+    use nv_win_abi::wddm::PciResourceBar;
+    use nv_win_core::gpu::gp102_nonstall::{IrqResult, Routing, MAX_LCE};
+    use nv_win_core::gpu::pre_gsp::intr_plan::Rearm;
+
+    let bar = PciResourceBar {
+        bar_index: 0,
+        flags: 0,
+        physical_address: 0x2000_0000,
+        size: 0x0080_0000,
+    };
+    let mut mapped = unsafe { MappedBar0::map(bar) }.expect("mock register BAR");
+    nv_win_core::gpu::MmioAccess::write32(&mut mapped, 0x0002_240c, 2);
+    nv_win_core::gpu::MmioAccess::write32(&mut mapped, 0x0010_0ce0, 0x2b);
+    nv_win_core::gpu::MmioAccess::write32(&mut mapped, 0x0012_006c, 2);
+    nv_win_core::gpu::MmioAccess::write32(&mut mapped, 0x0010_0cd0, 7);
+    nv_win_core::gpu::MmioAccess::write32(&mut mapped, 0x0010_0cd4, 5);
+    let (plan, owner) = PreGspRuntime::prepare_owned(
+        &mut mapped,
+        256 << 20,
+        16 << 30,
+        None,
+        wddm_plan::GP107_RESERVED_BYTES,
+    )
+    .unwrap();
+    let mut runtime = PreGspRuntime::default();
+    runtime.activate(plan, owner).unwrap();
+    nv_win_core::gpu::MmioAccess::write32(&mut mapped, 0x0010_0c80, 0x0020_8001);
+    let tables = runtime
+        .attach_root(&mut mapped, 0, 0x1234_5000, 512)
+        .unwrap();
+    let system = runtime.root_for_handle(0).unwrap();
+    let pages = PreGspRuntime::channel_pages(&system, tables);
+    crate::pascal_mmu::write_root_shim(&mut mapped, system.shim_fb, 0x1234_5000).unwrap();
+    crate::pascal_mmu::write_channel(&mut mapped, &pages).unwrap();
+    runtime.record_root(true, 0, 0x1234_5000, 512).unwrap();
+    runtime
+        .bind_bar1(&mut mapped, 0x5000_0000, 256 << 20)
+        .unwrap();
+
+    // Submit one tracked fence; GP_GET still equals its slot, so it is pending.
+    let tracked = runtime
+        .submit_command(&mut mapped, 0, 0x4000, 16, 21, 1, 0)
+        .unwrap()
+        .unwrap();
+    assert_eq!((tracked.gpfifo_offset, tracked.put), (0, 1));
+    assert_eq!(runtime.pending_count(), 1);
+    let mut batch = [CompletedFence::EMPTY; 4];
+    assert_eq!(
+        runtime.poll_completions(&mut mapped, &mut batch).unwrap(),
+        0
+    );
+
+    // Hardware non-stall interrupt for the graphics engine: the synchronized
+    // enable plus top-half decode records a wake and the DPC signals the
+    // completion thread event.
+    let state = crate::pregsp_intr::State::new();
+    unsafe { state.open() };
+    let mut ce_bit = [u32::MAX; MAX_LCE];
+    ce_bit[0] = 5;
+    ce_bit[2] = 7;
+    state
+        .configure(Routing { gr_bit: 12, ce_bit }, Rearm::Msi)
+        .unwrap();
+    for offset in [0x40_0124u32, 0x10_440c, 0x10_450c, 0x40_9c24] {
+        nv_win_core::gpu::MmioAccess::write32(&mut mapped, offset, 0);
+    }
+    let mut io = crate::pregsp_intr::RawBar0Io::new(unsafe { crate::pci::RawBar0::of(&mapped) });
+    state.arm();
+    assert!(state.enable_hw(&mut io));
+    nv_win_core::gpu::MmioAccess::write32(&mut mapped, 0x104, 1 << 12);
+    nv_win_core::gpu::MmioAccess::write32(&mut mapped, 0x40_0120, 2);
+    assert_eq!(state.service(&mut io, 0), IrqResult::WakeThread);
+    assert_eq!(
+        state.counter(crate::pregsp_intr::C_SLOTS),
+        1,
+        "hardware GR non-stall must decode to the GR slot"
+    );
+    state.deferred();
+    assert_ne!(
+        unsafe { crate::nt::KeReadStateEvent(state.wake_event()) },
+        0,
+        "DPC wake event must be signaled"
+    );
+
+    // Woken worker reads GP_GET through PRAMIN; hardware advanced past slot 0.
+    let pr = |address: u64| 0x0070_0000u32 + (address & 0xffff) as u32;
+    nv_win_core::gpu::MmioAccess::write32(&mut mapped, pr(system.userd_fb + 0x88), 1);
+    assert_eq!(
+        runtime.poll_completions(&mut mapped, &mut batch).unwrap(),
+        1,
+        "fence completes after the interrupt wake and GP_GET advance"
+    );
+    assert_eq!(batch[0].fence, 21);
+    assert_eq!((batch[0].node, batch[0].engine), (1, 0));
+    assert!(!batch[0].faulted && batch[0].channel == 0);
+    let seq = [batch[0].seq];
+    runtime.ack_completions(&seq);
+    assert_eq!(runtime.pending_count(), 0);
+    assert_eq!(
+        runtime.poll_completions(&mut mapped, &mut batch).unwrap(),
+        0
+    );
+
+    assert!(state.close());
+    state.mask_hw(&mut io);
+    state.disarm();
+    assert_eq!(
+        nv_win_core::gpu::MmioAccess::read32(&mapped, 0x184),
+        (1 << 12) | (1 << 5) | (1 << 7)
+    );
+    assert_eq!(
+        nv_win_core::gpu::MmioAccess::read32(&mapped, 0x180),
+        (1 << 12) | (1 << 24)
+    );
+    runtime.unpublish(&mut mapped);
+    unsafe { mapped.unmap() };
+}

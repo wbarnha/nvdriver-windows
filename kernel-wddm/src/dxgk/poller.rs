@@ -3,8 +3,9 @@
 //! until the nonalertable join has completed. All creator calls are serialized
 //! by the adapter lifecycle at PASSIVE_LEVEL. Only the worker calls arrive.
 use crate::nt::{
-    KEvent, KeInitializeEvent, KeReadStateEvent, KeSetEvent, KeWaitForMultipleObjects,
-    KeWaitForSingleObject, NtStatusRaw, PsCreateSystemThread, PsGetCurrentThread, Pvoid, ZwClose,
+    KEvent, KeDelayExecutionThread, KeInitializeEvent, KeReadStateEvent, KeSetEvent,
+    KeWaitForMultipleObjects, KeWaitForSingleObject, NtStatusRaw, PsCreateSystemThread,
+    PsGetCurrentThread, Pvoid, ZwClose,
 };
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
@@ -141,5 +142,28 @@ impl Worker {
             KeWaitForMultipleObjects(2, events.as_mut_ptr(), 1, 0, 0, 0, null(), null_mut())
         };
         status <= 0 || self.stopping() || unsafe { KeReadStateEvent(self.stop.get()) } != 0
+    }
+
+    /// Bounded variant: waits up to `timeout_100ns` (100 ns units) for
+    /// `self.stop` or an interrupt wake event. Returns `true` when stopping.
+    pub(super) unsafe fn wait_stop_or_wake_timeout(
+        &self,
+        wake: *mut KEvent,
+        timeout_100ns: i64,
+    ) -> bool {
+        if self.stopping() {
+            return true;
+        }
+        if wake.is_null() {
+            let interval = -timeout_100ns;
+            unsafe { KeDelayExecutionThread(0, 0, &interval) };
+            return self.stopping();
+        }
+        let mut events = [self.stop.get().cast(), wake.cast()];
+        let timeout = -timeout_100ns;
+        let status = unsafe {
+            KeWaitForMultipleObjects(2, events.as_mut_ptr(), 1, 0, 0, 0, &timeout, null_mut())
+        };
+        status == 0 || self.stopping() || unsafe { KeReadStateEvent(self.stop.get()) } != 0
     }
 }

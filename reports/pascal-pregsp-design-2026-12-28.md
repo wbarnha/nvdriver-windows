@@ -444,12 +444,72 @@ error `[17, detail, 0]` (`ERR_GR_RUN = 17`), tag 4 cleanup/restore error `[detai
 (the staging leases are not released when cleanup fails). Host tests: core `gr_boot` 5
 (mock GP107 sequence, invalid inputs, mailbox-6/size rejection, real-container netlist, MMU
 snapshot/restore) + `gr_plan` 3 (including the page-table builder); miniport `pregsp` 11
-including the real-container prepare with table lease. Still host-mocked only: no hardware interrupt path,
-golden-context persistence for a live WDDM channel, or silicon validation; the diagnostic
+including the real-container prepare with table lease. Still host-mocked only:
+golden-context persistence for a live WDDM channel or silicon validation; the diagnostic
 cleanup deliberately resets GR and discards the golden context. `Trial\PreGspStageERun` is
 not approved for the dock. Validation: `target\validate-after-pascal-gr-bringup.log` ALL 6/6
 gates passed; workspace lib 6128 passed / 164 ignored, miniport 485 passed, `.sys` 832,000
 bytes SHA-256 `51df19a0e7bfd68e618f1a877cb5ba70836aac420e33e04bb609de75ac4e7191`, largest
+stack 888 B, 0 SIMD.
+
+**Pre-GSP Pascal hardware interrupt path landed (`pre_gsp/intr_plan.rs`,
+`kernel-wddm/src/pregsp_intr.rs`, `dxgk.rs`, `[V]` host-mocked, behind
+`Trial\PreGspIntr`):** `EnginePlan` now carries `routing: gp102_nonstall::Routing`,
+decoded by the new pure `Routing::from_words` from the same PTOP snapshot and the
+CE-present mask derived from the discovered rows (GP107 exposes GR bit 12 plus
+its present LCEs, e.g. CE0/CE2, not GP102's fixed CE0..CE3). `intr_plan::Table`
+builds up to 11 routes (GR0 engine 84, present LCEs 15+i, fixed PMU engine 14
+on stall bit 24); all routes map to MSI/MSI-X message/vector 0 matching the INF's
+`MessageNumberLimit=1`, and an unowned message number is rejected without touching
+BAR0. `intr_plan::enable` RMW-enables GR non-stall (`0x400124` bit 1), each
+present CE non-stall (`0x10440c + 0x80*i` bit 1), and the FECS host interrupt
+(`0x409c24 |= 0xe0002`), clears stale GR/CE non-stall and FECS host status, sets
+the PMC non-stall/stall enables (`0x164`/`0x160`), and writes the XVE single-MSI
+re-arm (`0x88704 = 0`) only when the PCI capability chain reports MSI (MSI-X
+capability `0x11` takes precedence and needs no XVE write; no MSI/X means none).
+Source enables are restored on any pre-enable read/status failure; `disable`
+clears PMC enables, the source bits and owned pending status.
+`intr_plan::service_top` uses `gp102_nonstall::top` for GR/CE non-stall and the
+masked GR stall bit, then decodes and W1C-clears `NV_PGRAPH_INTR` (`0x400100`),
+FECS host status (`0x409c18` via `0x409c20`), FECS/GPCCS Falcon
+`IRQSTAT & IRQMASK & IRQDEST` (via `IRQSCLR`), and PMU stall bit 24 with the PMU
+Falcon pending mask/clear (`0x10a008`/`0x10a018`/`0x10a01c`/`0x10a004`). It
+skips MSI re-arm on a checked-read/write/PRI fault, preserves committed
+acknowledgements, and re-enables owned stall bits only when the source registers
+read clear; otherwise the bits are parked and `rearm_parked` retries them after
+`PMC_INTR_STALL` is clear (and `PGRAPH_INTR == 0` for GR stall).
+Kernel `pregsp_intr::State` (zero-valid, SynchronizationEvent opened at device
+start, atomic live/closed/armed/fired/parked, per-start counters and a capped
+64-record top snapshot) and `RawBar0Io` (latches out-of-range/PRI-fault reads).
+`pre_gsp_publish` behind `Trial\PreGspIntr` configures the route table from
+`plan.routing` and the PCI interrupt capability mode before publication; a
+missing GR route fails closed (`PreGspIntrCfg [0, detail, 0, 0]`,
+`PreGspPub` code 11). The pre-GSP completion worker arms the hardware under
+`DxgkCbSynchronizeExecution` message 0 once access is bound, logs `PreGspIntrEn`
+`[1, nonstall_mask, stall_mask, rearm]` or `[0, code, 0, 0]`, retries parked
+bits through the synchronized switch, logs `PreGspIntrTop` `[flags, slots |
+stuck<<32, pgraph | pgraph_after<<32, parked | foreign<<32]` and
+`PreGspIntrSrc` `[fecs_host, fecs_falcon | gpccs_falcon<<32, pmu_status,
+pmu_pending]`, and waits on the adapter wake event with the existing 100 us/1 ms
+timeout fallback. `dxgk_ddi_interrupt_routine` services live pre-GSP message
+numbers and queues the DPC on any claimed event; `dxgk_ddi_dpc_routine` signals
+the worker event through `deferred()`. `stop_runtime_for` joins the worker and
+masks under the interrupt lock (`close`/`mask_hw`/`disarm`), and
+`release_device_info` resets the state. `PreGspIntrCfg` tag 1 logs
+`[gr_bit, ce_mask | nonstall<<32, stall | rearm<<32 | vector_mask<<40]`.
+Host tests: core `intr_plan` 10 (GP107 route table/message filter, enable/disable
+rollback, GR/CE/PGRAPH/FECS/GPCCS/PMU decode and clear, parked rearm, bus-failure
+re-arm skip, PTOP words) + `engine_plan` routing assertion; miniport
+`pregsp_intr` 4 (capability mode, lifecycle enable/service/deferred/mask,
+unmapped fail-closed, no-work deferred), `contracts` ISR/DPC integration, and
+`stage_f` tracked-fence wake/completion after hardware GR non-stall + GP_GET
+advance. Still host-mocked only: live GP107 delivery and PGRAPH exception
+recovery are not silicon-verified; persistent PGRAPH faults remain parked rather
+than resetting the channel. `Trial\PreGspIntr` requires `Trial\PreGspPublish` and
+is not approved for the dock. Validation: `target\validate-after-pascal-intr.log`
+ALL 6/6 gates passed; workspace lib 6138 passed / 164 ignored, miniport 491
+passed, `.sys` 839,168 bytes SHA-256
+`d50c4cd9884e4b8875337322da5d01919c90bb684847899af85a2a99b5ecd3bc`, largest
 stack 888 B, 0 SIMD.
 
 ### Stage F - WDDM adapter publication
@@ -667,14 +727,17 @@ mapped `RootPage` handle so `MmMapIoSpace*` is never called under a spinlock. Su
 pushbuffers must live below the Pascal 40-bit GP-entry VA limit (a higher VA fails closed as
 a faulted fence); engine/FIFO/GR bring-up is still required before hardware executes the
 runlist. `gp106_bootstrap::Heap::release_range` / `FbOwner::release_range` allow range
-release without long-lived tokens. Still open for live Stage F: FECS/GPCCS start/PGRAPH init/golden-context
-creation over mapped GR buffers and hardware interrupts (PTOP/FIFO engine discovery and the
-Stage E netlist/GR buffer plan are host-tested; channels are published on runlist 0 and
-complete from `GP_GET` polling only), per-PDB targeted TLB invalidation for the WDDM
-channels, 2 MiB Pascal big pages, WPR/display ranges excluded from the Windows segment, live
-verification of the Pascal BAR1 host-aperture table owner / host-aperture DDIs (host-tested),
-and a non-zero GPU UUID; `Trial\PreGspPublish` is host-tested only and must not be enabled on the dock until the
-hardware test plan's prerequisite stages are reviewed.
+release without long-lived tokens. Still open for live Stage F: persistent FECS/GPCCS/PGRAPH
+golden-context ownership and silicon verification of the host-tested interrupt path (PTOP/FIFO
+engine discovery, the Stage E netlist/GR buffer plan, `pre_gsp::intr_plan` and kernel
+`pregsp_intr` are host-tested behind `Trial\PreGspIntr`; channels are published on runlist 0
+and the completion worker can be woken by GR/CE/PMU/FECS hardware interrupts, with the
+`GP_GET` timeout poll retained only as a lost-edge fallback), per-PDB targeted TLB invalidation
+for the WDDM channels, 2 MiB Pascal big pages, WPR/display ranges excluded from the Windows
+segment, live verification of the Pascal BAR1 host-aperture table owner / host-aperture DDIs
+(host-tested), and a non-zero GPU UUID; `Trial\PreGspPublish` and `Trial\PreGspIntr` are
+host-tested only and must not be enabled on the dock until the hardware test plan's
+prerequisite stages are reviewed.
 
 ## 4. Stage gates and logging
 
@@ -715,10 +778,17 @@ unreleased). With
 `Trial\PreGspPublish` also present: `PreGspEng` `[1, hardware_count, mask_lo, mask_hi]` or
 failure `[0, 15, detail, 0]` (`ERR_ENGINE = 15`; detail 1-6 cache state, `0x10` topology
 discovery, `0x1_0000 | NvStatus` inventory, `0x20` no graphics engine, `0x21` duplicate
-graphics engine), `PreGspIntr` `[intr_trial_on, bar1_bound, host_present, 16]`, `PreGspPub`
-(publication result `[1, fb_bytes, local_bytes, aperture_bytes]` or `[0, code, detail, 0]` with
-code 4 not published / 5 VRAM reserve / 6 root shim / 7 BAR1 host-aperture/USERD binding / 8
-channel submission / 9 runlist submission / 10 engine discovery), `PreGspVram`
+graphics engine), `PreGspIntr` `[intr_trial_on, bar1_bound, host_present, 16]`,
+`PreGspIntrCfg` (with `Trial\PreGspIntr`: `[1, gr_bit, ce_mask | nonstall<<32, stall |
+rearm<<32 | vector_mask<<40]` or `[0, detail, 0, 0]`), `PreGspIntrEn` (completion-thread
+hardware enable: `[1, nonstall_mask, stall_mask, rearm_code]` or `[0, code, 0, 0]`),
+`PreGspIntrTop` `[flags, slots | stuck<<32, pgraph | pgraph_after<<32, parked | foreign<<32]`,
+`PreGspIntrSrc` `[fecs_host, fecs_falcon | gpccs_falcon<<32, pmu_status, pmu_pending]` (both
+capped at 64 records per start), `PreIntrNoS` when the synchronized switch falls back direct,
+`PreGspPub` (publication result `[1, fb_bytes, local_bytes, aperture_bytes]` or `[0, code,
+detail, 0]` with code 4 not published / 5 VRAM reserve / 6 root shim / 7 BAR1
+host-aperture/USERD binding / 8 channel submission / 9 runlist submission / 10 engine
+discovery / 11 interrupt route configure), `PreGspVram`
 `[system_shim_fb, local_bytes, fb_bytes,
 owner_bytes]`, `PreGspBar1` (binding `[1, userd_pool_fb, userd_va, bar1_table_fb]`, where
 `userd_va` is the published host-aperture end (224 MiB for a 256 MiB BAR1) or `0x200000`

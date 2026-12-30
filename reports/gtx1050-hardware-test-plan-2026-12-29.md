@@ -10,8 +10,9 @@ the recommended path is an isolated test environment.
 ## 1. Current state and safety envelope
 
 - Build at the time of writing: current `feat/gp107-pregsp` (Pascal engine/FIFO
-  discovery, Stage E GR plan and host-mocked FECS/GPCCS start + golden-context
-  path); `tools\validate_all.ps1` 6/6 gates pass with LLVM on `PATH`.
+  discovery, Stage E GR plan, host-mocked FECS/GPCCS start + golden-context
+  path, and host-mocked `Trial\PreGspIntr` hardware interrupt path);
+  `tools\validate_all.ps1` 6/6 gates pass with LLVM on `PATH`.
   StartDevice on Pascal is still fail-closed: read-only preflight, logs
   `PreGspProbe`, `PreGspCfg`, `PreGspFw` (43-role container), `PreGspStop` code
   1 and returns `STATUS_NOT_SUPPORTED` (Device Manager Code 43). Only trial
@@ -25,6 +26,11 @@ the recommended path is an isolated test environment.
     read-only; logs `PreGspPmu`.
   - `Trial\PreGspStageF` — read-only VRAM/BAR1 WDDM memory-plan preview; logs
     `PreGspMem`.
+  - `Trial\PreGspIntr` (with `Trial\PreGspPublish`) - arms the Pascal PMC/GR/CE/
+    FECS/PMU interrupt path through `DxgkCbSynchronizeExecution`, routes message 0
+    through `dxgk_ddi_interrupt_routine`/DPC, and wakes the pre-GSP completion
+    worker; logs `PreGspIntrCfg`, `PreGspIntrEn`, `PreGspIntrTop`/`PreGspIntrSrc`.
+    Host-mocked only; not approved on the dock.
 - Firmware container: `\SystemRoot\System32\drivers\pascal_gp10x.bin`
   (43 roles, SHA-256 `B87793F4AB0E0A142838C6098731A6508CB748DEEF5E1CCC097B142EACC7A5B4`),
   staged from the user's own 582.78 `nvlddmkm.sys`; it is not in the repo or
@@ -175,7 +181,7 @@ Create under the driver's `Parameters` key (exact path per installer); use
    init occur.
 
 Do not add `Trial\PreGspStageCRun`, `Trial\PreGspStageDRun`,
-`Trial\PreGspStageERun` or `Trial\PreGspPublish` in Phase 2:
+`Trial\PreGspStageERun`, `Trial\PreGspPublish` or `Trial\PreGspIntr` in Phase 2:
 `PreGspStageCRun` (requires Stage C + Stage CUpload) actually runs the SEC2 HS
 runner (register writes, reset/bind/load/start/halt) and logs `PreGspSec2`;
 `PreGspStageDRun` additionally starts the Stage D PMU (zeroes the PMU VRAM range
@@ -203,7 +209,10 @@ loader, start, halt; logs `PreGspSec2`), `Trial\PreGspStageDRun` (PMU start only
 after `PreGspSec2` verified receipts; logs `PreGspPmuStart`), MC/devinit writes,
 `Trial\PreGspStageERun` (FECS/GPCCS start + PGRAPH init + golden context over
 the mapped GR staging page tables; logs `PreGspGrRun` and requires the complete
-Stage C -> D -> E chain), then Stage F publication. Each stage requires a fresh boot
+Stage C -> D -> E chain), then Stage F publication and, only in a separately
+reviewed live run, `Trial\PreGspIntr` (hardware interrupt delivery, MSI/INTx
+capability mode, wake-event completion and parked-stall recovery). Each stage
+requires a fresh boot
 with one new receipt, clean unwinding, and dock PSU power-cycle on hang. No live
 hardware writes have been validated yet, and enabling any `PreGspStage*` key now
 performs the reversible VPR/WPR selector probe.
@@ -250,14 +259,25 @@ the read-only PTOP/FIFO engine discovery (`0x2004`, `0x2390..`, `0x22700..`)
 and fails closed (`PreGspPub` code 10) if no valid engine inventory/GR engine
 is found; the discovered `EngineInventory` is stored in `ctx.rm_server.engines`.
 FECS/GPCCS start, PGRAPH init and golden-context creation over the GR staging
-page tables are host-mocked via the chained `Trial\PreGspStageERun` path, but
-hardware interrupt delivery and persistent golden-context ownership for live
-WDDM channels are still missing, so submitted work is not expected to execute
-on silicon yet; pushbuffer VAs must be below 1 TiB (higher VAs fail closed as
+page tables are host-mocked via the chained `Trial\PreGspStageERun` path.
+The hardware interrupt path (`Trial\PreGspIntr`, requires `Trial\PreGspPublish`)
+is likewise host-mocked: PTOP-derived message-0 route table, MSI/MSI-X
+capability selection (XVE rearm only for single MSI), GR/CE non-stall + GR
+stall/PGRAPH/FECS host/Falcon/PMU decode, parked-stall recovery, synchronized
+enable/mask and DPC wake-event delivery to the completion worker. Live silicon
+interrupt delivery and persistent golden-context ownership for live WDDM
+channels remain unverified, so submitted work is not expected to execute on
+silicon yet; pushbuffer VAs must be below 1 TiB (higher VAs fail closed as
 faulted fences); all PRAMIN/CCSR/MMIO/runlist/root-page/BAR1 writes, the BAR1
-table owner, engine discovery, the Stage E GR path and the host-aperture DDIs
-are host-mocked only.
-Expected records: `PreGspIntr`, `PreGspVram`, `PreGspEng` (`[1,
+table owner, engine discovery, the Stage E GR path, the interrupt path and the
+host-aperture DDIs are host-mocked only.
+Expected records: `PreGspIntr`, `PreGspIntrCfg` (with `Trial\PreGspIntr`:
+`[1, gr_bit, ce_mask | nonstall<<32, stall | rearm<<32 | vector_mask<<40]` or
+`[0, detail, 0, 0]` and `PreGspPub` code 11 fail-closed), `PreGspIntrEn`
+(`[1, nonstall, stall, rearm]` or `[0, code, 0, 0]`), `PreGspIntrTop` (capped
+64/start: `[flags, slots|stuck<<32, pgraph|pgraph_after<<32, parked|foreign<<32]`)
+and `PreGspIntrSrc` (`[fecs_host, fecs_falcon|gpccs<<32, pmu_status,
+pmu_pending]`), `PreGspVram`, `PreGspEng` (`[1,
 hardware_count, mask_lo, mask_hi]` or failure `[0, 15, detail, 0]`),
 `PreGspPub` tag 1 `[fb_bytes, local_bytes, aperture_bytes]`, `PreGspBar1`
 (`[1, userd_pool_fb, userd_va, table_fb]`, with `userd_va` = 224 MiB for a 256
