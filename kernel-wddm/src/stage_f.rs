@@ -300,8 +300,15 @@ pub(crate) struct RootSlot {
     pub gpfifo_entries: u32,
     /// Host producer index (`GP_PUT`) tracked per channel.
     pub put: u32,
+    /// The WDDM root page the slot's shim references and whose channel table
+    /// set, at `tables_fb`, holds the slot's PTEs.
     pub root_pa: u64,
     pub tables_fb: u64,
+    /// Windows' current root page table of this live context is at `root_pa`.
+    /// A completed attach sets it; a new SetRootPageTable, the context's
+    /// destruction and the slot's release end it. Counted in the table set's
+    /// `live_users`.
+    pub claims_root: bool,
     pub shim_fb: u64,
     pub instance_fb: u64,
     pub gpfifo_fb: u64,
@@ -319,8 +326,7 @@ pub(crate) struct RootSlot {
     pub gr_ctx_va: u64,
     pub gr_ctx_ready: bool,
     /// The WDDM context was destroyed while its channel could not be stopped.
-    /// The slot's channel/pages stay owned, but it no longer keeps a root
-    /// table's WDDM-root ownership alive for physical-address reuse checks.
+    /// The slot's channel and pages stay owned.
     pub orphaned: bool,
 }
 
@@ -339,6 +345,7 @@ impl RootSlot {
         put: 0,
         root_pa: 0,
         tables_fb: 0,
+        claims_root: false,
         shim_fb: 0,
         instance_fb: 0,
         gpfifo_fb: 0,
@@ -364,14 +371,14 @@ pub(crate) struct RootTable {
     pub tables_fb: u64,
     /// Encoded single Pascal video-memory PDE2 word installed in the root.
     pub pde: u64,
-    /// Slots whose PTEs still live in this table set (live and orphaned).
+    /// Slots whose PTEs still live in this table set.
     pub users: u8,
-    /// Slots attached for live WDDM contexts. A table set with zero live
-    /// users is retired and is never matched to a later root at the same PA.
+    /// Slots claiming `root_pa` as their live context's current root. A root
+    /// address is matched to a table set only while one does.
     pub live_users: u8,
-    /// Retired table sets keep their pages alive because a WDDM root page at
-    /// `root_pa` may still reference the PDE; they are never reused or
-    /// matched by `root_entry_for_pa`.
+    /// Set when a departing slot leaves the set without a claim. A retired set
+    /// keeps its pages, because the WDDM root page at `root_pa` may still hold
+    /// its PDE, and is never reused or matched.
     pub retired: bool,
     /// Auxiliary per-root GR leaf-table block (`GR_ROOT_TABLE_BYTES`): two
     /// global PTE pages plus one PTE page per channel slot, allocated when GR
@@ -848,6 +855,7 @@ impl PreGspRuntime {
                 put: 0,
                 root_pa: 0,
                 tables_fb: 0,
+                claims_root: false,
                 shim_fb: pages.shim_fb,
                 instance_fb: pages.instance_fb,
                 gpfifo_fb: pages.gpfifo_fb,
@@ -1661,6 +1669,7 @@ impl PreGspRuntime {
             put: 0,
             root_pa: 0,
             tables_fb: 0,
+            claims_root: false,
             shim_fb: pages.shim_fb,
             instance_fb: pages.instance_fb,
             gpfifo_fb: pages.gpfifo_fb,
@@ -1820,32 +1829,32 @@ impl PreGspRuntime {
             return Err(StageFError::Root(2));
         };
         let slot = self.roots[index];
-        // Repeated SetRoot for the same live root: the callback's root page is
-        // valid and resident. Re-install the same PDE in case the physical
-        // page now holds a newly allocated root, without touching any old root.
-        if slot.root_pa == root_pa
-            && slot.tables_fb != 0
-            && let Some(table_index) = self.root_tables.iter().position(|table| {
-                table.used
-                    && !table.retired
-                    && table.live_users > 0
-                    && table.root_pa == root_pa
-                    && table.tables_fb == slot.tables_fb
-            })
+        // Share a table set found by address only while a context claims it.
+        let claimed = self.root_tables.iter().position(|table| {
+            table.used && !table.retired && table.root_pa == root_pa && table.live_users > 0
+        });
+        let own = self.root_tables.iter().position(|table| {
+            table.used
+                && !table.retired
+                && table.root_pa == root_pa
+                && table.tables_fb == slot.tables_fb
+        });
+        // Windows passes this context the root its set was built for: the
+        // callback's page is valid and resident, so re-install the same PDE in
+        // case it holds a newly allocated root. Another context's claim on the
+        // address wins over the slot's own set.
+        if let Some(table_index) = own
+            && claimed.is_none_or(|found| found == table_index)
         {
             let pde = self.root_tables[table_index].pde;
             root.write_channel_entry(pde)?;
             if self.gr.owned {
                 self.prepare_gr_channel_locked(bar0, index, table_index)?;
             }
+            self.claim_root(index, table_index);
             return Ok(slot.tables_fb);
         }
-        // Reuse a table set only while a live WDDM context still proves the
-        // allocation behind root_pa is the same root. A retired set or one
-        // held only by a destroyed-context quarantine is never reused.
-        let existing = self.root_tables.iter().position(|table| {
-            table.used && !table.retired && table.root_pa == root_pa && table.live_users > 0
-        });
+        let existing = claimed;
         let new_table = existing.is_none();
         let table_index = match existing {
             Some(found) => found,
@@ -1918,7 +1927,7 @@ impl PreGspRuntime {
                 return Err(StageFError::Root(1));
             };
             let old_table = self.root_tables[old_index];
-            let shared_live = old_table.live_users > u8::from(!slot.orphaned);
+            let shared_live = old_table.live_users > u8::from(slot.claims_root);
             if shared_live {
                 if old_table.gr_tables_fb != 0
                     && let Err(error) = crate::pascal_mmu::clear_gr_context(
@@ -1963,10 +1972,7 @@ impl PreGspRuntime {
                     return Err(error);
                 }
             }
-            if !slot.orphaned {
-                self.root_tables[old_index].live_users =
-                    self.root_tables[old_index].live_users.saturating_sub(1);
-            }
+            self.drop_root_claim(index);
             self.root_tables[old_index].users = self.root_tables[old_index].users.saturating_sub(1);
             if self.root_tables[old_index].live_users == 0 {
                 self.root_tables[old_index].retired = true;
@@ -1976,14 +1982,38 @@ impl PreGspRuntime {
             // safely cleared through a cached physical address.
         }
         self.root_tables[table_index].users = self.root_tables[table_index].users.saturating_add(1);
-        if !slot.orphaned {
-            self.root_tables[table_index].live_users =
-                self.root_tables[table_index].live_users.saturating_add(1);
-        }
         let tables_fb = self.root_tables[table_index].tables_fb;
         self.roots[index].root_pa = root_pa;
         self.roots[index].tables_fb = tables_fb;
+        self.claim_root(index, table_index);
         Ok(tables_fb)
+    }
+
+    /// Records that Windows' current root of the slot's context is the one of
+    /// `table_index`. Idempotent. Caller holds the state lock.
+    fn claim_root(&mut self, index: usize, table_index: usize) {
+        if !self.roots[index].claims_root {
+            self.roots[index].claims_root = true;
+            self.root_tables[table_index].live_users =
+                self.root_tables[table_index].live_users.saturating_add(1);
+        }
+    }
+
+    /// Ends the slot's claim, if it has one. The slot's PTEs stay in the table
+    /// set. Idempotent. Caller holds the state lock.
+    fn drop_root_claim(&mut self, index: usize) {
+        let slot = self.roots[index];
+        if !slot.claims_root {
+            return;
+        }
+        self.roots[index].claims_root = false;
+        if let Some(table) = self
+            .root_tables
+            .iter_mut()
+            .find(|table| table.used && table.tables_fb == slot.tables_fb)
+        {
+            table.live_users = table.live_users.saturating_sub(1);
+        }
     }
 
     /// Attaches the slot for `handle` to the channel table set of the WDDM
@@ -2017,15 +2047,16 @@ impl PreGspRuntime {
     }
 
     /// Detaches one slot's in-table PTE references. The WDDM root page is
-    /// never touched; when the last live reference leaves, the table set is
-    /// retired with its pages held until unpublish. On any clear failure the
-    /// table reference counts and slot stay untouched so callers can
-    /// quarantine the slot and its pages safely.
+    /// never touched; a set left without a claim is retired with its pages
+    /// held until unpublish. On any clear failure the table reference counts
+    /// and slot stay untouched so callers can quarantine the slot and its
+    /// pages safely.
     fn detach_root_of_slot(
         &mut self,
         bar0: &mut MappedBar0,
-        slot: RootSlot,
+        slot_index: usize,
     ) -> Option<StageFError> {
+        let slot = self.roots[slot_index];
         if slot.root_pa == 0 || slot.tables_fb == 0 {
             return None;
         }
@@ -2054,10 +2085,10 @@ impl PreGspRuntime {
             }
             return Some(fail);
         }
-        // Clear this slot's PTEs whenever another live slot may still walk
-        // the same table set. On the last live slot the whole set is retired
-        // and never reused, so its PTEs need no rewrite and no old root access.
-        let shared_live = table.live_users > u8::from(!slot.orphaned);
+        // Clear this slot's PTEs whenever another claiming slot may still walk
+        // the same table set. Without one the whole set is retired below and
+        // never reused, so its PTEs need no rewrite and no old root access.
+        let shared_live = table.live_users > u8::from(slot.claims_root);
         if shared_live
             && let Err(fail) =
                 crate::pascal_mmu::clear_slot_mappings(bar0, table.tables_fb, slot.channel)
@@ -2078,10 +2109,8 @@ impl PreGspRuntime {
             }
             return Some(fail);
         }
+        self.drop_root_claim(slot_index);
         self.root_tables[index].users = table.users.saturating_sub(1);
-        if !slot.orphaned {
-            self.root_tables[index].live_users = table.live_users.saturating_sub(1);
-        }
         if self.root_tables[index].live_users == 0 {
             self.root_tables[index].retired = true;
         }
@@ -2091,13 +2120,15 @@ impl PreGspRuntime {
         None
     }
 
-    /// Refuses new submissions of `handle` while its root table is replaced.
-    /// Only [`Self::open_submissions`] admits them again, so a replacement that
-    /// fails at any step never runs work against the previous root.
-    pub(crate) fn close_submissions(&mut self, handle: u32) {
+    /// First step of a root update of `handle`: it takes no submission and no
+    /// longer claims its old root, which Windows replaces when
+    /// SetRootPageTable returns, whatever the outcome. Only a completed attach
+    /// claims a root again and only [`Self::open_submissions`] admits work.
+    pub(crate) fn begin_root_replacement(&mut self, handle: u32) {
         let _guard = unsafe { (&*(&raw const self.lock)).lock_raise_to_dpc() };
         if let Some(index) = self.handle_index(handle) {
             self.roots[index].accepting = false;
+            self.drop_root_claim(index);
         }
     }
 
@@ -2227,8 +2258,7 @@ impl PreGspRuntime {
     /// Marks a destroyed WDDM context's retained slot as orphaned. The slot
     /// keeps `bound`, its pages and queued metadata because the GPU may still
     /// reference them, but it takes no submission, joins no runlist and no
-    /// longer proves ownership of its WDDM root physical address for reuse by
-    /// a later root allocation. Unpublish retries its shutdown.
+    /// longer claims its WDDM root. Unpublish retries its shutdown.
     pub(crate) fn quarantine_channel(&mut self, handle: u32) {
         let _guard = unsafe { (&*(&raw const self.lock)).lock_raise_to_dpc() };
         let Some(index) = self.handle_index(handle) else {
@@ -2238,17 +2268,15 @@ impl PreGspRuntime {
         self.roots[index].orphaned = true;
         self.roots[index].accepting = false;
         self.roots[index].enabled = false;
-        if slot.root_pa != 0
-            && slot.tables_fb != 0
-            && let Some(table_index) = self.root_tables.iter().position(|table| {
-                table.used && table.root_pa == slot.root_pa && table.tables_fb == slot.tables_fb
-            })
+        self.drop_root_claim(index);
+        if slot.tables_fb != 0
+            && let Some(table) = self
+                .root_tables
+                .iter_mut()
+                .find(|table| table.used && table.tables_fb == slot.tables_fb)
+            && table.live_users == 0
         {
-            self.root_tables[table_index].live_users =
-                self.root_tables[table_index].live_users.saturating_sub(1);
-            if self.root_tables[table_index].live_users == 0 {
-                self.root_tables[table_index].retired = true;
-            }
+            table.retired = true;
         }
     }
 
@@ -2275,7 +2303,7 @@ impl PreGspRuntime {
         if slot.bound {
             return Err(StageFError::Root(6));
         }
-        if let Some(error) = self.detach_root_of_slot(bar0, slot) {
+        if let Some(error) = self.detach_root_of_slot(bar0, index) {
             return Err(error);
         }
         self.roots[index] = RootSlot::EMPTY;

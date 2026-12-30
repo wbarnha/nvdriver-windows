@@ -12281,6 +12281,298 @@ fn pre_gsp_failed_root_replacement_takes_no_work_against_the_old_root() {
     }
 }
 
+/// The table set holding context `handle`'s PTEs.
+fn pre_gsp_tables_of(ctx: &WddmAdapterContext, handle: u32) -> crate::stage_f::RootTable {
+    let tables_fb = pre_gsp_slot(ctx, handle).tables_fb;
+    *ctx.pre_gsp
+        .root_tables()
+        .iter()
+        .find(|table| table.used && table.tables_fb == tables_fb)
+        .unwrap()
+}
+
+fn pre_gsp_private_entry(ctx: &WddmAdapterContext, handle: u32) -> u64 {
+    nv_win_core::mmu::pascal_wddm::channel_root_entry(pre_gsp_slot(ctx, handle).tables_fb).unwrap()
+}
+
+#[test]
+fn pre_gsp_failed_root_replacement_drops_the_old_root_claim() {
+    use nv_win_core::gpu::MmioAccess;
+    // Refused arguments, a busy channel, a runlist update that never completes
+    // and VRAM exhausted before a table set can be built fail before the new
+    // root is attached; the TLB invalidate fails after, so only that case
+    // claims the new root.
+    for (segment, register, value, exhaust_vram) in [
+        (1u32, 0u32, 0u32, false),
+        (0, 0x0080_000c, 0x1100_0001, false),
+        (0, 0x0000_2284, 0x0010_0000, false),
+        (0, 0, 0, true),
+        (0, 0x0010_0c80, 0, false),
+    ] {
+        with_adapter(|ctx| {
+            let raw = pre_gsp_running_context(ctx);
+            let old = pre_gsp_slot(ctx, 0x55);
+            let good = MmioAccess::read32(&ctx.bar0_map, register);
+            let mut hoard = std::vec::Vec::new();
+            if exhaust_vram {
+                let mut bytes = 16u64 << 30;
+                while bytes >= 0x1000 {
+                    match ctx.pre_gsp.allocate_vram(bytes, 0x1000) {
+                        Ok(lease) => hoard.push(lease),
+                        Err(_) => bytes /= 2,
+                    }
+                }
+            }
+            let mut root: DxgkArgSetRootPageTable = unsafe { core::mem::zeroed() };
+            root.h_context = raw.cast();
+            root.segment_id = segment as _;
+            root.segment_offset = 0x3333_3000;
+            root.num_entries = 512;
+            // A repeat drops nothing twice.
+            for _ in 0..3 {
+                if register != 0 {
+                    MmioAccess::write32(&mut ctx.bar0_map, register, value);
+                }
+                unsafe { dxgk_ddi_set_root_page_table(from_mut(ctx).cast(), &root) };
+
+                let slot = pre_gsp_slot(ctx, 0x55);
+                assert!(!slot.accepting);
+                assert_eq!(ctx.pre_gsp.root_entry_for_pa(0x2222_2000), None);
+                if value == 0 && register != 0 {
+                    assert_eq!(slot.root_pa, 0x3333_3000);
+                    assert_eq!(
+                        ctx.pre_gsp.root_entry_for_pa(0x3333_3000),
+                        Some(pre_gsp_private_entry(ctx, 0x55))
+                    );
+                } else {
+                    assert_eq!(slot.root_pa, old.root_pa);
+                    assert_eq!(slot.tables_fb, old.tables_fb);
+                    assert!(!slot.claims_root);
+                    assert_eq!(ctx.pre_gsp.root_entry_for_pa(0x3333_3000), None);
+                    let table = pre_gsp_tables_of(ctx, 0x55);
+                    assert_eq!((table.users, table.live_users), (1, 0));
+                }
+                assert_pre_gsp_refuses_work(ctx, raw, 11);
+            }
+
+            // A later complete replacement recovers.
+            if register != 0 {
+                MmioAccess::write32(&mut ctx.bar0_map, register, good);
+            }
+            for lease in &mut hoard {
+                ctx.pre_gsp.release_vram(lease).unwrap();
+            }
+            pre_gsp_set_root(ctx, raw, 0x3333_3000);
+            let slot = pre_gsp_slot(ctx, 0x55);
+            assert!(slot.accepting && slot.claims_root && slot.root_pa == 0x3333_3000);
+            assert_eq!(
+                ctx.pre_gsp.root_entry_for_pa(0x3333_3000),
+                Some(pre_gsp_private_entry(ctx, 0x55))
+            );
+            let table = pre_gsp_tables_of(ctx, 0x55);
+            assert_eq!((table.users, table.live_users), (1, 1));
+            unsafe { ctx.bar0_map.unmap() };
+        });
+    }
+}
+
+#[test]
+fn pre_gsp_failed_runlist_publication_claims_only_the_new_root() {
+    use nv_win_core::gpu::MmioAccess;
+    with_adapter(|ctx| {
+        let raw = pre_gsp_running_context(ctx);
+        // An unbound slot skips the suspend, so the last publication is the
+        // first one that meets the stuck runlist.
+        ctx.pre_gsp.stop_channel(&mut ctx.bar0_map, 0x55).unwrap();
+        MmioAccess::write32(&mut ctx.bar0_map, 0x0000_2284, 0x0010_0000);
+        pre_gsp_set_root(ctx, raw, 0x3333_3000);
+        let slot = pre_gsp_slot(ctx, 0x55);
+        assert!(!slot.accepting && slot.claims_root && slot.root_pa == 0x3333_3000);
+        assert_eq!(ctx.pre_gsp.root_entry_for_pa(0x2222_2000), None);
+        assert_eq!(
+            ctx.pre_gsp.root_entry_for_pa(0x3333_3000),
+            Some(pre_gsp_private_entry(ctx, 0x55))
+        );
+        assert_pre_gsp_refuses_work(ctx, raw, 11);
+        unsafe { ctx.bar0_map.unmap() };
+    });
+}
+
+#[test]
+fn pre_gsp_old_root_address_reused_by_another_context_gets_its_own_tables() {
+    with_adapter(|ctx| {
+        let raw = pre_gsp_running_context(ctx);
+        let mut root: DxgkArgSetRootPageTable = unsafe { core::mem::zeroed() };
+        root.h_context = raw.cast();
+        root.segment_id = 1;
+        root.segment_offset = 0x3333_3000;
+        root.num_entries = 512;
+        unsafe { dxgk_ddi_set_root_page_table(from_mut(ctx).cast(), &root) };
+
+        // VidMm frees the replaced page and gives it to another process, whose
+        // channel 2 reads as idle.
+        nv_win_core::gpu::MmioAccess::write32(&mut ctx.bar0_map, 0x0080_0014, 1);
+        let other = pre_gsp_second_context(ctx, 0x66, 4, 0x2222_2000);
+        let (mine, theirs) = (pre_gsp_slot(ctx, 0x55), pre_gsp_slot(ctx, 0x66));
+        assert!(theirs.accepting);
+        assert_ne!(theirs.tables_fb, mine.tables_fb);
+        let entry = pre_gsp_private_entry(ctx, 0x66);
+        assert_eq!(ctx.pre_gsp.root_entry_for_pa(0x2222_2000), Some(entry));
+        assert_eq!(crate::host::io_page_word(0x2222_2000, 3), entry);
+
+        // Destroying the failed context leaves the new owner's claim alone.
+        assert_eq!(unsafe { dxgk_ddi_destroy_context(raw.cast()) }, 0);
+        assert_eq!(ctx.pre_gsp.root_entry_for_pa(0x2222_2000), Some(entry));
+        assert_eq!(unsafe { dxgk_ddi_destroy_context(other.cast()) }, 0);
+        assert_eq!(ctx.pre_gsp.root_entry_for_pa(0x2222_2000), None);
+        assert!(ctx
+            .pre_gsp
+            .root_tables()
+            .iter()
+            .filter(|table| table.used)
+            .all(|table| table.retired && table.users == 0 && table.live_users == 0));
+        unsafe { ctx.bar0_map.unmap() };
+    });
+}
+
+#[test]
+fn pre_gsp_shared_root_stays_claimed_by_the_context_that_kept_it() {
+    for failed_destroyed_first in [false, true] {
+        with_adapter(|ctx| {
+            let raw = pre_gsp_running_context(ctx);
+            // Channel 2 reads as idle.
+            nv_win_core::gpu::MmioAccess::write32(&mut ctx.bar0_map, 0x0080_0014, 1);
+            let sibling = pre_gsp_second_context(ctx, 0x66, 4, 0x2222_2000);
+            let table = pre_gsp_tables_of(ctx, 0x55);
+            assert_eq!(pre_gsp_slot(ctx, 0x66).tables_fb, table.tables_fb);
+            assert_eq!((table.users, table.live_users), (2, 2));
+
+            let mut root: DxgkArgSetRootPageTable = unsafe { core::mem::zeroed() };
+            root.h_context = raw.cast();
+            root.segment_id = 1;
+            root.segment_offset = 0x3333_3000;
+            root.num_entries = 512;
+            for _ in 0..2 {
+                unsafe { dxgk_ddi_set_root_page_table(from_mut(ctx).cast(), &root) };
+                let table = pre_gsp_tables_of(ctx, 0x66);
+                assert_eq!((table.users, table.live_users), (2, 1));
+                assert_eq!(ctx.pre_gsp.root_entry_for_pa(0x2222_2000), Some(table.pde));
+            }
+            assert!(pre_gsp_slot(ctx, 0x66).accepting);
+
+            let (first, second) = if failed_destroyed_first {
+                (raw, sibling)
+            } else {
+                (sibling, raw)
+            };
+            assert_eq!(unsafe { dxgk_ddi_destroy_context(first.cast()) }, 0);
+            // Only the sibling ever vouched for the address after the failure.
+            let expected = failed_destroyed_first.then_some(table.pde);
+            assert_eq!(ctx.pre_gsp.root_entry_for_pa(0x2222_2000), expected);
+            assert_eq!(unsafe { dxgk_ddi_destroy_context(second.cast()) }, 0);
+            assert_eq!(ctx.pre_gsp.root_entry_for_pa(0x2222_2000), None);
+            let table = ctx
+                .pre_gsp
+                .root_tables()
+                .iter()
+                .find(|entry| entry.tables_fb == table.tables_fb)
+                .unwrap();
+            assert!(table.retired && table.users == 0 && table.live_users == 0);
+            unsafe { ctx.bar0_map.unmap() };
+        });
+    }
+}
+
+#[test]
+fn pre_gsp_set_root_takes_its_own_table_set_back() {
+    with_adapter(|ctx| {
+        let raw = pre_gsp_running_context(ctx);
+        let tables_fb = pre_gsp_slot(ctx, 0x55).tables_fb;
+        let used = |ctx: &WddmAdapterContext| {
+            ctx.pre_gsp
+                .root_tables()
+                .iter()
+                .filter(|table| table.used)
+                .count()
+        };
+        let count = used(ctx);
+        // The same root again, after a success and after a refused call.
+        for segment in [0u32, 1] {
+            let mut root: DxgkArgSetRootPageTable = unsafe { core::mem::zeroed() };
+            root.h_context = raw.cast();
+            root.segment_id = segment as _;
+            root.segment_offset = 0x2222_2000;
+            root.num_entries = 512;
+            unsafe { dxgk_ddi_set_root_page_table(from_mut(ctx).cast(), &root) };
+            pre_gsp_set_root(ctx, raw, 0x2222_2000);
+            let slot = pre_gsp_slot(ctx, 0x55);
+            assert!(slot.accepting && slot.claims_root);
+            assert_eq!(slot.tables_fb, tables_fb);
+            assert_eq!(used(ctx), count);
+            let table = pre_gsp_tables_of(ctx, 0x55);
+            assert_eq!((table.users, table.live_users), (1, 1));
+        }
+        unsafe { ctx.bar0_map.unmap() };
+    });
+}
+
+#[test]
+fn pre_gsp_failed_replacement_leaves_later_updates_of_the_old_root_alone() {
+    use nv_win_core::gpu::MmioAccess;
+    with_adapter(|ctx| {
+        publish_pre_gsp_for_test(ctx, None, 16 << 30);
+        ctx.access.bind();
+        let bar = nv_win_abi::wddm::PciResourceBar {
+            bar_index: 0,
+            flags: 0,
+            physical_address: 0x3000_0000,
+            size: 0x0100_0000,
+        };
+        ctx.bar0_map = unsafe { MappedBar0::map(bar) }.expect("mock BAR0");
+        MmioAccess::write32(&mut ctx.bar0_map, 0x0080_0004, 0x0000_0001);
+        let mut root: DxgkArgSetRootPageTable = unsafe { core::mem::zeroed() };
+        // The MmGetPhysicalAddress mock reports 0x1000 for CPU pointers.
+        root.segment_offset = 0x1000;
+        root.num_entries = 512;
+        unsafe { dxgk_ddi_set_root_page_table(from_mut(ctx).cast(), &root) };
+        assert!(ctx.pre_gsp.root_entry_for_pa(0x1000).is_some());
+        root.segment_offset = 0x3000;
+        root.segment_id = 1;
+        unsafe { dxgk_ddi_set_root_page_table(from_mut(ctx).cast(), &root) };
+
+        // The old page may now be any root: VidMm's entry is written as given.
+        let entries = [DxgkPte {
+            flags: 0,
+            page_address: 0,
+        }];
+        let mut out = [0xaaaa_aaaa_aaaa_aaaau64; 8];
+        let mut arg: DxgkArgBuildPagingBuffer = unsafe { core::mem::zeroed() };
+        arg.operation = 11;
+        let mut system = context(ctx);
+        system.node_ordinal = nv_win_core::wddm_state::PAGING_NODE;
+        arg.h_system_context = from_mut(&mut system).cast();
+        let u = unsafe {
+            &mut *arg
+                .payload
+                .as_mut_ptr()
+                .cast::<DxgkBuildPagingUpdatePageTable>()
+        };
+        u.page_table_level = 3;
+        u.page_table_address_lo = out.as_mut_ptr() as u64;
+        u.p_page_table_entries = entries.as_ptr();
+        u.start_index = nv_win_core::mmu::pascal_wddm::CHANNEL_PD2_INDEX;
+        u.num_page_table_entries = 1;
+        assert_eq!(
+            unsafe {
+                dxgk_ddi_build_paging_buffer(from_mut(ctx).cast(), from_mut(&mut arg).cast())
+            },
+            0
+        );
+        assert_eq!(out[3], 0);
+        unsafe { ctx.bar0_map.unmap() };
+    });
+}
+
 #[test]
 fn pre_gsp_failed_first_bind_keeps_the_instance_memory_until_unbound() {
     use nv_win_core::gpu::MmioAccess;

@@ -7254,8 +7254,10 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
         let system = arg.h_context.is_null();
         // Windows considers the new root current when this call returns, and
         // the call has no status. Until the whole update has succeeded the
-        // context takes no work, so nothing runs against the previous root.
-        ctx.pre_gsp.close_submissions(ctx_h);
+        // context takes no work, so nothing runs against the previous root,
+        // and it claims no root, so a later page at the old address does not
+        // inherit the private mapping.
+        ctx.pre_gsp.begin_root_replacement(ctx_h);
         if ctx.removed() {
             return;
         }
