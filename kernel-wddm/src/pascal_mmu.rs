@@ -785,6 +785,85 @@ pub(crate) fn disable_channel(bar0: &mut impl MmioAccess, channel: u16) -> Resul
     Ok(())
 }
 
+fn valid_vram_pdb(address: u64) -> bool {
+    address != 0 && address & 0xfff == 0 && address >> 37 == 0
+}
+
+/// Waits for PRI FIFO space, programs one VRAM PDB, triggers an all-VA
+/// per-PDB invalidate (`SYS_MEMBAR`, `ACK_GLOBALLY`, `ALL_PDB` clear), and
+/// polls the FIFO empty bit. `hub_only` sets the HUB_ONLY trigger bit used by
+/// the BAR1 address space; WDDM channel invalidates leave it clear.
+fn invalidate_pdb_registers(
+    bar0: &mut impl MmioAccess,
+    pdb_phys: u64,
+    hub_only: bool,
+) -> Result<(), NvStatus> {
+    let mut space = false;
+    for _ in 0..TLB_POLL_LIMIT {
+        let ctrl = bar0.read32(mmu_v2_pascal::NV_PFB_PRI_MMU_CTRL);
+        if mmu_v2_pascal::invalidate_space(ctrl) {
+            space = true;
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    if !space {
+        return Err(NvStatus(0x40));
+    }
+    let ops = mmu_v2_pascal::encode_tlb_invalidate_mmio(mmu_v2_pascal::TlbInvalidateParams {
+        pdb_phys,
+        pdb_is_sysmem: false,
+        all_va: true,
+        all_pdb: false,
+        replay_mode: 0,
+        sys_membar: true,
+        ack_type: 1,
+        cache_level: 0,
+    });
+    for op in &ops[..3] {
+        let MmioOp::Write32 { reg, mut val } = *op else {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        };
+        if hub_only && reg == mmu_v2_pascal::NV_PFB_PRI_MMU_INVALIDATE {
+            val |= 1 << 2;
+        }
+        bar0.write32(reg, val);
+    }
+    let mut empty = false;
+    for _ in 0..TLB_POLL_LIMIT {
+        let ctrl = bar0.read32(mmu_v2_pascal::NV_PFB_PRI_MMU_CTRL);
+        if mmu_v2_pascal::invalidate_done(ctrl) {
+            empty = true;
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    if !empty {
+        return Err(NvStatus::TIMEOUT);
+    }
+    Ok(())
+}
+
+/// Per-PDB all-VA Pascal TLB invalidate for one WDDM channel's VRAM root shim
+/// (`_nv040941rm` / `_nv040663rm`): programs `0x100cb8`/`0x100cec` with the
+/// shim physical address, triggers `0x8000_00c1` (TRIGGER | ALL_VA |
+/// SYS_MEMBAR | ACK_GLOBALLY, ALL_PDB clear, no HUB_ONLY), polls FIFO empty,
+/// and drains posted writes. Invalid addresses fail before any register write.
+#[inline(never)]
+pub(crate) fn invalidate_channel_pdb(
+    bar0: &mut impl MmioAccess,
+    shim_fb: u64,
+) -> Result<(), NvStatus> {
+    if !valid_vram_pdb(shim_fb) {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
+    invalidate_pdb_registers(bar0, shim_fb, false)?;
+    if !flush_posted_writes(bar0) {
+        return Err(NvStatus::TIMEOUT);
+    }
+    Ok(())
+}
+
 /// Global Pascal MMU TLB invalidation (`_nv040941rm` / `_nv040663rm`) for the
 /// pre-GSP publication path: waits for PRI FIFO space, writes both PDB
 /// registers, triggers all-PDB/all-VA invalidation, and polls FIFO empty.
@@ -990,53 +1069,10 @@ pub(crate) fn restore_userd_bar1(
 /// trigger with HUB_ONLY, polls the FIFO empty bit, and drains posted writes.
 #[inline(never)]
 pub(crate) fn invalidate_bar1_pdb(bar0: &mut MappedBar0, table_fb: u64) -> Result<(), StageFError> {
-    if table_fb == 0 || table_fb & 0xfff != 0 {
+    if !valid_vram_pdb(table_fb) {
         return Err(StageFError::Bar1(2));
     }
-    let mut space = false;
-    for _ in 0..TLB_POLL_LIMIT {
-        let ctrl = bar0.read32(mmu_v2_pascal::NV_PFB_PRI_MMU_CTRL);
-        if mmu_v2_pascal::invalidate_space(ctrl) {
-            space = true;
-            break;
-        }
-        core::hint::spin_loop();
-    }
-    if !space {
-        return Err(StageFError::Bar1(5));
-    }
-    let ops = mmu_v2_pascal::encode_tlb_invalidate_mmio(mmu_v2_pascal::TlbInvalidateParams {
-        pdb_phys: table_fb,
-        pdb_is_sysmem: false,
-        all_va: true,
-        all_pdb: false,
-        replay_mode: 0,
-        sys_membar: true,
-        ack_type: 1,
-        cache_level: 0,
-    });
-    for op in &ops[..3] {
-        let MmioOp::Write32 { reg, mut val } = *op else {
-            return Err(StageFError::Bar1(5));
-        };
-        if reg == mmu_v2_pascal::NV_PFB_PRI_MMU_INVALIDATE {
-            // HUB_ONLY: the BAR address space is the one being invalidated.
-            val |= 1 << 2;
-        }
-        bar0.write32(reg, val);
-    }
-    let mut empty = false;
-    for _ in 0..TLB_POLL_LIMIT {
-        let ctrl = bar0.read32(mmu_v2_pascal::NV_PFB_PRI_MMU_CTRL);
-        if mmu_v2_pascal::invalidate_done(ctrl) {
-            empty = true;
-            break;
-        }
-        core::hint::spin_loop();
-    }
-    if !empty {
-        return Err(StageFError::Bar1(5));
-    }
+    invalidate_pdb_registers(bar0, table_fb, true).map_err(|_| StageFError::Bar1(5))?;
     flush_bus(bar0).map_err(|_| StageFError::Bar1(5))
 }
 

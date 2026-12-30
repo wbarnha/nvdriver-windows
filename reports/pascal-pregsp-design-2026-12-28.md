@@ -597,9 +597,10 @@ the golden image into the channel buffer, patches the header, and maps the
 context; a second context on the same WDDM root shares the root/aux block and
 gets its own leaf page and lease. `DxgkDdiSetRootPageTable` after
 `write_channel` + posted flush binds `write_gr_channel_binding`, flushes posted
-writes, and runs the global Pascal TLB invalidate (`pascal_mmu::flush_all`) before
-CCSR bind/enable; a failure logs `PreGspRoot` code 6 detail 7/8 (or
-`0x1000 | NvStatus` on flush failure) and returns without enabling the channel.
+writes, and runs a per-PDB Pascal TLB invalidate of the channel's root shim
+(`pascal_mmu::invalidate_channel_pdb`) before CCSR bind/enable; a failure logs
+`PreGspRoot` code 6 detail 7/8 (or `0x1000 | NvStatus` on flush failure) and
+returns without enabling the channel.
 Success logs `PreGspGrCtx` tag 1 `[channel, gr_ctx_fb, gr_ctx_va]`.
 `detach_root_of_slot` clears the GR context mapping; the last root user clears
 the root PDE2 entry and releases both the 12 KiB base table set and the `0xA000`
@@ -618,6 +619,44 @@ run has bound a cloned per-channel GR context; `Trial\PreGspGrOwn`,
 6142 passed / 164 ignored, miniport 498 passed, `.sys` 856,576 bytes SHA-256
 `0eb0b334f5bb44f774c901033258a781aa4533380ca83abf0e3f0b1948e59df1`, largest
 stack 888 B, 0 SIMD.
+
+**Per-PDB Pascal TLB invalidation for WDDM channels landed
+(`kernel-wddm/src/pascal_mmu.rs`, `stage_f.rs`, `dxgk/page_table.rs`,
+`dxgk.rs`, `[V]` host-mocked, behind `Trial\PreGspPublish`):**
+`pascal_mmu::invalidate_channel_pdb` issues the stock `_nv040941rm` /
+`_nv040663rm` per-PDB all-VA sequence for a channel's VRAM root shim: programs
+`0x100cb8`/`0x100cec` with the shim address, triggers `0x100cbc = 0x8000_00c1`
+(TRIGGER | ALL_VA | SYS_MEMBAR | ACK_GLOBALLY, ALL_PDB and HUB_ONLY clear),
+polls PRI FIFO space/empty bounded by `TLB_POLL_LIMIT`, then drains posted
+writes. Invalid VRAM PDBs fail before any write with `NV_ERR_INVALID_ARGUMENT`
+(0x1f); FIFO space/empty/flush failures return `0x40`/`0x65`. The shared
+`invalidate_pdb_registers` helper now also backs `invalidate_bar1_pdb` with
+HUB_ONLY (`0x8000_00c5`) and preserves its `StageFError::Bar1(2/5)` mapping.
+`PreGspRuntime::root_flush_pdbs` snapshots (under the runtime state spinlock)
+the unique PDE3 root-shim PDBs of channel slots attached to WDDM root
+`root_pa`; `flush_tlb_root` (called by `DxgkDdiBuildPagingBuffer` FlushTlb
+under `gsp_lock`) issues one per-PDB all-VA invalidate per attached channel
+shim and falls back to the global all-PDB/all-VA `flush_all` only when the
+request names no attached root (zero, unbound, or invalid root). The GR
+binding flush in `DxgkDdiSetRootPageTable` also targets only the bound
+channel's shim instead of all PDBs. Failure logging is unchanged
+(`PreGspTlb` `[nv_status, h_context, start_va, end_va]`). Host tests:
+miniport 501 total including
+`pascal_mmu::channel_pdb_invalidation_targets_one_shim_without_all_pdb`
+(invalid address, no FIFO space, empty-poll timeout, unmapped BAR0),
+`stage_f::flush_tlb_root_prefers_attached_channel_pdbs_and_falls_back_globally`
+(two channels sharing one root invalidate both shims in order, another root
+only its shim, unknown root falls back global, no-spaces error),
+`contracts::pre_gsp_flush_tlb_targets_attached_channel_root_shim_pdb` (full
+BuildPagingBuffer DDI targeted/fallback/fail-closed flow), and updated
+`contracts::pre_gsp_set_root_binds_gr_context_when_persistent_gr_ownership_is_held`.
+Still host-mocked only: the derived Pascal sequence targets one PDB over all
+VAs, so per-VA range invalidation remains underived, and silicon verification
+plus the Trial gates remain open. Validation:
+`target\validate-after-pascal-channel-tlb.log` ALL 6/6 gates passed; workspace
+lib 6142 passed / 164 ignored, miniport 501 passed, `.sys` 857,600 bytes
+SHA-256 `42477062b3e5768417ccafe509e58ad0f009111939fcadbeeb5f18949c236638`,
+largest stack 888 B, 0 SIMD.
 
 ### Stage F - WDDM adapter publication
 Only after the pre-GSP receipt proves MC/ACR/PMU/FECS and memory are owned can StartDevice
@@ -845,10 +884,10 @@ the persistent FECS/GPCCS/golden ownership (`Trial\PreGspGrOwn`), the host-teste
 path (PTOP/FIFO engine discovery, the Stage E netlist/GR buffer plan, `pre_gsp::intr_plan`
 and kernel `pregsp_intr` behind `Trial\PreGspIntr`; channels are published on runlist 0 and
 the completion worker can be woken by GR/CE/PMU/FECS hardware interrupts, with the `GP_GET`
-timeout poll retained only as a lost-edge fallback), per-PDB targeted TLB invalidation for
-the WDDM channels, 2 MiB Pascal big pages, WPR/display ranges excluded from the Windows
-segment, live verification of the Pascal BAR1 host-aperture table owner / host-aperture DDIs
-(host-tested), and a non-zero GPU UUID; `Trial\PreGspPublish`, `Trial\PreGspGrOwn`,
+timeout poll retained only as a lost-edge fallback), per-VA range TLB invalidation beyond
+the host-tested per-PDB all-VA sequence, 2 MiB Pascal big pages, WPR/display ranges excluded
+from the Windows segment, live verification of the Pascal BAR1 host-aperture table owner /
+host-aperture DDIs (host-tested), and a non-zero GPU UUID; `Trial\PreGspPublish`, `Trial\PreGspGrOwn`,
 `Trial\PreGspIntr`, `Trial\PreGspStageE` and `Trial\PreGspStageERun` are host-tested only and
 must not be enabled on the dock until the hardware test plan's prerequisite stages are
 reviewed.
@@ -928,8 +967,8 @@ published SetRootPageTable), `PreGspRunlist` (success `[1, entries, runlist_fb, 
 zero-length `[2, fence<<32 | channel, 0, 0]`, failure `[0, code<<32 | detail, fence, va]`),
 `PreGspChan` (channel bind `[1, channel, instance_fb, h_context]`, unbind/release `[0,
 channel, instance_fb, h_context]`, or `[u64::MAX, code, detail, h_context]` on failure),
-`PreGspTlb` `[nv_status, h_context, start_va, end_va]` on a failed Pascal TLB invalidate,
-and, on stop/remove, `PreGspUnpub` `[fb_bytes, local_bytes, 0, 0]`. `PreGspStageC` tag 4 records a pool
+`PreGspTlb` `[nv_status, h_context, start_va, end_va]` on a failed Pascal per-PDB or global
+fallback TLB invalidate, and, on stop/remove, `PreGspUnpub` `[fb_bytes, local_bytes, 0, 0]`. `PreGspStageC` tag 4 records a pool
 allocation failure for the Stage C prepared set; tag 3 records preparation errors. Absent the
 explicit `Trial\PreGspPublish` gate none of these changes the Code 43 result; with that gate
 present and its preconditions met the adapter is published, otherwise it remains fail-closed to

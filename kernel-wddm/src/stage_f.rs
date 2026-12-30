@@ -17,6 +17,7 @@
 use crate::fb::{FbAllocation, FbError, FbOwner};
 use crate::pascal_mmu::{Bar1Window, ChannelPages, USERD_POOL_BYTES};
 use crate::pci::MappedBar0;
+use nv_win_abi::NvStatus;
 use nv_win_core::fifo::pascal_channel::{
     self, GPFIFO_BYTES, GPFIFO_ENTRIES, USERD_BYTES, USERD_SLOTS,
 };
@@ -1487,6 +1488,63 @@ impl PreGspRuntime {
             return Err(StageFError::Bar1(1));
         }
         crate::pascal_mmu::invalidate_bar1_pdb(bar0, self.bar1_fb)
+    }
+
+    /// Unique VRAM root-shim PDBs of the channel slots attached to WDDM root
+    /// `root_pa`. A FlushTlb request for that root targets each attached
+    /// channel's own PDE3 root shim instead of invalidating all PDBs.
+    #[inline(never)]
+    pub(crate) fn root_flush_pdbs(&self, root_pa: u64) -> ([u64; MAX_ROOTS], usize) {
+        let mut pdbs = [0u64; MAX_ROOTS];
+        let mut count = 0usize;
+        if root_pa == 0 || root_pa & 0xfff != 0 {
+            return (pdbs, 0);
+        }
+        let _guard = unsafe { (&*(&raw const self.lock)).lock_raise_to_dpc() };
+        if !self.published {
+            return (pdbs, 0);
+        }
+        for slot in &self.roots[..usize::from(self.root_count)] {
+            if !slot.used || slot.root_pa != root_pa || slot.shim_fb == 0 {
+                continue;
+            }
+            let mut duplicate = false;
+            for existing in &pdbs[..count] {
+                if *existing == slot.shim_fb {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if !duplicate && count < MAX_ROOTS {
+                pdbs[count] = slot.shim_fb;
+                count += 1;
+            }
+        }
+        (pdbs, count)
+    }
+
+    /// Invalidates Pascal TLB entries for WDDM root `root_pa`: one per-PDB
+    /// all-VA invalidate for every channel root shim attached to that root,
+    /// or the global all-PDB/all-VA invalidate when no channel is attached.
+    /// Caller holds `gsp_lock` (PASSIVE); this takes only the runtime state
+    /// spinlock to snapshot the shim list, then issues MMIO unlocked.
+    #[inline(never)]
+    pub(crate) fn flush_tlb_root(
+        &mut self,
+        bar0: &mut impl nv_win_core::gpu::MmioAccess,
+        root_pa: u64,
+    ) -> Result<(), NvStatus> {
+        if !self.published {
+            return Err(NvStatus(0x40));
+        }
+        let (pdbs, count) = self.root_flush_pdbs(root_pa);
+        if count == 0 {
+            return crate::pascal_mmu::flush_all(&mut *bar0);
+        }
+        for pdb in &pdbs[..count] {
+            crate::pascal_mmu::invalidate_channel_pdb(&mut *bar0, *pdb)?;
+        }
+        Ok(())
     }
 
     fn build_runlist(

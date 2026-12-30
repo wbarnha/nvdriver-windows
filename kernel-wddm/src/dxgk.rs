@@ -6885,7 +6885,9 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
         }
         // Make the new tables visible before the channel is enabled. The shim
         // page and channel VAs are reused across contexts and roots.
-        if let Err(status) = crate::pascal_mmu::flush_all(&mut ctx.bar0_map) {
+        if let Err(status) =
+            crate::pascal_mmu::invalidate_channel_pdb(&mut ctx.bar0_map, slot.shim_fb)
+        {
             klog::record(
                 b"PreGspRoot",
                 0,
