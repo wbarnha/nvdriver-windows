@@ -32,6 +32,7 @@ use nv_win_core::mmu::pascal_wddm::{
     self, Bar1Plan, CHANNEL_TABLE_BYTES, INSTANCE_BYTES, ROOT_SHIM_BYTES,
 };
 use nv_win_core::mmu::vram::Range;
+use nv_win_core::rmapi::HW_QUEUE_PACKET_CAP;
 use nv_win_core::segments::HostAperture;
 use nv_win_core::wddm_state::{scheduler_node, SCHEDULER_NODES};
 
@@ -40,8 +41,19 @@ const MAX_ROOTS: usize = 8;
 /// A table set is never freed while a WDDM root physical page may still point
 /// at it; root moves therefore retire old sets until unpublish drops the owner.
 const MAX_ROOT_TABLES: usize = 32;
-/// Outstanding pre-GSP submission fences kept in the completion queue.
+/// Pre-GSP completion records with which work is still issued to hardware.
+///
+/// Windows queues at most [`HW_QUEUE_PACKET_CAP`] packets to a node, as
+/// reported in `DXGK_VIDSCHCAPS`. A packet leaves that count when its
+/// completion is notified, which is before its record is acknowledged here, so
+/// a node can hold twice the cap for a moment. That still fits.
 pub(crate) const PRE_GSP_SUBMISSIONS: usize = 256;
+/// All completion records. The part above [`PRE_GSP_SUBMISSIONS`] is reached
+/// only if Windows exceeds the cap; it keeps one faulted fence for each
+/// submission that is then refused.
+pub(crate) const PRE_GSP_RECORDS: usize = 2 * PRE_GSP_SUBMISSIONS;
+const _: () =
+    assert!(2 * (HW_QUEUE_PACKET_CAP as usize) * (SCHEDULER_NODES as usize) <= PRE_GSP_SUBMISSIONS);
 /// Pending-fence sentinel: complete immediately without waiting for GP_GET.
 pub(crate) const NO_WAIT_CHANNEL: u16 = u16::MAX;
 /// Pending-fence sentinel: complete immediately with a faulted packet.
@@ -294,33 +306,6 @@ pub(crate) fn advance_fence(cell: &core::sync::atomic::AtomicU32, fence: u32) {
     });
 }
 
-/// One bounded per-node faulted overflow fence. When the 256-entry queue is
-/// full a new submission is not issued to hardware; its fence is retained as
-/// a faulted completion here (never overwritten by a non-faulted record).
-/// Repeated overflows on one node coalesce to the newest fence, which is safe
-/// because WDDM fences advance monotonically per node. The latch is merged
-/// into the completion stream by its submission sequence so per-node order is
-/// preserved even if the normal queue drains partially and later submissions
-/// are admitted.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct OverflowFence {
-    pub used: bool,
-    pub seq: u32,
-    pub fence: u32,
-    pub node: u32,
-    pub engine: u32,
-}
-
-impl OverflowFence {
-    const EMPTY: Self = Self {
-        used: false,
-        seq: 0,
-        fence: 0,
-        node: 0,
-        engine: 0,
-    };
-}
-
 /// One completed submission fence handed to the pre-GSP poller for
 /// `DxgkCbNotifyInterrupt` delivery.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -397,9 +382,8 @@ pub(crate) struct PreGspRuntime {
     lock: crate::sync::SpinLock,
     /// Serializes runlist submission sequences (`0x2270`/`0x2274`/`0x2284`).
     runlist_lock: crate::sync::SpinLock,
-    pending: [PendingFence; PRE_GSP_SUBMISSIONS],
+    pending: [PendingFence; PRE_GSP_RECORDS],
     pending_len: u16,
-    overflow: [OverflowFence; SCHEDULER_NODES as usize],
     next_seq: u32,
 }
 
@@ -429,9 +413,8 @@ impl PreGspRuntime {
         runlist_entries: 0,
         lock: crate::sync::SpinLock::uninit(),
         runlist_lock: crate::sync::SpinLock::uninit(),
-        pending: [PendingFence::EMPTY; PRE_GSP_SUBMISSIONS],
+        pending: [PendingFence::EMPTY; PRE_GSP_RECORDS],
         pending_len: 0,
-        overflow: [OverflowFence::EMPTY; SCHEDULER_NODES as usize],
         next_seq: 0,
     };
 
@@ -451,7 +434,6 @@ impl PreGspRuntime {
             && self.runlist_fb == 0
             && self.runlist_entries == 0
             && self.pending_len == 0
-            && self.overflow.iter().all(|entry| !entry.used)
     }
 
     /// Pure plan builder: requires a POSTed card and a valid VRAM/BAR1 budget.
@@ -806,7 +788,6 @@ impl PreGspRuntime {
         self.runlist_fb = 0;
         self.runlist_entries = 0;
         self.pending_len = 0;
-        self.overflow = [OverflowFence::EMPTY; SCHEDULER_NODES as usize];
         self.next_seq = 0;
         Ok(())
     }
@@ -832,7 +813,6 @@ impl PreGspRuntime {
         self.runlist_fb = 0;
         self.runlist_entries = 0;
         self.pending_len = 0;
-        self.overflow = [OverflowFence::EMPTY; SCHEDULER_NODES as usize];
         self.next_seq = 0;
     }
 
@@ -886,38 +866,7 @@ impl PreGspRuntime {
     #[allow(dead_code)]
     pub(crate) fn has_pending(&self) -> bool {
         let _guard = unsafe { (&*(&raw const self.lock)).lock_raise_to_dpc() };
-        self.pending_len != 0 || self.overflow.iter().any(|entry| entry.used)
-    }
-
-    /// Records a submission that could not be admitted because the completion
-    /// queue was full. It is never issued to hardware and is delivered only as
-    /// a faulted completion in node order. Bounded per scheduler node: a newer
-    /// overflow on the same node replaces the older faulted latch so the
-    /// highest faulted fence is eventually notified.
-    pub(crate) fn record_overflow_fault(&mut self, fence_id: u32, node: u32, engine: u32) -> bool {
-        let _guard = unsafe { (&*(&raw const self.lock)).lock_raise_to_dpc() };
-        if !self.published
-            || node as usize >= SCHEDULER_NODES as usize
-            || scheduler_node(node, engine).is_none()
-        {
-            return false;
-        }
-        let seq = self.next_seq.wrapping_add(1);
-        self.next_seq = seq;
-        self.overflow[node as usize] = OverflowFence {
-            used: true,
-            seq,
-            fence: fence_id,
-            node,
-            engine,
-        };
-        true
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn overflow_pending(&self) -> bool {
-        let _guard = unsafe { (&*(&raw const self.lock)).lock_raise_to_dpc() };
-        self.overflow.iter().any(|entry| entry.used)
+        self.pending_len != 0
     }
 
     /// True while at least one queued fence still represents work that may
@@ -1097,7 +1046,6 @@ impl PreGspRuntime {
     pub(crate) fn discard_pending_notifications(&mut self) {
         let _guard = unsafe { (&*(&raw const self.lock)).lock_raise_to_dpc() };
         self.pending_len = 0;
-        self.overflow = [OverflowFence::EMPTY; SCHEDULER_NODES as usize];
     }
 
     #[allow(dead_code)]
@@ -2386,67 +2334,13 @@ impl PreGspRuntime {
         self.submit_gpfifo_locked(bar0, handle, pushbuffer_va, length_bytes, wait_sync)
     }
 
-    /// Pre-GSP `DxgkDdiSubmitCommand` path: submits a nonzero-length buffer to
-    /// the context's Pascal channel and queues its WDDM fence, or queues an
-    /// immediate fence for a zero-length submission (no GPFIFO entry). Returns
-    /// `Ok(None)` for the zero-length case, `Ok(Some(submission))` otherwise.
-    #[allow(dead_code)]
-    #[inline(never)]
-    pub(crate) fn submit_command(
-        &mut self,
-        bar0: &mut MappedBar0,
-        handle: u32,
-        pushbuffer_va: u64,
-        length_bytes: u32,
-        fence_id: u32,
-        node_ord: u32,
-        engine_ord: u32,
-    ) -> Result<Option<pascal_channel::Submission>, StageFError> {
-        let _guard = unsafe { (&*(&raw const self.lock)).lock_raise_to_dpc() };
-        if !self.published || self.owner.is_empty() {
-            return Err(StageFError::NotPublished);
-        }
-        if usize::from(self.pending_len) >= PRE_GSP_SUBMISSIONS {
-            return Err(StageFError::Submit(6));
-        }
-        let seq = self.next_seq.wrapping_add(1);
-        if length_bytes == 0 {
-            self.next_seq = seq;
-            self.pending[usize::from(self.pending_len)] = PendingFence {
-                seq,
-                fence: fence_id,
-                node: node_ord,
-                engine: engine_ord,
-                channel: NO_WAIT_CHANNEL,
-                slot: 0,
-            };
-            self.pending_len += 1;
-            return Ok(None);
-        }
-        let Some(slot_index) = self.handle_index(handle) else {
-            return Err(StageFError::Submit(1));
-        };
-        let channel = self.roots[slot_index].channel;
-        let submission =
-            self.submit_gpfifo_locked(bar0, handle, pushbuffer_va, length_bytes, false)?;
-        self.next_seq = seq;
-        self.pending[usize::from(self.pending_len)] = PendingFence {
-            seq,
-            fence: fence_id,
-            node: node_ord,
-            engine: engine_ord,
-            channel,
-            slot: (submission.gpfifo_offset / pascal_channel::GPFIFO_ENTRY_BYTES) as u16,
-        };
-        self.pending_len += 1;
-        Ok(Some(submission))
-    }
-
-    /// Atomically admits a submission: completion capacity is reserved under
-    /// the state lock before any GPFIFO/doorbell write, and the reserved slot
-    /// is committed either as the hardware fence or as a faulted fence if the
-    /// hardware cannot be issued. No accepted submission can disappear or
-    /// advance the caller's fence bookkeeping without a queued record.
+    /// Pre-GSP `DxgkDdiSubmitCommand` path. The completion record is reserved
+    /// under the state lock before any GPFIFO or doorbell write, and holds the
+    /// hardware fence, a zero-length marker, or a faulted fence when the work
+    /// is not issued. Beyond [`PRE_GSP_SUBMISSIONS`] records nothing more is
+    /// issued: the rest of the queue keeps one record for every fence refused
+    /// that way. `Submit(6)` means that even that is full and no record of
+    /// this fence exists, which the caller must report.
     #[allow(clippy::too_many_arguments)]
     #[inline(never)]
     pub(crate) fn submit_command_atomic(
@@ -2460,73 +2354,46 @@ impl PreGspRuntime {
         engine_ord: u32,
     ) -> Result<SubmissionOutcome, StageFError> {
         let _guard = unsafe { (&*(&raw const self.lock)).lock_raise_to_dpc() };
-        if !self.published || self.owner.is_empty() {
-            return Err(StageFError::NotPublished);
-        }
-        if usize::from(self.pending_len) >= PRE_GSP_SUBMISSIONS {
-            return Err(StageFError::Submit(6));
-        }
-        let seq = self.next_seq.wrapping_add(1);
-        if length_bytes == 0 {
-            self.next_seq = seq;
-            self.pending[usize::from(self.pending_len)] = PendingFence {
-                seq,
-                fence: fence_id,
-                node: node_ord,
-                engine: engine_ord,
-                channel: NO_WAIT_CHANNEL,
-                slot: 0,
-            };
-            self.pending_len += 1;
-            return Ok(SubmissionOutcome::CompleteImmediately);
-        }
-        let Some(slot_index) = self.handle_index(handle) else {
-            let error = StageFError::Submit(1);
-            self.next_seq = seq;
-            self.pending[usize::from(self.pending_len)] = PendingFence {
-                seq,
-                fence: fence_id,
-                node: node_ord,
-                engine: engine_ord,
-                channel: FAULT_CHANNEL,
-                slot: 0,
-            };
-            self.pending_len += 1;
-            return Ok(SubmissionOutcome::Faulted(error));
+        self.reserve_record_locked(node_ord, engine_ord)?;
+        let mut record = PendingFence {
+            seq: self.next_seq.wrapping_add(1),
+            fence: fence_id,
+            node: node_ord,
+            engine: engine_ord,
+            channel: NO_WAIT_CHANNEL,
+            slot: 0,
         };
-        let channel = self.roots[slot_index].channel;
-        match self.submit_gpfifo_locked(bar0, handle, pushbuffer_va, length_bytes, false) {
-            Ok(submission) => {
-                self.next_seq = seq;
-                self.pending[usize::from(self.pending_len)] = PendingFence {
-                    seq,
-                    fence: fence_id,
-                    node: node_ord,
-                    engine: engine_ord,
-                    channel,
-                    slot: (submission.gpfifo_offset / pascal_channel::GPFIFO_ENTRY_BYTES) as u16,
-                };
-                self.pending_len += 1;
-                Ok(SubmissionOutcome::Submitted(submission))
+        let outcome = if length_bytes == 0 {
+            SubmissionOutcome::CompleteImmediately
+        } else {
+            let issued = match self.handle_index(handle) {
+                _ if usize::from(self.pending_len) >= PRE_GSP_SUBMISSIONS => {
+                    Err(StageFError::Submit(6))
+                }
+                None => Err(StageFError::Submit(1)),
+                Some(index) => self
+                    .submit_gpfifo_locked(bar0, handle, pushbuffer_va, length_bytes, false)
+                    .map(|submission| (self.roots[index].channel, submission)),
+            };
+            match issued {
+                Ok((channel, submission)) => {
+                    record.channel = channel;
+                    record.slot =
+                        (submission.gpfifo_offset / pascal_channel::GPFIFO_ENTRY_BYTES) as u16;
+                    SubmissionOutcome::Submitted(submission)
+                }
+                Err(error) => {
+                    record.channel = FAULT_CHANNEL;
+                    SubmissionOutcome::Faulted(error)
+                }
             }
-            Err(error) => {
-                self.next_seq = seq;
-                self.pending[usize::from(self.pending_len)] = PendingFence {
-                    seq,
-                    fence: fence_id,
-                    node: node_ord,
-                    engine: engine_ord,
-                    channel: FAULT_CHANNEL,
-                    slot: 0,
-                };
-                self.pending_len += 1;
-                Ok(SubmissionOutcome::Faulted(error))
-            }
-        }
+        };
+        self.commit_record_locked(record);
+        Ok(outcome)
     }
 
-    /// Atomically queues a faulted fence for invalid input that never reached
-    /// the GPFIFO path. Returns `Submit(6)` when no completion slot exists.
+    /// Queues a faulted fence for input that never reaches the GPFIFO path.
+    /// Errors as [`Self::submit_command_atomic`].
     pub(crate) fn submit_failed_command(
         &mut self,
         fence_id: u32,
@@ -2534,57 +2401,44 @@ impl PreGspRuntime {
         engine_ord: u32,
     ) -> Result<(), StageFError> {
         let _guard = unsafe { (&*(&raw const self.lock)).lock_raise_to_dpc() };
-        if !self.published || self.owner.is_empty() {
-            return Err(StageFError::NotPublished);
-        }
-        if usize::from(self.pending_len) >= PRE_GSP_SUBMISSIONS {
-            return Err(StageFError::Submit(6));
-        }
-        let seq = self.next_seq.wrapping_add(1);
-        self.next_seq = seq;
-        self.pending[usize::from(self.pending_len)] = PendingFence {
-            seq,
+        self.reserve_record_locked(node_ord, engine_ord)?;
+        self.commit_record_locked(PendingFence {
+            seq: self.next_seq.wrapping_add(1),
             fence: fence_id,
             node: node_ord,
             engine: engine_ord,
             channel: FAULT_CHANNEL,
             slot: 0,
-        };
-        self.pending_len += 1;
+        });
         Ok(())
     }
 
-    /// Queues an immediately-faulted fence when a submission cannot be issued
-    /// (invalid DMA buffer address/length, missing channel, queue failure).
-    #[allow(dead_code)]
-    pub(crate) fn queue_failed_submission(
-        &mut self,
-        fence_id: u32,
-        node_ord: u32,
-        engine_ord: u32,
-    ) -> bool {
-        let _guard = unsafe { (&*(&raw const self.lock)).lock_raise_to_dpc() };
-        if !self.published || usize::from(self.pending_len) >= PRE_GSP_SUBMISSIONS {
-            return false;
+    /// Caller holds the state lock until the record is committed.
+    fn reserve_record_locked(&self, node: u32, engine: u32) -> Result<(), StageFError> {
+        if !self.published || self.owner.is_empty() {
+            return Err(StageFError::NotPublished);
         }
-        let seq = self.next_seq.wrapping_add(1);
-        self.next_seq = seq;
-        self.pending[usize::from(self.pending_len)] = PendingFence {
-            seq,
-            fence: fence_id,
-            node: node_ord,
-            engine: engine_ord,
-            channel: FAULT_CHANNEL,
-            slot: 0,
-        };
+        if scheduler_node(node, engine).is_none() {
+            return Err(StageFError::Submit(3));
+        }
+        if usize::from(self.pending_len) >= PRE_GSP_RECORDS {
+            return Err(StageFError::Submit(6));
+        }
+        Ok(())
+    }
+
+    fn commit_record_locked(&mut self, record: PendingFence) {
+        self.next_seq = record.seq;
+        self.pending[usize::from(self.pending_len)] = record;
         self.pending_len += 1;
-        true
     }
 
     /// Collects up to `out.len()` completed fences without removing them.
     /// Order is preserved per channel and per scheduler node: a fence behind an
     /// unfinished older entry on the same channel or node is never reported,
     /// because WDDM reads fence N on a node as "everything up to N is done".
+    /// A channel whose `GP_GET` cannot be read is unfinished; it holds back
+    /// neither the other channels nor the faults of other nodes.
     /// The caller notifies dxgkrnl and then calls [`Self::ack_completions`]
     /// with the reported sequence numbers.
     #[inline(never)]
@@ -2599,100 +2453,36 @@ impl PreGspRuntime {
         }
         let mut blocked = [false; 8];
         let mut node_blocked = [false; SCHEDULER_NODES as usize];
-        let mut loaded = [false; 8];
-        let mut gp_get = [0u32; 8];
+        let mut gp_get = [None; 8];
         let mut found = 0usize;
-        let pending_len = usize::from(self.pending_len);
-        let mut next_pending = 0usize;
-        // Overflow latches are bounded software fault records. Merge them with
-        // the pending queue in submission-sequence order so a latch is always
-        // reported after older pending records on its node and before any
-        // newer record on that node, even when the queue drains partially.
-        // `NODE_COUNT <= 32`, so one bit per node suffices to mark latches
-        // already observed in this pass.
-        let mut overflow_seen = 0u64;
-        loop {
+        for record in &self.pending[..usize::from(self.pending_len)] {
             if found >= out.len() {
                 break;
             }
-            let mut chosen_pending = false;
-            let mut chosen_overflow: Option<usize> = None;
-            let mut have_choice = false;
-            let mut best_seq = 0u32;
-            if next_pending < pending_len {
-                best_seq = self.pending[next_pending].seq;
-                chosen_pending = true;
-                have_choice = true;
-            }
-            for (node, overflow) in self.overflow.iter().enumerate() {
-                if !overflow.used || (overflow_seen & (1u64 << node)) != 0 {
-                    continue;
-                }
-                if !have_choice || (overflow.seq.wrapping_sub(best_seq) as i32) < 0 {
-                    best_seq = overflow.seq;
-                    chosen_pending = false;
-                    chosen_overflow = Some(node);
-                    have_choice = true;
-                }
-            }
-            if !have_choice {
-                break;
-            }
-            if !chosen_pending {
-                let node = chosen_overflow.expect("chosen overflow node");
-                overflow_seen |= 1u64 << node;
-                if node_blocked[node] {
-                    continue;
-                }
-                let overflow = self.overflow[node];
-                out[found] = CompletedFence {
-                    seq: overflow.seq,
-                    fence: overflow.fence,
-                    node: overflow.node,
-                    engine: overflow.engine,
-                    faulted: true,
-                    channel: FAULT_CHANNEL,
-                };
-                found += 1;
-                continue;
-            }
-            let record = self.pending[next_pending];
-            next_pending += 1;
-            let complete = if record.channel == NO_WAIT_CHANNEL || record.channel == FAULT_CHANNEL {
+            let channel = usize::from(record.channel);
+            let complete = if channel >= USERD_SLOTS as usize {
                 true
-            } else if usize::from(record.channel) < USERD_SLOTS as usize {
-                let channel = usize::from(record.channel);
-                if blocked[channel] {
-                    false
-                } else {
-                    if !loaded[channel] {
-                        let userd = self.userd_pool_fb
-                            + u64::from(record.channel) * USERD_BYTES
-                            + u64::from(nv_win_core::gpu::legacy_hal::fifo::USERD_GP_GET_OFFSET);
-                        let value = crate::pascal_mmu::read_u32(bar0, userd)
-                            .map_err(|_| StageFError::Submit(4))?;
-                        if value >= u32::from(GPFIFO_ENTRIES) {
-                            return Err(StageFError::Submit(4));
-                        }
-                        gp_get[channel] = value;
-                        loaded[channel] = true;
-                    }
-                    if gp_get[channel] != u32::from(record.slot) {
-                        true
-                    } else {
-                        blocked[channel] = true;
-                        false
-                    }
-                }
+            } else if blocked[channel] {
+                false
             } else {
-                true
-            };
-            let node = scheduler_node(record.node, record.engine);
-            if !complete {
-                if let Some(node) = node {
-                    node_blocked[node] = true;
+                if gp_get[channel].is_none() {
+                    let userd = self.userd_pool_fb
+                        + u64::from(record.channel) * USERD_BYTES
+                        + u64::from(nv_win_core::gpu::legacy_hal::fifo::USERD_GP_GET_OFFSET);
+                    gp_get[channel] = crate::pascal_mmu::read_u32(bar0, userd)
+                        .ok()
+                        .filter(|&value| value < GPFIFO_ENTRIES);
                 }
-            } else if node.is_none_or(|node| !node_blocked[node]) {
+                blocked[channel] = gp_get[channel].is_none_or(|get| get == u32::from(record.slot));
+                !blocked[channel]
+            };
+            // Admission accepts only records of a scheduler node.
+            let Some(node) = scheduler_node(record.node, record.engine) else {
+                continue;
+            };
+            if !complete {
+                node_blocked[node] = true;
+            } else if !node_blocked[node] {
                 out[found] = CompletedFence {
                     seq: record.seq,
                     fence: record.fence,
@@ -2708,7 +2498,7 @@ impl PreGspRuntime {
     }
 
     /// Removes the acknowledged sequence numbers from the pending queue,
-    /// preserving chronological order, and clears delivered overflow latches.
+    /// preserving chronological order.
     pub(crate) fn ack_completions(&mut self, seqs: &[u32]) {
         let _guard = unsafe { (&*(&raw const self.lock)).lock_raise_to_dpc() };
         let mut write = 0usize;
@@ -2720,11 +2510,6 @@ impl PreGspRuntime {
             }
         }
         self.pending_len = write as u16;
-        for overflow in &mut self.overflow {
-            if overflow.used && seqs.contains(&overflow.seq) {
-                *overflow = OverflowFence::EMPTY;
-            }
-        }
     }
 
     /// Builds the PRAMIN channel page description for a slot/table set.

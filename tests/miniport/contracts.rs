@@ -12761,45 +12761,218 @@ fn pre_gsp_fences_and_preemption_wrap_across_u32_max() {
     });
 }
 
+/// Fences of the packets `trace` received for `node`, split by kind.
+fn pre_gsp_delivered(
+    trace: &InterruptTrace,
+    node: u32,
+) -> (std::vec::Vec<u32>, std::vec::Vec<u32>) {
+    let done = trace.packets.iter().filter(|p| p[0] == 1 && p[2] == node);
+    let faulted = trace
+        .packets
+        .iter()
+        .zip(&trace.tails)
+        .filter(|(p, _)| p[0] == 9);
+    (
+        done.map(|p| p[1]).collect(),
+        faulted
+            .filter(|(p, tail)| faulted_node(p, tail) == node)
+            .map(|(p, _)| p[1])
+            .collect(),
+    )
+}
+
+/// The node of a DMA_FAULTED packet as this driver encodes it.
+fn faulted_node(packet: &[u32; 6], tail: &[u64; 6]) -> u32 {
+    let nodes = 0..nv_win_core::wddm_state::SCHEDULER_NODES;
+    nodes
+        .into_iter()
+        .find(|&node| {
+            let expected = faulted_packet(packet[1], node, 0);
+            expected.payload_tail == *tail
+                && expected.node_ordinal == packet[2]
+                && expected.engine_ordinal == packet[3]
+                && expected._pad1 == packet[4]
+        })
+        .unwrap()
+}
+
 #[test]
-fn pre_gsp_queue_saturation_faults_new_work_and_unblocks_preemption() {
+fn pre_gsp_caps_bound_the_packets_windows_queues() {
+    with_adapter(|ctx| {
+        let mut caps = [0u8; 0x250];
+        let mut query = |ctx: &mut WddmAdapterContext| {
+            let mut q: DxgkArgQueryAdapterInfo = unsafe { core::mem::zeroed() };
+            q.r#type = 1;
+            q.output_data = caps.as_mut_ptr().cast();
+            q.output_data_size = caps.len() as u32;
+            assert_eq!(
+                unsafe { dxgk_ddi_query_adapter_info(from_mut(ctx).cast(), &mut q) },
+                0
+            );
+            u32::from_le_bytes(caps[0x40..0x44].try_into().unwrap())
+        };
+        assert_eq!(query(ctx), 0x4f);
+        publish_pre_gsp_for_test(ctx, None, 16 << 30);
+        assert_eq!(query(ctx), 0x4f | (14 << 7));
+    });
+}
+
+#[test]
+fn pre_gsp_overflows_deliver_every_fence_once_and_in_order() {
+    // 257, 258 and many consecutive submissions, also across the fence wrap.
+    for (first, count) in [(1u32, 257u32), (1, 258), (1, 400), (u32::MAX - 299, 512)] {
+        with_adapter(|ctx| {
+            let raw = pre_gsp_running_context(ctx);
+            let mut trace = InterruptTrace::default();
+            set_trace(ctx, &mut trace);
+            for n in 0..count {
+                pre_gsp_submit(ctx, raw, first.wrapping_add(n), 16);
+            }
+            let last = first.wrapping_add(count - 1);
+            let lane = 3 * 8;
+            // Only 256 reached the ring; every fence has a record.
+            assert_eq!(ctx.pre_gsp.root_for_handle(0x55).unwrap().put, 256);
+            assert_eq!(ctx.pre_gsp.pending_count(), count as usize);
+            assert_eq!(ctx.lanes[lane].submitted.load(Ordering::Acquire), last);
+            pre_gsp_preempt(ctx, 77);
+            assert!(trace.packets.is_empty());
+
+            // A failed notification loses and repeats nothing.
+            pre_gsp_consume(ctx, 256);
+            trace.fail_sync = true;
+            assert!(unsafe { service_pre_gsp_completions(ctx) });
+            assert_eq!(ctx.pre_gsp.pending_count(), count as usize);
+            assert!(trace.packets.is_empty());
+            trace.fail_sync = false;
+            assert!(!unsafe { service_pre_gsp_completions(ctx) });
+            assert!(!unsafe { service_pre_gsp_completions(ctx) });
+
+            let expect = |range: core::ops::Range<u32>| -> std::vec::Vec<u32> {
+                range.map(|n| first.wrapping_add(n)).collect()
+            };
+            let (done, faulted) = pre_gsp_delivered(&trace, 3);
+            assert_eq!(done, expect(0..256));
+            assert_eq!(faulted, expect(256..count));
+            // The preemption waited for the last fault, not for a lost one.
+            assert_eq!(trace.packets.len(), count as usize + 1);
+            assert_eq!(trace.packets.last(), Some(&[2, 77, last, 3, 0, 0]));
+            assert_eq!(ctx.lanes[lane].completed.load(Ordering::Acquire), last);
+
+            // The ring continues where it stopped.
+            pre_gsp_submit(ctx, raw, last.wrapping_add(1), 16);
+            assert_eq!(ctx.pre_gsp.root_for_handle(0x55).unwrap().put, 257);
+            unsafe { ctx.bar0_map.unmap() };
+        });
+    }
+}
+
+#[test]
+fn pre_gsp_overflow_on_two_nodes_after_a_partial_drain_keeps_each_order() {
     with_adapter(|ctx| {
         let raw = pre_gsp_running_context(ctx);
+        nv_win_core::gpu::MmioAccess::write32(&mut ctx.bar0_map, 0x0080_0014, 1);
+        let other = pre_gsp_second_context(ctx, 0x66, 4, 0x4444_4000);
         let mut trace = InterruptTrace::default();
         set_trace(ctx, &mut trace);
-        for fence in 1..=256u32 {
+        let submit = |ctx: &mut WddmAdapterContext, node: u32, fence: u32| {
+            let mut args: DxgkArgSubmitCommand = unsafe { core::mem::zeroed() };
+            args.h_context = if node == 3 { raw } else { other }.cast();
+            args.dma_buffer_virtual_address = 0x20000;
+            args.dma_buffer_submission_end_offset = 16;
+            args.submission_fence_id = fence;
+            args.node_ordinal = node;
+            unsafe { dxgk_ddi_submit_command(from_mut(ctx).cast(), &args) }
+        };
+        // 128 of each reach the hardware, two more of each are faulted.
+        for fence in 1..=130 {
+            for node in [3, 4] {
+                assert_eq!(submit(ctx, node, fence), 0);
+            }
+        }
+        // Node 3 finishes 100. Node 4 stands still and holds back its faults.
+        pre_gsp_consume(ctx, 100);
+        assert!(unsafe { service_pre_gsp_completions(ctx) });
+        assert_eq!(pre_gsp_delivered(&trace, 3).0.len(), 100);
+        assert_eq!(pre_gsp_delivered(&trace, 4), ([].into(), [].into()));
+        // New work is issued behind the old faults, then it overflows again.
+        for fence in 131..=240 {
+            assert_eq!(submit(ctx, 3, fence), 0);
+        }
+        let issued = ctx.pre_gsp.root_for_handle(0x55).unwrap().put;
+        assert!(issued > 128 && issued < 238);
+
+        for handle in [0x55, 0x66] {
+            let slot = ctx.pre_gsp.root_for_handle(handle).unwrap();
+            let reg = 0x0070_0000 + ((slot.userd_fb + 0x88) & 0xffff) as u32;
+            nv_win_core::gpu::MmioAccess::write32(&mut ctx.bar0_map, reg, slot.put);
+        }
+        assert!(!unsafe { service_pre_gsp_completions(ctx) });
+        for (node, last, issued) in [(3, 240, issued), (4, 130, 128)] {
+            let (done, faulted) = pre_gsp_delivered(&trace, node);
+            assert_eq!(done.len(), issued as usize);
+            assert!(done.is_sorted() && faulted.is_sorted());
+            let mut all = [done, faulted].concat();
+            all.sort_unstable();
+            assert_eq!(all, (1..=last).collect::<std::vec::Vec<u32>>());
+            let lane = &ctx.lanes[node as usize * 8];
+            assert_eq!(lane.completed.load(Ordering::Acquire), last);
+            assert_eq!(lane.submitted.load(Ordering::Acquire), last);
+        }
+        unsafe { ctx.bar0_map.unmap() };
+    });
+}
+
+#[test]
+fn pre_gsp_submission_without_a_record_is_an_error_and_never_silent() {
+    with_adapter(|ctx| {
+        let raw = pre_gsp_running_context(ctx);
+        for fence in 1..=512u32 {
             pre_gsp_submit(ctx, raw, fence, 16);
         }
-        assert_eq!(ctx.pre_gsp.pending_count(), 256);
-        assert_eq!(ctx.pre_gsp.root_for_handle(0x55).unwrap().put, 256);
-        pre_gsp_preempt(ctx, 77);
-        assert!(trace.packets.is_empty());
+        let mut args: DxgkArgSubmitCommand = unsafe { core::mem::zeroed() };
+        args.h_context = raw.cast();
+        args.dma_buffer_virtual_address = 0x20000;
+        args.dma_buffer_submission_end_offset = 16;
+        args.submission_fence_id = 513;
+        args.node_ordinal = 3;
+        assert_eq!(
+            unsafe { dxgk_ddi_submit_command(from_mut(ctx).cast(), &args) },
+            NtStatus::UNSUCCESSFUL.raw()
+        );
+        assert_eq!(ctx.pre_gsp.pending_count(), 512);
+        assert_eq!(ctx.lanes[3 * 8].submitted.load(Ordering::Acquire), 512);
+        unsafe { ctx.bar0_map.unmap() };
+    });
+}
 
-        // Submission 257 cannot be admitted to the 256-entry completion
-        // queue. It is not issued to hardware; it is latched as a faulted
-        // completion and the lane advances so preemption can drain.
-        pre_gsp_submit(ctx, raw, 257, 16);
-        assert_eq!(ctx.pre_gsp.root_for_handle(0x55).unwrap().put, 256);
-        assert_eq!(ctx.pre_gsp.pending_count(), 256);
-        assert!(ctx.pre_gsp.overflow_pending());
-        assert_eq!(ctx.lanes[3 * 8].submitted.load(Ordering::Acquire), 257);
-
-        pre_gsp_consume(ctx, 256);
-        assert!(!unsafe { service_pre_gsp_completions(ctx) });
-        assert_eq!(trace.packets.len(), 258);
-        assert_eq!(trace.packets[0], [1, 1, 3, 0, 0, 0]);
-        assert_eq!(trace.packets[255], [1, 256, 3, 0, 0, 0]);
-        assert_eq!(trace.packets[256], [9, 257, 0, 0, 0, 0]);
-        assert_eq!(trace.packets[257], [2, 77, 257, 3, 0, 0]);
-        assert_eq!(ctx.lanes[3 * 8].completed.load(Ordering::Acquire), 257);
-        assert_eq!(ctx.lanes[3 * 8].submitted.load(Ordering::Acquire), 257);
-        assert!(!ctx.pre_gsp.overflow_pending());
-        assert_eq!(ctx.pre_gsp.pending_count(), 0);
-
-        // The queue accepts work again after the drain, continuing the ring.
-        pre_gsp_submit(ctx, raw, 258, 16);
-        assert_eq!(ctx.pre_gsp.pending_count(), 1);
-        assert_eq!(ctx.pre_gsp.root_for_handle(0x55).unwrap().put, 257);
+#[test]
+fn pre_gsp_malformed_ranges_and_unreadable_channels_still_deliver_faults() {
+    with_adapter(|ctx| {
+        let raw = pre_gsp_running_context(ctx);
+        nv_win_core::gpu::MmioAccess::write32(&mut ctx.bar0_map, 0x0080_0014, 1);
+        let other = pre_gsp_second_context(ctx, 0x66, 4, 0x4444_4000);
+        let mut trace = InterruptTrace::default();
+        set_trace(ctx, &mut trace);
+        pre_gsp_submit(ctx, raw, 11, 16);
+        pre_gsp_consume(ctx, u32::MAX);
+        for (start, end, va) in [(32u32, 16u32, 0x20000u64), (16, 32, u64::MAX - 8)] {
+            let mut args: DxgkArgSubmitCommand = unsafe { core::mem::zeroed() };
+            args.h_context = other.cast();
+            args.dma_buffer_virtual_address = va;
+            args.dma_buffer_submission_start_offset = start;
+            args.dma_buffer_submission_end_offset = end;
+            args.submission_fence_id = start;
+            args.node_ordinal = 4;
+            trace.packets.clear();
+            trace.tails.clear();
+            assert_eq!(
+                unsafe { dxgk_ddi_submit_command(from_mut(ctx).cast(), &args) },
+                0
+            );
+            assert!(unsafe { service_pre_gsp_completions(ctx) });
+            assert_eq!(pre_gsp_delivered(&trace, 4).1, [start]);
+            assert_eq!(trace.packets.len(), 1);
+        }
         unsafe { ctx.bar0_map.unmap() };
     });
 }

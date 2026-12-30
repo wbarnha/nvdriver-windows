@@ -506,10 +506,12 @@ fn channel_root_tables_share_per_root_and_bar1_userd_drives_submission() {
     // Fence tracking: consume the two raw entries (GP_GET = 2), then a tracked
     // submission at slot 2 stays pending until GP_GET advances past it.
     nv_win_core::gpu::MmioAccess::write32(&mut mapped, pr(system.userd_fb + 0x88), 2);
-    let tracked = runtime
-        .submit_command(&mut mapped, 0, 0x4000, 16, 21, 1, 0)
+    let SubmissionOutcome::Submitted(tracked) = runtime
+        .submit_command_atomic(&mut mapped, 0, 0x4000, 16, 21, 1, 0)
         .unwrap()
-        .unwrap();
+    else {
+        panic!("not issued");
+    };
     assert_eq!(tracked.gpfifo_offset, 16);
     assert_eq!(tracked.put, 3);
     assert_eq!(tracked.entry, [0x4000, 0x1100]);
@@ -536,12 +538,10 @@ fn channel_root_tables_share_per_root_and_bar1_userd_drives_submission() {
     );
 
     // Zero-length submission completes immediately without a GPFIFO entry.
-    assert_eq!(
-        runtime
-            .submit_command(&mut mapped, 0, 0, 0, 22, 2, 0)
-            .unwrap(),
-        None
-    );
+    assert!(matches!(
+        runtime.submit_command_atomic(&mut mapped, 0, 0, 0, 22, 2, 0),
+        Ok(SubmissionOutcome::CompleteImmediately)
+    ));
     assert_eq!(runtime.pending_count(), 1);
     assert_eq!(
         runtime.poll_completions(&mut mapped, &mut batch).unwrap(),
@@ -555,7 +555,7 @@ fn channel_root_tables_share_per_root_and_bar1_userd_drives_submission() {
     assert_eq!(runtime.pending_count(), 0);
 
     // Failed submissions complete as faulted fences.
-    assert!(runtime.queue_failed_submission(23, 3, 0));
+    runtime.submit_failed_command(23, 3, 0).unwrap();
     assert_eq!(
         runtime.poll_completions(&mut mapped, &mut batch).unwrap(),
         1
@@ -564,10 +564,16 @@ fn channel_root_tables_share_per_root_and_bar1_userd_drives_submission() {
     assert!(batch[0].faulted);
     let seq = [batch[0].seq];
     runtime.ack_completions(&seq);
+    assert!(matches!(
+        runtime.submit_command_atomic(&mut mapped, 0x99, 0x5000, 16, 24, 0, 0),
+        Ok(SubmissionOutcome::Faulted(StageFError::Submit(1)))
+    ));
     assert_eq!(
-        runtime.submit_command(&mut mapped, 0x99, 0x5000, 16, 24, 0, 0),
-        Err(StageFError::Submit(1))
+        runtime.poll_completions(&mut mapped, &mut batch).unwrap(),
+        1
     );
+    assert!(batch[0].faulted && batch[0].fence == 24);
+    runtime.ack_completions(&[batch[0].seq]);
 
     // A second context on the same WDDM root shares the table set; a third
     // context on another root gets its own table set.
@@ -898,10 +904,12 @@ fn pre_gsp_interrupt_wake_completes_tracked_fence_after_gp_get_advances() {
         .unwrap();
 
     // Submit one tracked fence; GP_GET still equals its slot, so it is pending.
-    let tracked = runtime
-        .submit_command(&mut mapped, 0, 0x4000, 16, 21, 1, 0)
+    let SubmissionOutcome::Submitted(tracked) = runtime
+        .submit_command_atomic(&mut mapped, 0, 0x4000, 16, 21, 1, 0)
         .unwrap()
-        .unwrap();
+    else {
+        panic!("not issued");
+    };
     assert_eq!((tracked.gpfifo_offset, tracked.put), (0, 1));
     assert_eq!(runtime.pending_count(), 1);
     let mut batch = [CompletedFence::EMPTY; 4];
@@ -1734,34 +1742,57 @@ fn quarantined_channel_root_is_not_reused_for_a_reused_physical_address() {
 }
 
 #[test]
-fn overflow_latch_is_reported_in_sequence_order_with_surrounding_records() {
+fn completion_records_are_ordered_unique_and_never_overwritten() {
     let (mut runtime, mut mapped) = published_runtime(0x0100_0000);
-    runtime.submit_failed_command(10, 3, 0).unwrap();
-    runtime.submit_failed_command(11, 3, 0).unwrap();
-    assert!(runtime.record_overflow_fault(12, 3, 0));
-    runtime.submit_failed_command(13, 3, 0).unwrap();
-
-    let mut out = [CompletedFence::EMPTY; 8];
-    assert_eq!(runtime.poll_completions(&mut mapped, &mut out).unwrap(), 4);
+    // Sequence numbers wrap inside this run.
+    runtime.next_seq = u32::MAX - 100;
+    let node_of = |fence: u32| if fence.is_multiple_of(3) { 1 } else { 3 };
+    for fence in 0..PRE_GSP_RECORDS as u32 {
+        runtime
+            .submit_failed_command(fence, node_of(fence), 0)
+            .unwrap();
+    }
+    // Full: refused with no trace, and no existing record is replaced.
     assert_eq!(
-        [out[0].fence, out[1].fence, out[2].fence, out[3].fence],
-        [10, 11, 12, 13]
+        runtime.submit_failed_command(9999, 3, 0),
+        Err(StageFError::Submit(6))
     );
-    assert!(out[2].faulted);
-    let seqs = [out[0].seq, out[1].seq, out[2].seq, out[3].seq];
-    runtime.ack_completions(&seqs);
-    assert_eq!(runtime.pending_count(), 0);
-    assert!(!runtime.overflow_pending());
-    assert_eq!(runtime.poll_completions(&mut mapped, &mut out).unwrap(), 0);
+    assert!(matches!(
+        runtime.submit_command_atomic(&mut mapped, 0, 0, 0, 9999, 3, 0),
+        Err(StageFError::Submit(6))
+    ));
+    // A node or engine that does not exist has no fence order to join.
+    assert_eq!(
+        runtime.submit_failed_command(1, SCHEDULER_NODES, 0),
+        Err(StageFError::Submit(3))
+    );
 
-    // Repeated overflows on one node coalesce to the newest faulted fence.
-    assert!(runtime.record_overflow_fault(20, 3, 0));
-    assert!(runtime.record_overflow_fault(21, 3, 0));
-    assert_eq!(runtime.poll_completions(&mut mapped, &mut out).unwrap(), 1);
-    assert_eq!((out[0].fence, out[0].faulted), (21, true));
-    let seq = [out[0].seq];
-    runtime.ack_completions(&seq);
-    assert!(!runtime.overflow_pending());
+    let mut out = [CompletedFence::EMPTY; 7];
+    let mut fences = std::vec::Vec::new();
+    loop {
+        let found = runtime.poll_completions(&mut mapped, &mut out).unwrap();
+        if found == 0 {
+            break;
+        }
+        // Unacknowledged records are reported again, unchanged.
+        let mut again = [CompletedFence::EMPTY; 7];
+        assert_eq!(
+            runtime.poll_completions(&mut mapped, &mut again).unwrap(),
+            found
+        );
+        assert_eq!(out[..found], again[..found]);
+        let seqs: std::vec::Vec<u32> = out[..found].iter().map(|done| done.seq).collect();
+        for done in &out[..found] {
+            assert!(done.faulted && done.node == node_of(done.fence));
+            fences.push(done.fence);
+        }
+        runtime.ack_completions(&seqs);
+    }
+    assert_eq!(
+        fences,
+        (0..PRE_GSP_RECORDS as u32).collect::<std::vec::Vec<_>>()
+    );
+    assert_eq!(runtime.pending_count(), 0);
     runtime.unpublish(&mut mapped).unwrap();
     unsafe { mapped.unmap() };
 }

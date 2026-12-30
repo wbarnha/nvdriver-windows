@@ -4948,7 +4948,14 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                     ctx.preemption_caps,
                     None,
                     ctx.model.adapter(),
-                ) {
+                )
+                .and_then(|()| {
+                    if ctx.pre_gsp.published {
+                        nv_win_core::rmapi::limit_hw_queue(out, ctx.model.adapter())
+                    } else {
+                        Ok(())
+                    }
+                }) {
                     Ok(()) => NtStatus::SUCCESS.raw(),
                     Err(nv_err) => NtStatus::from_nv_status(nv_err).raw(),
                 }
@@ -6838,8 +6845,11 @@ const PRE_GSP_NOTIFY_BATCH: usize = 8;
 struct PreGspNotify {
     interface: *const DxgkInterface,
     dpc: *const scheduler::dpc::Delivery,
+    lanes: *const [SchedulerLane; GP_LANES],
     records: [crate::stage_f::CompletedFence; PRE_GSP_NOTIFY_BATCH],
     count: usize,
+    /// Set once the packets of this batch have been handed to Dxgkrnl.
+    delivered: bool,
 }
 
 /// Runs at the synchronized DIRQL position: publishes one DMA_COMPLETED (or
@@ -6850,6 +6860,7 @@ unsafe extern "system" fn sync_pre_gsp_notify(data: Pvoid) -> u8 {
     };
     let iface = unsafe { &*s.interface };
     let dpc = unsafe { &*s.dpc };
+    let lanes = unsafe { &*s.lanes };
     let (Some(notify), Some(queue)) = (iface.dxgk_cb_notify_interrupt, iface.dxgk_cb_queue_dpc)
     else {
         return 0;
@@ -6876,7 +6887,11 @@ unsafe extern "system" fn sync_pre_gsp_notify(data: Pvoid) -> u8 {
         };
         unsafe { notify(iface.device_handle, &mut packet) };
         dpc.published();
+        if let Some(node) = scheduler_node(record.node, record.engine) {
+            crate::stage_f::advance_fence(&lanes[node * 8].completed, record.fence);
+        }
     }
+    s.delivered = true;
     unsafe { queue(iface.device_handle) };
     1
 }
@@ -6894,14 +6909,16 @@ unsafe fn deliver_pre_gsp_completions(
     let mut payload = PreGspNotify {
         interface: &ctx.dxgk_interface,
         dpc: &ctx.dpc,
+        lanes: &ctx.lanes,
         records: [crate::stage_f::CompletedFence::EMPTY; PRE_GSP_NOTIFY_BATCH],
         count: records.len(),
+        delivered: false,
     };
     for (index, &record) in records.iter().enumerate() {
         payload.records[index] = record;
     }
     let mut returned = 0u8;
-    let status = unsafe {
+    unsafe {
         sync(
             ctx.dxgk_interface.device_handle,
             sync_pre_gsp_notify,
@@ -6910,7 +6927,8 @@ unsafe fn deliver_pre_gsp_completions(
             &mut returned,
         )
     };
-    status >= 0 && returned != 0
+    // The callback's own word, not the status: a batch is delivered once.
+    payload.delivered
 }
 
 /// Polls completed pre-GSP fences and delivers them through the synchronized
@@ -6921,21 +6939,18 @@ unsafe fn service_pre_gsp_completions(ctx: &mut WddmAdapterContext) -> bool {
     let mut batch = [crate::stage_f::CompletedFence::EMPTY; PRE_GSP_NOTIFY_BATCH];
     loop {
         let count = match ctx.pre_gsp.poll_completions(&mut ctx.bar0_map, &mut batch) {
-            // Polling through PRAMIN may temporarily fail; retain pending records
-            // and retry on the next bounded poller pass.
             Ok(0) => break,
             Ok(count) => count,
             Err(_) => break,
         };
+        // A refused callback notified nothing: every record stays queued and
+        // the next pass reports it again.
         if !unsafe { deliver_pre_gsp_completions(ctx, &batch[..count]) } {
             break;
         }
         let mut seqs = [0u32; PRE_GSP_NOTIFY_BATCH];
         for (index, record) in batch[..count].iter().enumerate() {
             seqs[index] = record.seq;
-            if let Some(node) = scheduler_node(record.node, record.engine) {
-                crate::stage_f::advance_fence(&ctx.lanes[node * 8].completed, record.fence);
-            }
         }
         ctx.pre_gsp.ack_completions(&seqs[..count]);
     }
@@ -8702,127 +8717,69 @@ fn wake_at_exit(miniport_device_context: Pvoid) -> intr::WakeAtExit {
     })
 }
 
-/// Records a fence accepted by the pre-GSP completion queue in the lane's
-/// submitted cursor. The caller only invokes this after a queue record or
-/// bounded overflow latch was committed for the same fence.
-#[inline]
-fn pre_gsp_mark_submitted(ctx: &WddmAdapterContext, node_ord: u32, engine_ord: u32, fence: u32) {
-    if let Some(node) = scheduler_node(node_ord, engine_ord) {
-        crate::stage_f::advance_fence(&ctx.lanes[node * 8].submitted, fence);
-    }
-}
-
-/// Pre-GSP `DxgkDdiSubmitCommand` path. Completion capacity is reserved
-/// atomically before the GPFIFO/doorbell write and the lane's submitted fence
-/// is advanced only when a completion record (hardware, software or faulted)
-/// was actually committed. When the queue is full the submission is not
-/// issued to hardware and is latched as a bounded per-node faulted completion
-/// rather than overwriting an outstanding record or silently dropping the
-/// fence. Return status remains SUCCESS as required by the WDDM SubmitCommand
-/// contract.
+/// Pre-GSP `DxgkDdiSubmitCommand` path. Every fence for which this returns
+/// success has a completion record, and the lane's submitted fence advances
+/// only then. Work that cannot be issued completes as a fault.
+///
+/// `STATUS_UNSUCCESSFUL` means that no record could be kept. Windows answers
+/// it with bugcheck 0x119, which is the intended end of a broken invariant: it
+/// takes more packets than the reported `HwQueuePacketCap` allows, and
+/// success would lose the fence without a trace.
 #[inline(never)]
 unsafe fn pre_gsp_submit_command(
     ctx: &mut WddmAdapterContext,
     ch: u32,
     node_ord: u32,
     arg: &DxgkArgSubmitCommand,
-    sub_len: u32,
 ) -> NtStatusRaw {
+    use crate::stage_f::{StageFError, SubmissionOutcome};
     let fence = arg.submission_fence_id;
     let engine_ord = arg.engine_ordinal;
     let packed = (u64::from(fence) << 32) | u64::from(ch);
-    let mut va = 0u64;
-    if sub_len != 0 {
-        match arg
-            .dma_buffer_virtual_address
-            .checked_add(u64::from(arg.dma_buffer_submission_start_offset))
-        {
-            Some(value) => va = value,
-            None => {
-                let error = crate::stage_f::StageFError::Submit(3);
-                klog::record(
-                    b"PreGspSub",
-                    0,
-                    (u64::from(error.code()) << 32) | u64::from(error.detail()),
-                    u64::from(fence),
-                    u64::from(ch),
-                );
-                match ctx
-                    .pre_gsp
-                    .submit_failed_command(fence, node_ord, engine_ord)
-                {
-                    Ok(()) => {
-                        pre_gsp_mark_submitted(ctx, node_ord, engine_ord, fence);
-                        return NtStatus::SUCCESS.raw();
-                    }
-                    Err(crate::stage_f::StageFError::Submit(6)) => {
-                        if ctx
-                            .pre_gsp
-                            .record_overflow_fault(fence, node_ord, engine_ord)
-                        {
-                            pre_gsp_mark_submitted(ctx, node_ord, engine_ord, fence);
-                        }
-                        return NtStatus::SUCCESS.raw();
-                    }
-                    Err(error) => {
-                        klog::record(
-                            b"PreGspSub",
-                            0,
-                            (u64::from(error.code()) << 32) | u64::from(error.detail()),
-                            u64::from(fence),
-                            va,
-                        );
-                        return NtStatus::SUCCESS.raw();
-                    }
-                }
-            }
-        }
-    }
-    match ctx.pre_gsp.submit_command_atomic(
-        &mut ctx.bar0_map,
-        ch,
-        va,
-        sub_len,
-        fence,
-        node_ord,
-        engine_ord,
-    ) {
-        Ok(crate::stage_f::SubmissionOutcome::Submitted(submission)) => {
-            pre_gsp_mark_submitted(ctx, node_ord, engine_ord, fence);
+    let start = arg.dma_buffer_submission_start_offset;
+    let range = arg
+        .dma_buffer_submission_end_offset
+        .checked_sub(start)
+        .and_then(|len| {
+            let va = arg
+                .dma_buffer_virtual_address
+                .checked_add(u64::from(start))?;
+            Some((va, len))
+        });
+    let va = range.map_or(0, |(va, _)| va);
+    let recorded = match range {
+        Some((va, len)) => ctx.pre_gsp.submit_command_atomic(
+            &mut ctx.bar0_map,
+            ch,
+            va,
+            len,
+            fence,
+            node_ord,
+            engine_ord,
+        ),
+        None => ctx
+            .pre_gsp
+            .submit_failed_command(fence, node_ord, engine_ord)
+            .map(|()| SubmissionOutcome::Faulted(StageFError::Submit(3))),
+    };
+    let code = |error: StageFError| (u64::from(error.code()) << 32) | u64::from(error.detail());
+    match recorded {
+        Ok(SubmissionOutcome::Submitted(submission)) => {
             klog::record(b"PreGspSub", 1, packed, u64::from(submission.put), va);
         }
-        Ok(crate::stage_f::SubmissionOutcome::CompleteImmediately) => {
-            pre_gsp_mark_submitted(ctx, node_ord, engine_ord, fence);
+        Ok(SubmissionOutcome::CompleteImmediately) => {
             klog::record(b"PreGspSub", 2, packed, 0, 0);
         }
-        Ok(crate::stage_f::SubmissionOutcome::Faulted(error)) => {
-            pre_gsp_mark_submitted(ctx, node_ord, engine_ord, fence);
-            klog::record(
-                b"PreGspSub",
-                0,
-                (u64::from(error.code()) << 32) | u64::from(error.detail()),
-                u64::from(fence),
-                va,
-            );
-        }
-        Err(crate::stage_f::StageFError::Submit(6)) => {
-            if ctx
-                .pre_gsp
-                .record_overflow_fault(fence, node_ord, engine_ord)
-            {
-                pre_gsp_mark_submitted(ctx, node_ord, engine_ord, fence);
-            }
-            klog::record(b"PreGspSub", 0, (8u64 << 32) | 6, u64::from(fence), va);
+        Ok(SubmissionOutcome::Faulted(error)) => {
+            klog::record(b"PreGspSub", 0, code(error), u64::from(fence), va);
         }
         Err(error) => {
-            klog::record(
-                b"PreGspSub",
-                0,
-                (u64::from(error.code()) << 32) | u64::from(error.detail()),
-                u64::from(fence),
-                va,
-            );
+            klog::record(b"PreGspSub", 3, code(error), u64::from(fence), va);
+            return NtStatus::UNSUCCESSFUL.raw();
         }
+    }
+    if let Some(node) = scheduler_node(node_ord, engine_ord) {
+        crate::stage_f::advance_fence(&ctx.lanes[node * 8].submitted, fence);
     }
     NtStatus::SUCCESS.raw()
 }
@@ -8857,15 +8814,15 @@ unsafe extern "system" fn dxgk_ddi_submit_command(
             cw.device,
         )
     };
+    if ctx.pre_gsp.published {
+        return unsafe { pre_gsp_submit_command(ctx, ch, node_ord, arg) };
+    }
     let eng_ord = arg.engine_ordinal;
     let start = arg.dma_buffer_submission_start_offset;
     let end = arg.dma_buffer_submission_end_offset;
     let Some(sub_len) = end.checked_sub(start) else {
         return NtStatus::SUCCESS.raw();
     };
-    if ctx.pre_gsp.published {
-        return unsafe { pre_gsp_submit_command(ctx, ch, node_ord, arg, sub_len) };
-    }
     let (Some(lane), Some(i)) = (gp_lane(node_ord, physical), gp_lane(node_ord, eng_ord)) else {
         return NtStatus::SUCCESS.raw();
     };
