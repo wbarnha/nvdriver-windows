@@ -404,6 +404,7 @@ fn channel_root_tables_share_per_root_and_bar1_userd_drives_submission() {
     crate::pascal_mmu::write_root_shim(&mut mapped, system.shim_fb, 0x1234_5000).unwrap();
     crate::pascal_mmu::write_channel(&mut mapped, &pages0).unwrap();
     runtime.record_root(true, 0, 0x1234_5000, 512).unwrap();
+    runtime.open_submissions(0).unwrap();
 
     // The bound channel joins runlist 0 as a single-channel TSG.
     runtime.publish_runlist(&mut mapped).unwrap();
@@ -582,6 +583,7 @@ fn channel_root_tables_share_per_root_and_bar1_userd_drives_submission() {
     crate::pascal_mmu::write_root_shim(&mut mapped, slot1.shim_fb, 0x2222_2000).unwrap();
     crate::pascal_mmu::write_channel(&mut mapped, &pages1).unwrap();
     runtime.record_root(false, 0x55, 0x2222_2000, 512).unwrap();
+    runtime.open_submissions(0x55).unwrap();
     runtime.publish_runlist(&mut mapped).unwrap();
     assert_eq!(runtime.runlist_entries(), 4);
     let slot2 = runtime.ensure_channel(false, 0x66).unwrap();
@@ -890,6 +892,7 @@ fn pre_gsp_interrupt_wake_completes_tracked_fence_after_gp_get_advances() {
     crate::pascal_mmu::write_root_shim(&mut mapped, system.shim_fb, 0x1234_5000).unwrap();
     crate::pascal_mmu::write_channel(&mut mapped, &pages).unwrap();
     runtime.record_root(true, 0, 0x1234_5000, 512).unwrap();
+    runtime.open_submissions(0).unwrap();
     runtime
         .bind_bar1(&mut mapped, 0x5000_0000, 256 << 20)
         .unwrap();
@@ -1540,7 +1543,7 @@ fn unpublish_refuses_a_busy_ccsr_channel_and_surprise_removal_abandons() {
     assert_eq!(runtime.owner_free_ranges(), &owner_ranges[..]);
     assert!(runtime.bar1_bound());
     let slot = runtime.root_for_handle(0).unwrap();
-    assert!(slot.used && slot.bound && slot.enabled);
+    assert!(slot.used && slot.bound && !slot.enabled && !slot.accepting);
 
     // Surprise removal has no hardware to stop: abandon software state without
     // consulting the busy CCSR status.
@@ -1674,6 +1677,15 @@ fn root_attach_mapping_failure_leaves_the_existing_root_and_table_intact() {
     unsafe { mapped.unmap() };
 }
 
+/// The retained slot of a destroyed context; no handle lookup reaches it.
+fn quarantined(runtime: &PreGspRuntime, handle: u32) -> RootSlot {
+    *runtime
+        .roots()
+        .iter()
+        .find(|slot| slot.orphaned && slot.handle == handle)
+        .unwrap()
+}
+
 #[test]
 fn quarantined_channel_root_is_not_reused_for_a_reused_physical_address() {
     crate::host::keep_io_pages();
@@ -1688,8 +1700,9 @@ fn quarantined_channel_root_is_not_reused_for_a_reused_physical_address() {
     // DestroyContext could not stop the channel: keep the slot but retire its
     // root ownership so a new allocation at the same PA installs a new table.
     runtime.quarantine_channel(0x42);
-    let orphaned = runtime.root_for_handle(0x42).unwrap();
-    assert!(orphaned.used && orphaned.bound && orphaned.orphaned);
+    assert_eq!(runtime.root_for_handle(0x42), None);
+    let orphaned = quarantined(&runtime, 0x42);
+    assert!(orphaned.used && orphaned.bound && !orphaned.enabled);
     assert_eq!(runtime.root_entry_for_pa(0x1111_1000), None);
     let table = runtime
         .root_tables()
@@ -1709,7 +1722,12 @@ fn quarantined_channel_root_is_not_reused_for_a_reused_physical_address() {
     assert_ne!(new_pde, old_pde);
     assert_eq!(runtime.root_entry_for_pa(0x1111_1000), Some(new_pde));
     // The orphaned slot's pages and table are still held.
-    assert_eq!(runtime.root_shim(false, 0x42), Some(orphaned.shim_fb));
+    assert_eq!(quarantined(&runtime, 0x42), orphaned);
+    // A context that is given the same handle value gets its own slot.
+    let reused = runtime.ensure_channel(false, 0x42).unwrap();
+    assert_ne!(reused.channel, orphaned.channel);
+    assert_ne!(reused.shim_fb, orphaned.shim_fb);
+    assert_eq!(quarantined(&runtime, 0x42), orphaned);
     runtime.unpublish(&mut mapped).unwrap();
     assert!(runtime.is_empty());
     unsafe { mapped.unmap() };

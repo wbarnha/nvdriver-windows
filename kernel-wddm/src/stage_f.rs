@@ -146,8 +146,14 @@ impl StageFError {
 pub(crate) struct RootSlot {
     pub used: bool,
     pub system: bool,
+    /// The hardware can still reference the channel's memory. Set before the
+    /// CCSR bind and cleared only after a verified unbind.
     pub bound: bool,
+    /// The slot belongs in the next runlist.
     pub enabled: bool,
+    /// New software submissions are admitted. Set only at the end of a complete
+    /// SetRootPageTable and withdrawn before a shutdown touches the hardware.
+    pub accepting: bool,
     pub channel: u16,
     pub handle: u32,
     pub entries: u32,
@@ -179,6 +185,7 @@ impl RootSlot {
         system: false,
         bound: false,
         enabled: false,
+        accepting: false,
         channel: 0,
         handle: 0,
         entries: 0,
@@ -680,6 +687,7 @@ impl PreGspRuntime {
                 system: true,
                 bound: false,
                 enabled: false,
+                accepting: false,
                 channel: 0,
                 handle: 0,
                 entries: 0,
@@ -724,7 +732,7 @@ impl PreGspRuntime {
             if !slot.used || !slot.bound {
                 continue;
             }
-            if let Err(error) = self.stop_channel(bar0, slot.handle) {
+            if let Err(error) = self.stop_slot(bar0, index) {
                 crate::klog::record(
                     b"PreGspChan",
                     u64::MAX,
@@ -1069,7 +1077,7 @@ impl PreGspRuntime {
             if !slot.used || !slot.bound {
                 continue;
             }
-            if self.stop_channel(bar0, slot.handle).is_err() {
+            if self.stop_slot(bar0, index).is_err() {
                 return false;
             }
         }
@@ -1288,16 +1296,17 @@ impl PreGspRuntime {
         })
     }
 
+    /// A quarantined slot belongs to a destroyed context: a later context that
+    /// is given the same handle value never finds it.
     fn slot_index(&self, system: bool, handle: u32) -> Option<usize> {
-        self.roots[..usize::from(self.root_count)]
-            .iter()
-            .position(|slot| slot.used && slot.system == system && slot.handle == handle)
+        self.handle_index(handle)
+            .filter(|&index| self.roots[index].system == system)
     }
 
     fn handle_index(&self, handle: u32) -> Option<usize> {
         self.roots[..usize::from(self.root_count)]
             .iter()
-            .position(|slot| slot.used && slot.handle == handle)
+            .position(|slot| slot.used && !slot.orphaned && slot.handle == handle)
     }
 
     pub(crate) fn root_shim(&self, system: bool, handle: u32) -> Option<u64> {
@@ -1415,6 +1424,7 @@ impl PreGspRuntime {
             system,
             bound: false,
             enabled: false,
+            accepting: false,
             channel,
             handle,
             entries: 0,
@@ -1850,9 +1860,47 @@ impl PreGspRuntime {
         None
     }
 
+    /// Refuses new submissions of `handle` while its root table is replaced.
+    /// Only [`Self::open_submissions`] admits them again, so a replacement that
+    /// fails at any step never runs work against the previous root.
+    pub(crate) fn close_submissions(&mut self, handle: u32) {
+        let _guard = unsafe { (&*(&raw const self.lock)).lock_raise_to_dpc() };
+        if let Some(index) = self.handle_index(handle) {
+            self.roots[index].accepting = false;
+        }
+    }
+
+    /// Last step of a root update: the channel is enabled in CCSR and on the
+    /// published runlist.
+    pub(crate) fn open_submissions(&mut self, handle: u32) -> Result<(), StageFError> {
+        let _guard = unsafe { (&*(&raw const self.lock)).lock_raise_to_dpc() };
+        let index = self.handle_index(handle).ok_or(StageFError::Root(2))?;
+        let slot = &mut self.roots[index];
+        if !slot.bound || !slot.enabled {
+            return Err(StageFError::Root(6));
+        }
+        slot.accepting = true;
+        Ok(())
+    }
+
+    /// Takes hardware ownership of the slot before its first CCSR write, so a
+    /// bind that fails half way is stopped and quarantined like any other
+    /// channel instead of being released under the GPU.
+    pub(crate) fn begin_bind(&mut self, handle: u32) -> Result<(), StageFError> {
+        let _guard = unsafe { (&*(&raw const self.lock)).lock_raise_to_dpc() };
+        let index = self.handle_index(handle).ok_or(StageFError::Root(2))?;
+        let slot = &mut self.roots[index];
+        if !slot.bound {
+            slot.put = 0;
+        }
+        slot.bound = true;
+        Ok(())
+    }
+
     /// Records the WDDM root table and bound channel state for a context slot.
     /// A newly bound channel starts at `GP_PUT` 0; one that was already bound
-    /// keeps its ring position.
+    /// keeps its ring position. The slot joins the next runlist but takes no
+    /// submission yet.
     pub(crate) fn record_root(
         &mut self,
         system: bool,
@@ -1876,28 +1924,28 @@ impl PreGspRuntime {
 
     /// Disables a bound channel in CCSR, verifies it is idle via CCSR status,
     /// and publishes the runlist without it. Its ring, USERD and queued fences
-    /// stay valid. A disable or runlist failure leaves the slot bound, because
-    /// the GPU can still own its memory.
+    /// stay valid. Submission and runlist eligibility are withdrawn before the
+    /// first register access and stay withdrawn on every failure; the slot
+    /// then stays bound, because the GPU can still own its memory.
     #[inline(never)]
     pub(crate) fn suspend_channel(
         &mut self,
         bar0: &mut MappedBar0,
         handle: u32,
     ) -> Result<(), StageFError> {
+        let index = self.handle_index(handle).ok_or(StageFError::Root(2))?;
+        self.suspend_slot(bar0, index)
+    }
+
+    fn suspend_slot(&mut self, bar0: &mut MappedBar0, index: usize) -> Result<(), StageFError> {
         let channel = {
             let _guard = unsafe { (&*(&raw const self.lock)).lock_raise_to_dpc() };
-            let index = self.handle_index(handle).ok_or(StageFError::Root(2))?;
-            self.roots[index].channel
+            let slot = &mut self.roots[index];
+            slot.accepting = false;
+            slot.enabled = false;
+            slot.channel
         };
         crate::pascal_mmu::disable_channel(bar0, channel)?;
-        {
-            let _guard = unsafe { (&*(&raw const self.lock)).lock_raise_to_dpc() };
-            if let Some(index) = self.handle_index(handle)
-                && self.roots[index].channel == channel
-            {
-                self.roots[index].enabled = false;
-            }
-        }
         self.publish_runlist(bar0)
     }
 
@@ -1911,17 +1959,22 @@ impl PreGspRuntime {
         bar0: &mut MappedBar0,
         handle: u32,
     ) -> Result<(), StageFError> {
-        let Some(slot) = self.root_for_handle(handle).filter(|slot| slot.bound) else {
-            return Ok(());
-        };
-        self.suspend_channel(bar0, handle)?;
-        crate::pascal_mmu::unbind_channel(bar0, slot.channel)?;
-        let _guard = unsafe { (&*(&raw const self.lock)).lock_raise_to_dpc() };
         let Some(index) = self.handle_index(handle) else {
             return Ok(());
         };
+        self.stop_slot(bar0, index)
+    }
+
+    /// [`Self::stop_channel`] by slot, the only way to a quarantined channel.
+    fn stop_slot(&mut self, bar0: &mut MappedBar0, index: usize) -> Result<(), StageFError> {
+        let slot = self.roots[index];
+        if !slot.bound {
+            return Ok(());
+        }
+        self.suspend_slot(bar0, index)?;
+        crate::pascal_mmu::unbind_channel(bar0, slot.channel)?;
+        let _guard = unsafe { (&*(&raw const self.lock)).lock_raise_to_dpc() };
         self.roots[index].bound = false;
-        self.roots[index].enabled = false;
         for record in &mut self.pending[..usize::from(self.pending_len)] {
             if record.channel == slot.channel {
                 record.channel = FAULT_CHANNEL;
@@ -1932,18 +1985,18 @@ impl PreGspRuntime {
 
     /// Marks a destroyed WDDM context's retained slot as orphaned. The slot
     /// keeps `bound`, its pages and queued metadata because the GPU may still
-    /// reference them, but it no longer proves ownership of its WDDM root
-    /// physical address for reuse by a later root allocation.
+    /// reference them, but it takes no submission, joins no runlist and no
+    /// longer proves ownership of its WDDM root physical address for reuse by
+    /// a later root allocation. Unpublish retries its shutdown.
     pub(crate) fn quarantine_channel(&mut self, handle: u32) {
         let _guard = unsafe { (&*(&raw const self.lock)).lock_raise_to_dpc() };
         let Some(index) = self.handle_index(handle) else {
             return;
         };
-        if self.roots[index].orphaned {
-            return;
-        }
         let slot = self.roots[index];
         self.roots[index].orphaned = true;
+        self.roots[index].accepting = false;
+        self.roots[index].enabled = false;
         if slot.root_pa != 0
             && slot.tables_fb != 0
             && let Some(table_index) = self.root_tables.iter().position(|table| {
@@ -2213,7 +2266,7 @@ impl PreGspRuntime {
     ) -> Result<usize, StageFError> {
         let mut count = 0usize;
         for slot in &self.roots[..usize::from(self.root_count)] {
-            if !slot.used || !slot.bound || !slot.enabled {
+            if !slot.used || !slot.bound || !slot.enabled || slot.orphaned {
                 continue;
             }
             let descriptor =
@@ -2265,6 +2318,7 @@ impl PreGspRuntime {
         let slot = self.roots[index];
         if !slot.bound
             || !slot.enabled
+            || !slot.accepting
             || !self.bar1_bound
             || !self.bar1_window.is_mapped()
             || slot.gpfifo_entries == 0

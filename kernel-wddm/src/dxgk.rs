@@ -7108,6 +7108,10 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
     );
     if ctx.pre_gsp.published {
         let system = arg.h_context.is_null();
+        // Windows considers the new root current when this call returns, and
+        // the call has no status. Until the whole update has succeeded the
+        // context takes no work, so nothing runs against the previous root.
+        ctx.pre_gsp.close_submissions(ctx_h);
         if arg.segment_id != 0
             || arg.segment_offset == 0
             || arg.segment_offset & 0xfff != 0
@@ -7233,16 +7237,25 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
         }
         {
             let mut bar0 = unsafe { crate::pci::RawBar0::of(&raw const ctx.bar0_map) };
-            let bound = if slot.bound {
-                Ok(())
-            } else {
+            let bound = ctx.pre_gsp.begin_bind(ctx_h).and_then(|()| {
+                if slot.bound {
+                    return Ok(());
+                }
                 crate::pascal_mmu::bind_channel(&mut bar0, slot.channel, slot.instance_fb)
-            };
+            });
             let started =
                 bound.and_then(|()| crate::pascal_mmu::enable_channel(&mut bar0, slot.channel));
             if let Err(error) = started {
-                if !slot.bound {
-                    let _ = crate::pascal_mmu::unbind_channel(&mut bar0, slot.channel);
+                // On failure the slot stays bound and out of the runlist; the
+                // context's destruction or the unpublish stops it again.
+                if let Err(error) = ctx.pre_gsp.stop_channel(&mut ctx.bar0_map, ctx_h) {
+                    klog::record(
+                        b"PreGspHeld",
+                        u64::from(error.code()),
+                        u64::from(error.detail()),
+                        u64::from(ctx_h),
+                        0,
+                    );
                 }
                 klog::record(
                     b"PreGspChan",
@@ -7284,6 +7297,16 @@ unsafe extern "system" fn dxgk_ddi_set_root_page_table(
                     u64::from(ctx_h),
                 );
             }
+            klog::record(
+                b"PreGspRoot",
+                0,
+                u64::from(error.code()),
+                u64::from(error.detail()),
+                0,
+            );
+            return;
+        }
+        if let Err(error) = ctx.pre_gsp.open_submissions(ctx_h) {
             klog::record(
                 b"PreGspRoot",
                 0,

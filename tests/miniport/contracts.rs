@@ -11982,8 +11982,211 @@ fn pre_gsp_running_context(ctx: &mut WddmAdapterContext) -> *mut WddmContextWrap
     unsafe { raw.write(process) };
     pre_gsp_set_root(ctx, raw, 0x2222_2000);
     let slot = ctx.pre_gsp.root_for_handle(0x55).unwrap();
-    assert!(slot.bound && slot.enabled && slot.channel == 1);
+    assert!(slot.bound && slot.enabled && slot.accepting && slot.channel == 1);
     raw
+}
+
+/// A slot by handle, quarantined ones included.
+fn pre_gsp_slot(ctx: &WddmAdapterContext, handle: u32) -> crate::stage_f::RootSlot {
+    *ctx.pre_gsp
+        .roots()
+        .iter()
+        .find(|slot| slot.used && slot.handle == handle)
+        .unwrap()
+}
+
+/// A second context, on node `node`, with its own channel and root.
+fn pre_gsp_second_context(
+    ctx: &mut WddmAdapterContext,
+    handle: u32,
+    node: u32,
+    root_pa: u64,
+) -> *mut WddmContextWrapper {
+    let raw = unsafe {
+        ExAllocatePool2(
+            POOL_FLAG_NON_PAGED,
+            size_of::<WddmContextWrapper>(),
+            NVWIN_POOL_TAG,
+        )
+    }
+    .cast::<WddmContextWrapper>();
+    assert!(!raw.is_null());
+    let mut process = context(ctx);
+    process.handle = handle;
+    process.node_ordinal = node;
+    unsafe { raw.write(process) };
+    pre_gsp_set_root(ctx, raw, root_pa);
+    raw
+}
+
+/// The channel ids of the runlist image last handed to the hardware.
+fn pre_gsp_runlist_channels(ctx: &WddmAdapterContext) -> std::vec::Vec<u32> {
+    use nv_win_core::gpu::MmioAccess;
+    let entries = MmioAccess::read32(&ctx.bar0_map, 0x2274) & 0xfffff;
+    let image = 0x0070_0000 + (ctx.pre_gsp.runlist_fb() & 0xffff) as u32;
+    (0..entries / 2)
+        .map(|channel| MmioAccess::read32(&ctx.bar0_map, image + channel * 16 + 8) & 0xfff)
+        .collect()
+}
+
+/// The next submission is refused before the ring and the doorbell, and its
+/// fence is still delivered, as a fault.
+fn assert_pre_gsp_refuses_work(
+    ctx: &mut WddmAdapterContext,
+    raw: *mut WddmContextWrapper,
+    fence: u32,
+) {
+    let put = ctx.pre_gsp.root_for_handle(0x55).unwrap().put;
+    let doorbell = ctx.pre_gsp.bar1_window_word(0x200 + 0x8c);
+    let mut trace = InterruptTrace::default();
+    set_trace(ctx, &mut trace);
+    pre_gsp_submit(ctx, raw, fence, 16);
+    assert_eq!(ctx.pre_gsp.root_for_handle(0x55).unwrap().put, put);
+    assert_eq!(ctx.pre_gsp.bar1_window_word(0x200 + 0x8c), doorbell);
+    unsafe { service_pre_gsp_completions(ctx) };
+    assert_eq!(trace.packets, [[9, fence, 0, 0, 0, 0]]);
+}
+
+#[test]
+fn pre_gsp_failed_suspend_takes_no_more_work() {
+    use nv_win_core::gpu::MmioAccess;
+    // A busy channel whose disable times out, an unreadable status, and a
+    // runlist update that never completes.
+    for (register, value) in [
+        (0x0080_000c, 0x1100_0001),
+        (0x0080_000c, u32::MAX),
+        (0x0000_2284, 0x0010_0000),
+    ] {
+        with_adapter(|ctx| {
+            let raw = pre_gsp_running_context(ctx);
+            let free = ctx.pre_gsp.owner_free_ranges().to_vec();
+            let idle = MmioAccess::read32(&ctx.bar0_map, register);
+            MmioAccess::write32(&mut ctx.bar0_map, register, value);
+            assert!(ctx
+                .pre_gsp
+                .suspend_channel(&mut ctx.bar0_map, 0x55)
+                .is_err());
+            let slot = ctx.pre_gsp.root_for_handle(0x55).unwrap();
+            assert!(slot.bound && !slot.enabled && !slot.accepting);
+            assert_pre_gsp_refuses_work(ctx, raw, 11);
+            assert!(ctx.pre_gsp.stop_channel(&mut ctx.bar0_map, 0x55).is_err());
+            assert!(ctx.pre_gsp.root_for_handle(0x55).unwrap().bound);
+            assert_eq!(ctx.pre_gsp.owner_free_ranges(), &free[..]);
+
+            // The same shutdown succeeds once the hardware answers.
+            MmioAccess::write32(&mut ctx.bar0_map, register, idle);
+            ctx.pre_gsp.stop_channel(&mut ctx.bar0_map, 0x55).unwrap();
+            assert!(!ctx.pre_gsp.root_for_handle(0x55).unwrap().bound);
+            assert!(pre_gsp_runlist_channels(ctx).is_empty());
+            unsafe { ctx.bar0_map.unmap() };
+        });
+    }
+}
+
+#[test]
+fn pre_gsp_failed_shutdown_stays_out_of_later_runlists_and_is_retried_once() {
+    use nv_win_core::gpu::MmioAccess;
+    with_adapter(|ctx| {
+        let raw = pre_gsp_running_context(ctx);
+        // A busy channel, then another context's runlist update.
+        MmioAccess::write32(&mut ctx.bar0_map, 0x0080_000c, 0x1100_0001);
+        assert_eq!(unsafe { dxgk_ddi_destroy_context(raw.cast()) }, 0);
+        assert!(pre_gsp_slot(ctx, 0x55).orphaned);
+
+        MmioAccess::write32(&mut ctx.bar0_map, 0x0080_0014, 1);
+        let other = pre_gsp_second_context(ctx, 0x66, 4, 0x4444_4000);
+        assert!(ctx.pre_gsp.root_for_handle(0x66).unwrap().accepting);
+        assert_eq!(pre_gsp_runlist_channels(ctx), [2]);
+
+        // A new context with the destroyed context's handle value neither
+        // revives the stuck channel nor shares its memory.
+        MmioAccess::write32(&mut ctx.bar0_map, 0x0080_001c, 1);
+        let reused = pre_gsp_second_context(ctx, 0x55, 3, 0x5555_5000);
+        let slot = ctx.pre_gsp.root_for_handle(0x55).unwrap();
+        assert!(slot.accepting && slot.channel == 3);
+        assert_eq!(pre_gsp_runlist_channels(ctx), [2, 3]);
+        assert_eq!(unsafe { dxgk_ddi_destroy_context(reused.cast()) }, 0);
+        assert_eq!(unsafe { dxgk_ddi_destroy_context(other.cast()) }, 0);
+        // Only the memory of the live contexts came back.
+        let stuck = pre_gsp_slot(ctx, 0x55);
+        assert!(stuck.bound && stuck.orphaned && stuck.channel == 1);
+        assert!(!ctx
+            .pre_gsp
+            .owner_free_ranges()
+            .iter()
+            .any(|&(start, end)| start <= stuck.instance_fb && stuck.instance_fb < end));
+
+        // Unpublish retries the quarantined channel until it stops.
+        assert!(ctx.pre_gsp.unpublish(&mut ctx.bar0_map).is_err());
+        assert!(pre_gsp_slot(ctx, 0x55).bound);
+        MmioAccess::write32(&mut ctx.bar0_map, 0x0080_000c, 1);
+        ctx.pre_gsp.unpublish(&mut ctx.bar0_map).unwrap();
+        ctx.pre_gsp.unpublish(&mut ctx.bar0_map).unwrap();
+        assert!(ctx.pre_gsp.is_empty());
+        unsafe { ctx.bar0_map.unmap() };
+    });
+}
+
+#[test]
+fn pre_gsp_failed_root_replacement_takes_no_work_against_the_old_root() {
+    use nv_win_core::gpu::MmioAccess;
+    // Refused arguments, a failed suspend, a failed TLB invalidate and a
+    // failed runlist publication.
+    for (segment, register, value) in [
+        (1u32, 0u32, 0u32),
+        (0, 0x0080_000c, 0x1100_0001),
+        (0, 0x0010_0c80, 0),
+        (0, 0x0000_2284, 0x0010_0000),
+    ] {
+        with_adapter(|ctx| {
+            let raw = pre_gsp_running_context(ctx);
+            let good = MmioAccess::read32(&ctx.bar0_map, register);
+            if register != 0 {
+                MmioAccess::write32(&mut ctx.bar0_map, register, value);
+            }
+            let mut root: DxgkArgSetRootPageTable = unsafe { core::mem::zeroed() };
+            root.h_context = raw.cast();
+            root.segment_id = segment as _;
+            root.segment_offset = 0x3333_3000;
+            root.num_entries = 512;
+            unsafe { dxgk_ddi_set_root_page_table(from_mut(ctx).cast(), &root) };
+            assert!(ctx.pre_gsp.root_for_handle(0x55).unwrap().bound);
+            assert_pre_gsp_refuses_work(ctx, raw, 11);
+
+            // A complete replacement admits work again, on the new root.
+            if register != 0 {
+                MmioAccess::write32(&mut ctx.bar0_map, register, good);
+            }
+            pre_gsp_set_root(ctx, raw, 0x3333_3000);
+            let slot = ctx.pre_gsp.root_for_handle(0x55).unwrap();
+            assert!(slot.accepting && slot.root_pa == 0x3333_3000);
+            pre_gsp_submit(ctx, raw, 12, 16);
+            assert_eq!(ctx.pre_gsp.root_for_handle(0x55).unwrap().put, slot.put + 1);
+            unsafe { ctx.bar0_map.unmap() };
+        });
+    }
+}
+
+#[test]
+fn pre_gsp_failed_first_bind_keeps_the_instance_memory_until_unbound() {
+    use nv_win_core::gpu::MmioAccess;
+    with_adapter(|ctx| {
+        pre_gsp_running_context(ctx);
+        // Channel 2 is bound but its status is unreadable: neither the enable
+        // nor the unbind can be verified.
+        MmioAccess::write32(&mut ctx.bar0_map, 0x0080_0014, u32::MAX);
+        let raw = pre_gsp_second_context(ctx, 0x66, 4, 0x4444_4000);
+        let slot = ctx.pre_gsp.root_for_handle(0x66).unwrap();
+        assert!(slot.bound && !slot.enabled && !slot.accepting);
+        let free = ctx.pre_gsp.owner_free_ranges().to_vec();
+        assert_eq!(unsafe { dxgk_ddi_destroy_context(raw.cast()) }, 0);
+        assert_eq!(ctx.pre_gsp.owner_free_ranges(), &free[..]);
+        assert!(pre_gsp_slot(ctx, 0x66).orphaned);
+        MmioAccess::write32(&mut ctx.bar0_map, 0x0080_0014, 0);
+        ctx.pre_gsp.unpublish(&mut ctx.bar0_map).unwrap();
+        assert_eq!(MmioAccess::read32(&ctx.bar0_map, 0x0080_0010), 0);
+        unsafe { ctx.bar0_map.unmap() };
+    });
 }
 
 fn pre_gsp_set_root(ctx: &mut WddmAdapterContext, raw: *mut WddmContextWrapper, root_pa: u64) {
@@ -12233,7 +12436,8 @@ fn pre_gsp_destroy_keeps_the_memory_of_a_channel_it_cannot_stop() {
         // The runlist update never leaves the pending state.
         MmioAccess::write32(&mut ctx.bar0_map, 0x2284, 0x0010_0000);
         assert_eq!(unsafe { dxgk_ddi_destroy_context(raw.cast()) }, 0);
-        assert!(ctx.pre_gsp.root_for_handle(0x55).unwrap().bound);
+        let slot = pre_gsp_slot(ctx, 0x55);
+        assert!(slot.bound && slot.orphaned && !slot.enabled && !slot.accepting);
         assert_eq!(ctx.pre_gsp.owner_free_ranges(), &free[..]);
         assert_ne!(MmioAccess::read32(&ctx.bar0_map, 0x0080_0008), 0);
         unsafe { ctx.bar0_map.unmap() };
